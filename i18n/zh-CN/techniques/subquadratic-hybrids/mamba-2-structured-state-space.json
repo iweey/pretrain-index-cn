@@ -1,5 +1,5 @@
 {
-  "source_sha": "ae2d20e86debde56",
+  "source_sha": "740e730618ec07be",
   "name": "Mamba-2（结构化状态空间对偶 / SSD）",
   "summary": "用采用标量乘单位阵状态转移 A_t I 的硬件友好型选择性状态空间模型替代二次复杂度注意力，建立与分块掩码线性注意力的精确数学对偶，使训练能借助 Tensor Core 矩阵乘法高速运行，同时推理保持每 token O(1) 显存占用。",
   "ai_guide": {
@@ -11,7 +11,7 @@
     {
       "source_label": "Transformers are SSMs：Mamba-2（Dao & Gu，ICML 2024）",
       "metric": "training_speed_and_perplexity",
-      "delta": "借助 Tensor Core 分块矩阵乘法实现比 Mamba-1 快 2–8 倍的训练速度，同时将状态维度 N 从 16 扩展至 64–128，在标准困惑度上持平或超越 Transformer++",
+      "delta": "在状态维度 N=64 时，SSD 实现借助 Tensor Core 矩阵乘法比 Mamba-1 融合扫描快 2–8 倍；独立基准显示增大 N 时 SSD 几乎无减速。在 The Pile 上，约 125M–1.3B 的 Mamba-2 语言模型困惑度持平或优于 Transformer++ 基线。",
       "notes": "纯 SSM 在精确联想回忆/重复制型大海捞针任务上仍落后于全 Softmax 注意力，从而催生了混合 SSM-Transformer 架构。"
     },
     {

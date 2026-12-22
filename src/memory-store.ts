@@ -5,10 +5,10 @@ import {
   applyPlaybookOverlay,
   applyRecipeOverlay,
   applyTechniqueOverlay,
+  containsCjk,
   type ContentOverlay,
   type Lang,
   normalizeLang,
-  tokenizeSearchQuery,
   type ZhOverlayBundle,
 } from "./i18n.ts";
 import type {
@@ -64,32 +64,45 @@ const TIER_RANK: Record<string, number> = {
   T5_hypothesis_untested: 5,
 };
 
+function normalizeSearchText(text: string): string {
+  return ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
+}
+
 function tokenize(text: string): string[] {
-  return tokenizeSearchQuery(text);
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+(?:[-.][\p{L}\p{N}]+)*/gu) ?? []).map((t) =>
+    t.replace(/[-.]/g, " "),
+  );
 }
 
 function toCard(meta: TechniqueFrontmatter, overlay?: ContentOverlay | null): TechniqueCard {
-  const localized = overlay ? applyTechniqueOverlay(meta, "", overlay) : null;
-  const eff = localized ? localized.meta : meta;
+  const name = overlay?.name || meta.name;
+  const summary = overlay?.summary || meta.summary;
   return {
-    id: eff.id,
-    name: eff.name,
-    ...(localized?.name_en && localized.name_en !== eff.name ? { name_en: localized.name_en } : {}),
-    category: eff.category,
-    era: eff.era,
-    summary: eff.summary,
-    ...(localized?.ai_guide ? { ai_guide: localized.ai_guide } : {}),
-    evidence_tier: eff.evidence_tier,
-    scaling_verdict: eff.scaling_verdict,
-    blast_radius: eff.blast_radius ?? "unspecified",
-    modalities: eff.modalities,
-    optimizes: eff.optimizes,
-    trades_off: eff.trades_off,
-    scale_regimes: eff.scale_regimes,
-    symptoms_addressed: eff.symptoms_addressed,
-    observation_count: eff.observations.length,
-    edges: eff.edges,
+    id: meta.id,
+    name,
+    ...(overlay && meta.name !== name ? { name_en: meta.name } : {}),
+    category: meta.category,
+    era: meta.era,
+    summary,
+    ...(overlay?.ai_guide ? { ai_guide: overlay.ai_guide } : {}),
+    evidence_tier: meta.evidence_tier,
+    scaling_verdict: meta.scaling_verdict,
+    blast_radius: meta.blast_radius ?? "unspecified",
+    modalities: meta.modalities,
+    optimizes: meta.optimizes,
+    trades_off: meta.trades_off,
+    scale_regimes: meta.scale_regimes,
+    symptoms_addressed: meta.symptoms_addressed,
+    observation_count: meta.observations.length,
+    edges: meta.edges,
   };
+}
+
+interface NormalizedSearchText {
+  name: string;
+  summary: string;
+  tags: string;
+  body: string;
 }
 
 interface IndexedTechnique {
@@ -98,15 +111,41 @@ interface IndexedTechnique {
   body: string;
   card: TechniqueCard;
   zhCard: TechniqueCard;
-  nameLower: string;
-  summaryLower: string;
-  tagsLower: string;
-  bodyLower: string;
+  zh?: ContentOverlay;
+  zhCategoryName: string;
+  searchText?: NormalizedSearchText;
   categorySet: Set<string>;
   modalitySet: Set<string>;
   scaleSet: Set<string>;
   axisSet: Set<string>;
   symptomSet: Set<string>;
+}
+
+function getSearchText(t: IndexedTechnique): NormalizedSearchText {
+  if (t.searchText) return t.searchText;
+  const m = t.meta;
+  const zh = t.zh;
+  const zhGuide = zh?.ai_guide ? `${zh.ai_guide.tldr} ${zh.ai_guide.pain_point} ${zh.ai_guide.when_to_care}` : "";
+  const tags = [
+    m.id,
+    m.category,
+    t.zhCategoryName,
+    ...m.secondary_categories,
+    ...m.aliases,
+    ...m.modalities,
+    ...m.optimizes,
+    ...m.scale_regimes,
+    ...m.symptoms_addressed,
+    m.evidence_tier,
+    m.scaling_verdict,
+  ].join(" ");
+  t.searchText = {
+    name: normalizeSearchText(`${m.name} ${zh?.name ?? ""}`),
+    summary: normalizeSearchText(`${m.summary} ${zh?.summary ?? ""} ${zhGuide}`),
+    tags: normalizeSearchText(tags),
+    body: normalizeSearchText(`${t.body} ${zh?.body ?? ""}`),
+  };
+  return t.searchText;
 }
 
 export class MemoryCatalogStore implements CatalogStore {
@@ -140,36 +179,20 @@ export class MemoryCatalogStore implements CatalogStore {
     this.techniques = bundle.techniques.map((t) => {
       const m = t.meta;
       const zh = this.zhOverlay.techniques[m.id];
-      const zhCat = this.zhOverlay.taxonomy.categories?.[m.category]?.name ?? "";
-      const zhGuide = zh?.ai_guide ? `${zh.ai_guide.tldr} ${zh.ai_guide.pain_point} ${zh.ai_guide.when_to_care}` : "";
-      const tags = [
-        m.id,
-        m.category,
-        zhCat,
-        ...m.secondary_categories,
-        ...m.aliases,
-        ...m.modalities,
-        ...m.optimizes,
-        ...m.scale_regimes,
-        ...m.symptoms_addressed,
-        m.evidence_tier,
-        m.scaling_verdict,
-      ].join(" ");
+      const zhCategoryName = this.zhOverlay.taxonomy.categories?.[m.category]?.name ?? "";
       return {
         rel_path: t.rel_path,
         meta: m,
         body: t.body,
         card: toCard(m),
         zhCard: toCard(m, zh),
-        nameLower: `${m.id} ${m.name} ${zh?.name ?? ""}`.toLowerCase(),
-        summaryLower: `${m.summary} ${zh?.summary ?? ""} ${zhGuide}`.toLowerCase(),
-        tagsLower: tags.toLowerCase(),
-        bodyLower: `${t.body} ${zh?.body ?? ""}`.toLowerCase(),
-        categorySet: new Set([m.category, ...m.secondary_categories]),
-        modalitySet: new Set(m.modalities),
-        scaleSet: new Set(m.scale_regimes),
-        axisSet: new Set(m.optimizes),
-        symptomSet: new Set(m.symptoms_addressed),
+        zh,
+        zhCategoryName,
+        categorySet: new Set([m.category, ...m.secondary_categories].map((v) => v.toLowerCase())),
+        modalitySet: new Set(m.modalities.map((v) => v.toLowerCase())),
+        scaleSet: new Set(m.scale_regimes.map((v) => v.toLowerCase())),
+        axisSet: new Set(m.optimizes.map((v) => v.toLowerCase())),
+        symptomSet: new Set(m.symptoms_addressed.map((v) => v.toLowerCase())),
       };
     });
 
@@ -227,29 +250,38 @@ export class MemoryCatalogStore implements CatalogStore {
 
   searchTechniques(params: SearchParams): { total: number; items: TechniqueCard[] } {
     const queryTokens = params.q ? tokenize(params.q) : [];
+    const category = params.category?.toLowerCase();
+    const modality = params.modality?.toLowerCase();
+    const scale = params.scale?.toLowerCase();
+    const axis = params.axis?.toLowerCase();
+    const symptom = params.symptom?.toLowerCase();
+    const eraMin = typeof params.era_min === "number" && Number.isFinite(params.era_min) ? params.era_min : undefined;
+    const eraMax = typeof params.era_max === "number" && Number.isFinite(params.era_max) ? params.era_max : undefined;
     const scored: Array<{ item: IndexedTechnique; score: number }> = [];
 
     for (const t of this.techniques) {
-      if (params.category && !t.categorySet.has(params.category)) continue;
-      if (params.modality && !t.modalitySet.has(params.modality) && !t.modalitySet.has("modality-agnostic")) continue;
-      if (params.scale && !t.scaleSet.has(params.scale)) continue;
-      if (params.axis && !t.axisSet.has(params.axis)) continue;
-      if (params.symptom && !t.symptomSet.has(params.symptom)) continue;
+      if (category && !t.categorySet.has(category)) continue;
+      if (modality && !t.modalitySet.has(modality) && !t.modalitySet.has("modality-agnostic")) continue;
+      if (scale && !t.scaleSet.has(scale)) continue;
+      if (axis && !t.axisSet.has(axis)) continue;
+      if (symptom && !t.symptomSet.has(symptom)) continue;
       if (params.tier && t.meta.evidence_tier !== params.tier) continue;
       if (params.verdict && t.meta.scaling_verdict !== params.verdict) continue;
       if (params.blast_radius && (t.meta.blast_radius ?? "unspecified") !== params.blast_radius) continue;
-      if (typeof params.era_min === "number" && t.meta.era < params.era_min) continue;
-      if (typeof params.era_max === "number" && t.meta.era > params.era_max) continue;
+      if (eraMin !== undefined && t.meta.era < eraMin) continue;
+      if (eraMax !== undefined && t.meta.era > eraMax) continue;
 
       let score = 0;
       if (queryTokens.length > 0) {
+        const searchText = getSearchText(t);
         let matchedAll = true;
         for (const tok of queryTokens) {
+          const needle = containsCjk(tok) ? tok : ` ${tok}`;
           let tokScore = 0;
-          if (t.nameLower.includes(tok)) tokScore += 10;
-          if (t.summaryLower.includes(tok)) tokScore += 5;
-          if (t.tagsLower.includes(tok)) tokScore += 3;
-          if (t.bodyLower.includes(tok)) tokScore += 1;
+          if (searchText.name.includes(needle)) tokScore += 10;
+          if (searchText.summary.includes(needle)) tokScore += 5;
+          if (searchText.tags.includes(needle)) tokScore += 3;
+          if (searchText.body.includes(needle)) tokScore += 1;
           if (tokScore === 0) {
             matchedAll = false;
             break;
@@ -284,8 +316,10 @@ export class MemoryCatalogStore implements CatalogStore {
       return a.item.meta.name.localeCompare(b.item.meta.name);
     });
 
-    const limit = Math.min(Math.max(params.limit ?? 50, 1), 1000);
-    const offset = Math.max(params.offset ?? 0, 0);
+    const rawLimit = typeof params.limit === "number" && Number.isFinite(params.limit) ? Math.trunc(params.limit) : 50;
+    const rawOffset = typeof params.offset === "number" && Number.isFinite(params.offset) ? Math.trunc(params.offset) : 0;
+    const limit = Math.min(Math.max(rawLimit, 1), 1000);
+    const offset = Math.min(Math.max(rawOffset, 0), Number.MAX_SAFE_INTEGER);
     const wantZh = normalizeLang(params.lang) === "zh";
 
     return {

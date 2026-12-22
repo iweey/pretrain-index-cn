@@ -11,6 +11,12 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
   const app = new OpenAPIHono();
 
   app.use("/api/*", cors());
+  app.use("/api/*", async (c, next) => {
+    await next();
+    if (c.req.method === "GET" && c.res.status === 200 && !c.res.headers.has("Cache-Control")) {
+      c.res.headers.set("Cache-Control", "public, max-age=300, s-maxage=3600");
+    }
+  });
   app.use("/mcp", cors());
   app.use("/AGENTS.md", cors());
   app.use("/llms.txt", cors());
@@ -424,7 +430,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     openapi: "3.1.0",
     info: {
       title: "pretrain-index API",
-      version: "0.5.0",
+      version: "0.5.1",
       description:
         "Read-only, sub-10ms full-text + lite-graph API and stateless Streamable HTTP MCP server (/mcp) for foundation model pre-training techniques across all eras, scales, and modalities.",
     },

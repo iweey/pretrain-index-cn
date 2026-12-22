@@ -188,6 +188,7 @@ sources:
     kind: blog
   - title: Microsoft Azure Delivers First At-Scale NVIDIA GB300 NVL72 Cluster for OpenAI (Oct 2025)
     url: https://azure.microsoft.com/en-us/blog/microsoft-azure-delivers-the-first-large-scale-cluster-with-nvidia-gb300-nvl72-for-openai-workloads/
+    archive_url: https://web.archive.org/web/20261209123619/https://azure.microsoft.com/en-us/blog/microsoft-azure-delivers-the-first-large-scale-cluster-with-nvidia-gb300-nvl72-for-openai-workloads/
     kind: blog
   - title: NVIDIA Blog — Microsoft Azure World's First GB300 NVL72 Supercomputing Cluster for OpenAI
     url: https://blogs.nvidia.com/blog/microsoft-azure-worlds-first-gb300-nvl72-supercomputing-cluster-openai/

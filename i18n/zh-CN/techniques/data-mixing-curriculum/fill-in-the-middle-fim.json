@@ -1,5 +1,5 @@
 {
-  "source_sha": "2ef302f3d3a13389",
+  "source_sha": "dba49e9ef70540ce",
   "name": "中间填充预训练目标（Fill-in-the-Middle, FIM）",
   "summary": "在自回归预训练期间，随机将一定比例的文档或代码文件拆分为（Prefix、Middle、Suffix）三段，并重排为 `[PRE] Prefix [SUF] Suffix [MID] Middle <EOS>`，以几乎为零的从左到右困惑度代价，教会模型强大的中间补全与代码补全能力。",
   "ai_guide": {
@@ -12,7 +12,7 @@
       "source_label": "Efficient Training of Language Models to Fill in the Middle（Bavarian 等人，OpenAI）",
       "metric": "infilling_vs_ltr_perplexity",
       "delta": "确立了“FIM 免费午餐（FIM-for-free）”特性：对 50% 的训练文档应用字符级 FIM 变换，即可解锁强大的代码/文本中间补全能力，同时对标准从左到右（LTR）测试损失几乎零退化",
-      "notes": "实验表明 50% 的 PSM+SPM 联合比例取得了最佳通用平衡；90% FIM 对纯代码补全模型（如 StarCoder/Qwen-Coder）更强，但会开始轻微损害纯 LTR 表现。"
+      "notes": "联合 PSM+SPM 训练（将 FIM 比例均分给两种格式）在二者之间表现出正向迁移（第 4.3 节，表 1）。在代码领域 FIM 比例消融中，更高比例提升了补全通过率，而从左到右测试损失在 90% 比例前无明显退化、仅在 100% 时恶化；论文建议（第 8.1 节）50%–90% 之间均为合理区间。"
     }
   ],
   "body": "## 机制原理\n\n标准因果预训练严格按从左到右的顺序预测，这使模型在同时存在前缀和后缀的 IDE 代码补全或文档编辑场景中束手无策。**FIM** 会在分词*之前*对随机比例 `p_fim` 的文档做字符级拆分变换（避免 token 边界偏差）：\n1. 随机采样两个字符切分点 `0 <= i < j <= len(doc)` → `(prefix, middle, suffix)`。\n2. 使用专用特殊哨兵 token 按 **PSM**（`<PRE> prefix <SUF> suffix <MID> middle <EOS>`）或 **SPM**（`<PRE> <SUF> suffix <MID> prefix middle <EOS>`——注意当后缀固定时，SPM 能很好地复用前缀 KV-cache！）格式重排。\n3. 在重排后的序列上使用完全标准的自回归交叉熵损失进行训练（仍然预测每一个 token，包括 `<EOS>`！）。\n\n## 极简净室伪代码\n\n```python\nimport random\n\ndef fim_transform(text: str, p_fim: float = 0.5, spm_prob: float = 0.5, rng=random) -> str:\n    if len(text) < 4 or rng.random() >= p_fim:\n        return text\n    # Character-level split BEFORE tokenization avoids subword boundary artifacts\n    i, j = sorted(rng.sample(range(len(text) + 1), 2))\n    pre, mid, suf = text[:i], text[i:j], text[j:]\n    if rng.random() < spm_prob:\n        return f\"<|fim_prefix|><|fim_suffix|>{suf}<|fim_middle|>{pre}{mid}\"\n    return f\"<|fim_prefix|>{pre}<|fim_suffix|>{suf}<|fim_middle|>{mid}\"\n```\n\n## 超参数旋钮与安全默认值\n\n- **必须在*文档*级别应用（切勿在切块 chunk 级别应用！）：** 对已打包的切块而非完整文档做拆分，会产生毫无意义的跨文档 FIM 目标（参见 `document-packing-intra-doc-masking`）。\n- **变换比例 `p_fim`：** 通用前沿 LLM 通常在代码文档上设为 `0.10–0.50`（DeepSeek-V3 在代码上使用了 `0.1` 的 PSM FIM）；代码专用模型设为 `0.50`；将 PSM 与 SPM 按 50/50 混合可获得最大的提示格式灵活性。\n- **行级 / AST 感知 FIM（现代代码升级方案）：** 将 50% 的随机字符切分与 50% 的行边界或 AST 节点切分混合，可显著提升真实 IDE 多行补全准确率。\n\n## 100 步冒烟测试\n\n- 检查分词*之后*的 10 条格式化 FIM 样本，确认 `<|fim_prefix|>`、`<|fim_suffix|>` 和 `<|fim_middle|>` 都被编码为**单个原子特殊 token ID**（而不是被拆成 5 个 BPE 子词！），并且 `<EOS>` 紧跟在 `middle` 之后结束。\n\n## 权衡、失效模式与规模表现\n\n- 当代码/文本上的比例控制在 `<= 50%` 时几乎没有额外代价；但在非代码自然语言文本上把 `p_fim` 推高到 `>= 0.90`，可能会轻微削弱长篇从左到右叙事的连贯性。"

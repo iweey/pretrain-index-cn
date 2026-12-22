@@ -1,0 +1,97 @@
+name: Weekly Link-Rot & Citation Audit
+
+on:
+  schedule:
+    # Every Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  audit-sources:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+
+      - name: Run full live source verifier
+        id: verify
+        continue-on-error: true
+        run: npm run verify:sources -- --strict-titles --out link-rot-report.json
+
+      - name: Upload audit report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: link-rot-report
+          path: link-rot-report.json
+          retention-days: 30
+
+      - name: Open or update GitHub issue if broken or drifted citations found
+        if: steps.verify.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node - <<'EOF'
+          const fs = require("fs");
+          const { execFileSync } = require("child_process");
+
+          const report = JSON.parse(fs.readFileSync("link-rot-report.json", "utf8"));
+          const t = report.totals;
+          const lines = [
+            `Automated weekly citation audit (\`${report.audited_at}\`) detected broken or drifted sources across **${t.total_sources}** canonical primary sources:`,
+            "",
+            `- Missing arXiv IDs: **${t.arxiv_missing}**`,
+            `- Low title-overlap arXiv IDs: **${t.arxiv_low_title_overlap}**`,
+            `- Broken non-arXiv URLs: **${t.web_broken}**`,
+            `- Bot-gated (403/429) non-arXiv URLs: **${t.web_gated_403_429}**`,
+            "",
+          ];
+
+          if (report.arxiv_missing.length) {
+            lines.push("### Missing arXiv IDs");
+            for (const x of report.arxiv_missing) {
+              lines.push(`- ${x.url} — files: \`${x.files.join("`, `")}\``);
+            }
+            lines.push("");
+          }
+          if (report.arxiv_low_title_overlap.length) {
+            lines.push("### Low Title-Overlap arXiv IDs");
+            for (const x of report.arxiv_low_title_overlap) {
+              lines.push(`- ${x.url} (score ${x.score.toFixed(2)}): real="${x.realTitle}" vs cited="${x.bestCited}" — files: \`${x.files.join("`, `")}\``);
+            }
+            lines.push("");
+          }
+          if (report.web_broken.length) {
+            lines.push("### Broken Non-arXiv URLs");
+            for (const x of report.web_broken) {
+              lines.push(`- \`[${x.status}]\` ${x.url}${x.note ? ` (${x.note})` : ""} — files: \`${x.files.join("`, `")}\``);
+            }
+            lines.push("");
+          }
+
+          const body = lines.join("\n");
+          const title = "Weekly Citation Audit: Broken or Drifted Primary Sources";
+
+          // Ensure label exists (ignore if already present)
+          try {
+            execFileSync("gh", ["label", "create", "citation-audit", "--color", "d93f0b", "--description", "Automated link-rot or source provenance finding"], { stdio: "ignore" });
+          } catch {}
+
+          const existing = JSON.parse(
+            execFileSync("gh", ["issue", "list", "--label", "citation-audit", "--state", "open", "--json", "number,title"], { encoding: "utf8" }),
+          ).find((i) => i.title === title);
+
+          if (existing) {
+            execFileSync("gh", ["issue", "comment", String(existing.number), "--body", body], { stdio: "inherit" });
+          } else {
+            execFileSync("gh", ["issue", "create", "--title", title, "--label", "citation-audit", "--body", body], { stdio: "inherit" });
+          }
+          EOF
+          exit 1

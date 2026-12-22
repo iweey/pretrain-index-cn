@@ -1,5 +1,5 @@
 {
-  "source_sha": "a160706143b85ecb",
+  "source_sha": "53a0b903c1755703",
   "name": "Muon（基于 Newton-Schulz 正交化的动量优化器）",
   "summary": "对二维隐藏层权重矩阵的动量更新施加快速的 BF16 Newton-Schulz 矩阵正交化（同时对一维参数与词嵌入保留 AdamW），相比 AdamW 提供约 1.5x–2x 的算力效率提升。",
   "ai_guide": {
@@ -19,6 +19,12 @@
       "metric": "isoflop_compute_efficiency",
       "delta": "在加入权重衰减与更新 RMS 匹配后，在缩放律消融中相比 AdamW 取得约 2 倍计算效率提升",
       "notes": "指出原版 Muon 若缺少解耦权重衰减和与 AdamW 对齐的长宽比 RMS 缩放（~0.2 * sqrt(max(A, B))），在长程训练中性能会退化。"
+    },
+    {
+      "source_label": "M1 Pro 上的 TinyStories 实测（VincentLi1，MLX 0.33.0）",
+      "metric": "900 秒 TinyStories 验证损失",
+      "delta": "Muon 对比 AdamW：验证损失从 1.670826 降至 1.614503（-0.056323 nats/token），吞吐从 24,625 变为 21,924 tokens/s。",
+      "notes": "900 秒有效训练后的 TinyStories V2 交叉熵。单随机种子（191）、每步 6,144 tokens、验证集 131,072 tokens。仅对隐藏层矩阵使用 Muon（5 步 BF16 Newton-Schulz，Q/K/V 独立），RMS 匹配系数为 0.35（Moonlight 为 0.2），嵌入层与归一化增益保留 AdamW。相同调度下用更少 token 达到更低损失。"
     }
   ],
   "body": "## 机制\n\n标准的逐元素自适应优化器（AdamW）往往会在二维 Transformer 权重矩阵中产生低秩更新，被少数几个较大的奇异方向所主导。Muon 取出每个二维隐藏层权重张量的 Nesterov 动量矩阵 `G`，在 BF16 下运行 5 步经过调优的五次 Newton-Schulz 迭代，以近似求得其最接近的正交极因子 `U V^T`。这以可忽略的 FLOP 成本（不到训练总 FLOPs 的 1%）拉平了所有奇异方向上的步长幅度，同时相比 AdamW 将优化器状态显存削减近一半（二维参数只需保存一阶动量）。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.compile\ndef newton_schulz_orthogonalize(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:\n    a, b, c = (3.4445, -4.7750, 2.0315)\n    X = G.bfloat16()\n    transposed = X.size(0) > X.size(1)\n    if transposed:\n        X = X.T\n    X = X / (X.norm() + eps)\n    for _ in range(steps):\n        A = X @ X.T\n        B = b * A + c * (A @ A)\n        X = a * X + B @ X\n    return X.T if transposed else X\n```\n\n## 超参数旋钮与安全默认值\n\n- **参数拆分（强制要求）：** **仅**对二维隐藏层权重矩阵（`ndim == 2`，且排除词嵌入和 `lm_head`）应用 Muon。词嵌入、`lm_head`、归一化层和偏置使用 `adamw-decoupled`。\n- **规模迁移（Moonlight 配方）：** 加入解耦权重衰减（`wd ~ 0.1`），并将每个二维更新乘以 `0.2 * sqrt(max(rows, cols))`，使更新 RMS 与 AdamW 保持一致，从而可以直接复用 AdamW 的学习率。\n- **注意力 Logit 防护：** 在大规模训练中，将 Muon 与 `qk-norm` 或 logit 裁剪配对，因为更稠密的正交更新会加速注意力 logits 的增长。\n\n## 100 步冒烟测试\n\n- 验证 `newton_schulz_orthogonalize` 输出的奇异值聚集在 `~1.0` 附近（BF16 下无 NaN），确认词嵌入/`lm_head` 不在 Muon 参数组中，并检查 Muon 更新的参数 RMS 与 AdamW 更新的参数 RMS 相差在 `2x` 以内。\n\n## 权衡、失效模式与规模表现\n\n- **缺少权重衰减时的长程失效：** 不带权重衰减的原版速通 Muon 在超过 100B+ Token 后会出现权重/logit 无界增长；Moonlight 的解耦 WD + RMS 匹配修复了该问题。\n- **分布式 ZeRO/FSDP 复杂度：** 正交化需要完整的二维矩阵（而非任意展平分片），因此分布式实现需要按 ZeRO rank 对二维张量进行 gather/scatter（Distributed Muon）。"

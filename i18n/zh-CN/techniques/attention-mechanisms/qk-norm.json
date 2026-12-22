@@ -1,5 +1,5 @@
 {
-  "source_sha": "51867d34d58ff7e0",
+  "source_sha": "065241b3bd07109d",
   "name": "查询-键归一化（Query-Key Normalization / QK-Norm）",
   "summary": "在注意力点积之前，对 Query 和 Key 的头投影施加 LayerNorm 或 RMSNorm，从而在高学习率和大规模训练下有效阻止注意力 logits 无界增长以及注意力熵坍缩。",
   "ai_guide": {

@@ -40,10 +40,10 @@ observations:
       precision: "fp32/fp16"
     outcome: positive
     metric: "wall_clock_step_time"
-    delta: "7% to 64% faster norm overhead vs LayerNorm with matched BLEU/loss"
-    notes: "Removes mean subtraction while preserving re-scaling invariance."
+    delta: "7% to 64% lower running time vs LayerNorm across the paper's models, with comparable task performance"
+    notes: "Removes mean subtraction while preserving re-scaling invariance. The 7% end is RMSNorm on the Transformer (Table 4: 6.9% less time per 1k training steps, comparable BLEU); the 64% end is the partial pRMSNorm variant on the order-embedding model (Table 8: 63.9% less time per 0.1k training steps, vs 40.8% for RMSNorm)."
     source_url: "https://arxiv.org/abs/1910.07467"
-    locator: "Section 4, Table 1-3"
+    locator: "Abstract; Section 6, Tables 2-4, 6, 8, 10"
   - source_label: "2 OLMo 2 Furious (AllenAI)"
     date: "2025-01"
     scale:
@@ -52,10 +52,10 @@ observations:
       precision: "bf16"
     outcome: mixed
     metric: "grad_norm_stability"
-    delta: "Pure Pre-LN still exhibited residual-stream growth spikes at 7B-32B; mitigated by post-sublayer RMSNorm + QK-Norm"
+    delta: "Compared with pre-attention normalization, RMSNorm on the attention and MLP outputs together with QK-Norm reduced growth and spikes in the gradient L2 norm (spike score 0.108 to 0.069)"
     notes: "Pre-LN alone does not bound attention logit or deep residual growth at multi-trillion scale."
     source_url: "https://arxiv.org/abs/2501.00656"
-    locator: "Section 3.1"
+    locator: "Section 3.3.2, Figure 7"
 sources:
   - title: "Root Mean Square Layer Normalization"
     url: "https://arxiv.org/abs/1910.07467"

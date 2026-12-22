@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { validateCorpus } from "./parser.ts";
 import { ROOT_DIR } from "./schema.ts";
 
@@ -121,7 +122,7 @@ export function generateSourcesMarkdown(rootDir: string = ROOT_DIR): { totalSour
     "",
     "Every technique and empirical observation in `pretrain-index` is grounded in publicly accessible primary literature (peer-reviewed papers, arXiv preprints, frontier technical reports, and open-source training repositories). Each quantitative claim in `observations[]` is schema-enforced to include a `source_url` and specific `locator` (`Table`, `Section`, `Fig.`, or `PR`), alongside an explicit epistemic tier (`T1`–`T5`).",
     "",
-    "- **Browse interactively:** [pretrain-index.pages.dev/#sources](https://pretrain-index.pages.dev/#sources) or `GET /api/v1/sources`",
+    "- **Browse interactively:** [pretrainindex.org/#sources](https://pretrainindex.org/#sources) or `GET /api/v1/sources`",
     "- **Spotted a broken link, wrong locator, or stale claim?** Open a [Citation Audit issue](.github/ISSUE_TEMPLATE/broken-citation.md) or submit a PR.",
     "",
     "## Source Breakdown by Host",
@@ -157,7 +158,7 @@ export function generateSourcesMarkdown(rootDir: string = ROOT_DIR): { totalSour
   return { totalSources: entries.length, outputPath };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { totalSources, outputPath } = generateSourcesMarkdown();
   console.log(`Generated ${outputPath} with ${totalSources} canonical sources.`);
 }

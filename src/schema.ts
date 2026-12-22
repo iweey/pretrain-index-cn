@@ -70,6 +70,7 @@ export function createSchemas(tax: Taxonomy = loadTaxonomy()) {
   const SourceSchema = z.object({
     title: z.string().min(2),
     url: httpUrl,
+    archive_url: httpUrl.optional(),
     kind: z
       .enum(["paper", "repository", "pull_request", "issue", "blog", "report", "talk", "post", "docs"])
       .default("paper"),
@@ -133,6 +134,7 @@ export function createSchemas(tax: Taxonomy = loadTaxonomy()) {
     evidence_tier: evidenceTierEnum,
 
     // Optional rich fields
+    status: z.enum(["active", "superseded", "historical", "contested"]).default("active"),
     aliases: z.array(z.string()).default([]),
     secondary_categories: z.array(categoryEnum).default([]),
     scale_regimes: z.array(scaleRegimeEnum).default([]),
@@ -194,6 +196,10 @@ export function createSchemas(tax: Taxonomy = loadTaxonomy()) {
     name: z.string().min(2).max(160),
     region: z.string().min(2).max(80),
     openness: z.enum(["open-weights-and-data", "open-weights", "hybrid", "closed-frontier"]),
+    last_verified: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD")
+      .optional(),
     primary_accelerators: z.array(z.string()).min(1),
     interconnects: z.array(z.string()).default([]),
     flagship_models: z.array(z.string()).min(1),
@@ -210,6 +216,10 @@ export function createSchemas(tax: Taxonomy = loadTaxonomy()) {
     kind: z.enum(["model", "hardware", "ops", "data", "note"]),
     title: z.string().min(2).max(160),
     year: z.number().int().min(1980).max(2035).optional(),
+    last_verified: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD")
+      .optional(),
     summary: z.string().min(15).max(500),
     techniques: z.array(kebabId).default([]),
     sources: z.array(SourceSchema).default([]),

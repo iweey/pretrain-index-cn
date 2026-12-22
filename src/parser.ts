@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import YAML from "yaml";
 import {
   createSchemas,
@@ -79,7 +79,7 @@ export function loadCorpus(rootDir: string = ROOT_DIR): Corpus {
   ) {
     const dir = resolve(rootDir, subdir);
     for (const filePath of walkMarkdown(dir)) {
-      const relPath = relative(rootDir, filePath);
+      const relPath = relative(rootDir, filePath).replaceAll(sep, "/");
       const raw = readFileSync(filePath, "utf8");
       const split = splitFrontmatter(raw);
       if (!split) {
@@ -160,7 +160,7 @@ export function loadCorpus(rootDir: string = ROOT_DIR): Corpus {
       filePath: string,
       schema: { safeParse: (data: unknown) => { success: boolean; data?: T; error?: { issues: Array<{ path: (string | number)[]; message: string }> } } },
     ): { relPath: string; meta: T; body: string } | null => {
-      const relPath = relative(rootDir, filePath);
+      const relPath = relative(rootDir, filePath).replaceAll(sep, "/");
       const raw = readFileSync(filePath, "utf8");
       const split = splitFrontmatter(raw);
       if (!split) {

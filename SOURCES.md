@@ -4,7 +4,7 @@
 
 Every technique and empirical observation in `pretrain-index` is grounded in publicly accessible primary literature (peer-reviewed papers, arXiv preprints, frontier technical reports, and open-source training repositories). Each quantitative claim in `observations[]` is schema-enforced to include a `source_url` and specific `locator` (`Table`, `Section`, `Fig.`, or `PR`), alongside an explicit epistemic tier (`T1`–`T5`).
 
-- **Browse interactively:** [pretrain-index.pages.dev/#sources](https://pretrain-index.pages.dev/#sources) or `GET /api/v1/sources`
+- **Browse interactively:** [pretrainindex.org/#sources](https://pretrainindex.org/#sources) or `GET /api/v1/sources`
 - **Spotted a broken link, wrong locator, or stale claim?** Open a [Citation Audit issue](.github/ISSUE_TEMPLATE/broken-citation.md) or submit a PR.
 
 ## Source Breakdown by Host
@@ -12,7 +12,7 @@ Every technique and empirical observation in `pretrain-index` is grounded in pub
 | Host | Canonical Sources |
 |---|---:|
 | `arxiv.org` | 629 |
-| `github.com` | 113 |
+| `github.com` | 114 |
 | `huggingface.co` | 98 |
 | `doi.org` | 52 |
 | `openai.com` | 35 |
@@ -68,9 +68,9 @@ Every technique and empirical observation in `pretrain-index` is grounded in pub
 | `thinkingmachines.ai` | 1 |
 | `tiiuae.github.io` | 1 |
 | `tridao.me` | 1 |
-| **Total** | **1104** |
+| **Total** | **1105** |
 
-## All 1104 Canonical Sources
+## All 1105 Canonical Sources
 
 | Source | Kind | Cited In |
 |---|---|---|
@@ -139,6 +139,7 @@ Every technique and empirical observation in `pretrain-index` is grounded in pub
 | [microsoft/dion Official Repository (Dion, Dion2, Dion3 / NorDion2)](https://github.com/microsoft/dion) | `repository` | [`dion-and-dion2-distributed-orthonormalized`](techniques/optimizers/dion-and-dion2-distributed-orthonormalized.md), [`dion3-nordion2-full-stack-orthogonal`](techniques/optimizers/dion3-nordion2-full-stack-orthogonal.md), [`lab:microsoft-research`](labs/microsoft-research/README.md) |
 | [NVIDIA TransformerEngine Reference Implementation](https://github.com/NVIDIA/TransformerEngine) | `repository` | [`fp8-delayed-vs-current-scaling-recipes`](techniques/low-precision-training/fp8-delayed-vs-current-scaling-recipes.md), [`mxfp8-microscaling-pretraining`](techniques/low-precision-training/mxfp8-microscaling-pretraining.md), [`lab:nvidia`](labs/nvidia/README.md) |
 | [PR #360 — New Record: 0.665 minutes (39.9 seconds): ANVIL2, Sampled-softmax, New Embedding Table, Full-stack fp8](https://github.com/KellerJordan/modded-nanogpt/pull/360) | `pull_request` | [`cuda-graphs-and-expandable-segments`](techniques/memory-activation-kernels/cuda-graphs-and-expandable-segments.md), [`modded-nanogpt-speedrun`](recipes/modded-nanogpt-speedrun.md), [`lab:open-speedrun-community`](labs/open-speedrun-community/README.md) |
+| [TinyStories on an M1 Pro (VincentLi1, MLX 0.33.0)](https://github.com/VincentLi1/tinystories-pretrain-index/blob/d5593168bdfc11ca41a7c50c83205edd7748bb64/RESULTS.md) | `paper` | [`muon-optimizer`](techniques/optimizers/muon-optimizer.md), [`polar-express-and-normuon`](techniques/optimizers/polar-express-and-normuon.md), [`value-residual-learning`](techniques/attention-mechanisms/value-residual-learning.md) |
 | [GLM-5.3-Flash Model Weights & Config (Hugging Face)](https://huggingface.co/zai-org/GLM-5.3-Flash) | `docs` | [`glm-5-stack`](recipes/glm-5-stack.md), [`lab:zhipu-glm`](labs/zhipu-glm/README.md), [`lab:zhipu-glm/glm-5-3-flash`](labs/zhipu-glm/models/glm-5-3-flash.md) |
 | [Kimi K3.1 Pro Model Weights & Config (Hugging Face)](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) | `docs` | [`kimi-k3-stack`](recipes/kimi-k3-stack.md), [`lab:moonshot-kimi`](labs/moonshot-kimi/README.md), [`lab:moonshot-kimi/kimi-k3`](labs/moonshot-kimi/models/kimi-k3.md) |
 | [MiniMax-M2 Model Weights & Config (Hugging Face)](https://huggingface.co/MiniMaxAI/MiniMax-M2) | `docs` | [`minimax-m2-stack`](recipes/minimax-m2-stack.md), [`lab:minimax`](labs/minimax/README.md), [`lab:minimax/minimax-m2`](labs/minimax/models/minimax-m2.md) |

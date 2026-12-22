@@ -3,6 +3,7 @@ id: example-lab
 name: Example Frontier Lab
 region: Global
 openness: open-weights # open-weights-and-data | open-weights | hybrid | closed-frontier
+last_verified: "2026-12-20" # optional YYYY-MM-DD freshness date
 primary_accelerators:
   - NVIDIA H100
 interconnects:

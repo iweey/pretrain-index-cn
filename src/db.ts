@@ -34,11 +34,7 @@ const TIER_RANK_SQL = `CASE t.evidence_tier
   ELSE 5 END`;
 
 function sanitizeFtsQuery(raw: string): string {
-  const tokens = raw
-    .trim()
-    .replace(/["'()*^:{}[\]]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length > 0 && !["AND", "OR", "NOT", "NEAR"].includes(w.toUpperCase()));
+  const tokens = raw.trim().match(/[\p{L}\p{N}]+(?:[-.][\p{L}\p{N}]+)*/gu) ?? [];
   if (tokens.length === 0) return "";
   return tokens.map((t) => `"${t}"*`).join(" ");
 }
@@ -170,11 +166,11 @@ export class CatalogDB implements CatalogStore {
       where.push("t.blast_radius = ?");
       bind.push(params.blast_radius);
     }
-    if (typeof params.era_min === "number") {
+    if (typeof params.era_min === "number" && Number.isFinite(params.era_min)) {
       where.push("t.era >= ?");
       bind.push(params.era_min);
     }
-    if (typeof params.era_max === "number") {
+    if (typeof params.era_max === "number" && Number.isFinite(params.era_max)) {
       where.push("t.era <= ?");
       bind.push(params.era_max);
     }
@@ -199,8 +195,10 @@ export class CatalogDB implements CatalogStore {
       orderSql = "t.name ASC";
     }
 
-    const limit = Math.min(Math.max(params.limit ?? 50, 1), 1000);
-    const offset = Math.max(params.offset ?? 0, 0);
+    const rawLimit = typeof params.limit === "number" && Number.isFinite(params.limit) ? Math.trunc(params.limit) : 50;
+    const rawOffset = typeof params.offset === "number" && Number.isFinite(params.offset) ? Math.trunc(params.offset) : 0;
+    const limit = Math.min(Math.max(rawLimit, 1), 1000);
+    const offset = Math.min(Math.max(rawOffset, 0), Number.MAX_SAFE_INTEGER);
 
     const countRow = this.db
       .prepare(`SELECT COUNT(*) as total FROM techniques t ${joinSql} ${whereSql}`)
@@ -676,25 +674,8 @@ export class CatalogDB implements CatalogStore {
       lab_ids: row.lab_ids_csv ? row.lab_ids_csv.split(",").sort() : [],
     });
 
-    if (q && q.trim()) {
-      const like = `%${q.trim()}%`;
-      const rows = this.db
-        .prepare(
-          `SELECT s.id as url, s.title, s.kind, s.host,
-                  COUNT(DISTINCT ts.technique_id) as technique_count,
-                  GROUP_CONCAT(DISTINCT ts.technique_id) as tech_ids_csv,
-                  GROUP_CONCAT(DISTINCT rs.recipe_id) as recipe_ids_csv,
-                  GROUP_CONCAT(DISTINCT ls.lab_id) as lab_ids_csv
-           FROM sources s
-           LEFT JOIN technique_sources ts ON ts.source_id = s.id
-           LEFT JOIN recipe_sources rs ON rs.source_id = s.id
-           LEFT JOIN lab_sources ls ON ls.source_id = s.id
-           WHERE s.title LIKE ? OR s.id LIKE ? OR s.host LIKE ? OR ts.technique_id LIKE ? OR rs.recipe_id LIKE ? OR ls.lab_id LIKE ?
-           GROUP BY s.id ORDER BY technique_count DESC, s.title ASC LIMIT 2000`,
-        )
-        .all(like, like, like, like, like, like) as Parameters<typeof mapRow>[0][];
-      return rows.map(mapRow);
-    }
+    // Match whole sources so the joins still contribute every linked ID to the aggregates.
+    const needle = q?.trim().toLowerCase() ?? "";
     const rows = this.db
       .prepare(
         `SELECT s.id as url, s.title, s.kind, s.host,
@@ -706,9 +687,20 @@ export class CatalogDB implements CatalogStore {
          LEFT JOIN technique_sources ts ON ts.source_id = s.id
          LEFT JOIN recipe_sources rs ON rs.source_id = s.id
          LEFT JOIN lab_sources ls ON ls.source_id = s.id
+         WHERE $q = ''
+            OR instr(lower(s.title), $q) > 0
+            OR instr(lower(s.id), $q) > 0
+            OR instr(lower(s.host), $q) > 0
+            OR s.id IN (
+              SELECT source_id FROM technique_sources WHERE instr(technique_id, $q) > 0
+              UNION ALL
+              SELECT source_id FROM recipe_sources WHERE instr(recipe_id, $q) > 0
+              UNION ALL
+              SELECT source_id FROM lab_sources WHERE instr(lab_id, $q) > 0
+            )
          GROUP BY s.id ORDER BY technique_count DESC, s.title ASC LIMIT 2000`,
       )
-      .all() as Parameters<typeof mapRow>[0][];
+      .all({ $q: needle }) as Parameters<typeof mapRow>[0][];
     return rows.map(mapRow);
   }
 }

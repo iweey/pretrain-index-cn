@@ -39,9 +39,9 @@ observations:
     outcome: positive
     metric: "infilling_vs_ltr_perplexity"
     delta: "Established the 'FIM-for-free' property: applying character-level FIM transformation to 50% of training documents unlocked strong code/text infilling with virtually zero degradation to standard left-to-right test loss"
-    notes: "Showed 50% joint PSM+SPM rate gives the best general balance; 90% FIM is stronger for pure code-infilling models (StarCoder/Qwen-Coder) but starts mildly hurting pure LTR."
+    notes: "Joint PSM+SPM training (FIM rate split evenly between the two formats) showed positive transfer between them (Section 4.3, Table 1). In the code-domain FIM-rate ablation, higher rates improved infilling pass rates while left-to-right test loss showed no noticeable degradation up to a 90% rate and worsened only at 100%; the paper's recommendations (Section 8.1) call any rate between 50% and 90% reasonable."
     source_url: "https://arxiv.org/abs/2207.14255"
-    locator: "Section 3-4, Figure 2-4, Table 1"
+    locator: "Section 3-4, Figure 2-5, Table 1; Section 8.1"
 sources:
   - title: "Efficient Training of Language Models to Fill in the Middle"
     url: "https://arxiv.org/abs/2207.14255"

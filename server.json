@@ -3,8 +3,8 @@
   "name": "io.github.Sudhendra/pretrain-index",
   "title": "pretrain-index",
   "description": "Pre-training knowledge base, lite-graph & 24 frontier lab fleets: 354 specs, 1,450 edges & MCP.",
-  "version": "0.5.0",
-  "websiteUrl": "https://pretrain-index.pages.dev",
+  "version": "0.5.1",
+  "websiteUrl": "https://pretrainindex.org",
   "repository": {
     "url": "https://github.com/Sudhendra/pretrain-index",
     "source": "github"
@@ -12,7 +12,7 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://pretrain-index.pages.dev/mcp"
+      "url": "https://pretrainindex.org/mcp"
     }
   ]
 }

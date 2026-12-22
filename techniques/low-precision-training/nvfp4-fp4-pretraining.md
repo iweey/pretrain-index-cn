@@ -48,10 +48,10 @@ observations:
       hardware: "Blackwell (sm_100)"
     outcome: positive
     metric: "val_loss_and_downstream_vs_fp8"
-    delta: "Matched FP8 baseline validation loss and MMLU-Pro / coding / math accuracy across a full 10-trillion-token run; removing stochastic rounding or RHT caused clear loss degradation"
+    delta: "Tracked FP8 baseline validation loss within 1% during the stable phase (just over 1.5% during the final LR decay) and matched MMLU-Pro (62.58 vs 62.62) and math accuracy across a full 10-trillion-token run, while coding trailed FP8 (Code 56.67 vs 59.52; the authors suspect noisy evaluation); removing stochastic rounding or RHT caused clear loss degradation"
     notes: "Roughly ~15% of linear layers (predominantly toward the end of the network, plus embeddings/lm_head/norms/attention) were kept in higher precision (BF16/FP32), and switching the final cooldown phase to higher precision closed any residual gap."
     source_url: "https://arxiv.org/abs/2509.25149"
-    locator: "Section 3-5, Figure 1-6"
+    locator: "Section 3-5, Figure 1-6, Table 2"
   - source_label: "Pretraining large language models with MXFP4 on Native FP4 Hardware (Cim et al., 2026)"
     date: "2026-08"
     scale:

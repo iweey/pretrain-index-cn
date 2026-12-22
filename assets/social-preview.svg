@@ -51,10 +51,10 @@
     <g transform="translate(684, 4)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
       <rect x="0" y="0" width="262" height="32" rx="6" fill="#151518" stroke="#27272c" stroke-width="1"/>
       <circle cx="16" cy="16" r="4" fill="#5ca8d8"/>
-      <text x="30" y="21" fill="#ededec" font-size="13" font-weight="600">pretrain-index.pages.dev</text>
+      <text x="30" y="21" fill="#ededec" font-size="13" font-weight="600">pretrainindex.org</text>
 
       <rect x="274" y="0" width="178" height="32" rx="6" fill="#151518" stroke="#27272c" stroke-width="1"/>
-      <text x="363" y="21" text-anchor="middle" fill="#8e8e93" font-size="12.5" font-weight="500">v0.3.0 · CC0-1.0</text>
+      <text x="363" y="21" text-anchor="middle" fill="#8e8e93" font-size="12.5" font-weight="500">v0.5.1 · CC0-1.0</text>
     </g>
   </g>
 
@@ -98,7 +98,7 @@
       <line x1="0" y1="0" x2="572" y2="0" stroke="#232328" stroke-width="1"/>
 
       <g transform="translate(0, 32)">
-        <text x="0" y="0" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">331</text>
+        <text x="0" y="0" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">354</text>
         <text x="0" y="21" fill="#8e8e93" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="1">TECHNIQUES</text>
         <!-- Segmented bar -->
         <g transform="translate(0, 30)">
@@ -112,7 +112,7 @@
       </g>
 
       <g transform="translate(116, 32)">
-        <text x="0" y="0" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">1,347</text>
+        <text x="0" y="0" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">1,450</text>
         <text x="0" y="21" fill="#8e8e93" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="1">GRAPH EDGES</text>
         <g transform="translate(0, 30)">
           <rect x="0" y="0" width="12" height="5" fill="#5ca8d8"/>
@@ -138,7 +138,7 @@
       </g>
 
       <g transform="translate(382, 32)">
-        <text x="0" y="0" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">30</text>
+        <text x="0" y="0" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">39</text>
         <text x="0" y="21" fill="#8e8e93" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="1">RECIPES</text>
         <g transform="translate(0, 30)">
           <rect x="0" y="0" width="12" height="5" fill="#d6bf9a"/>
@@ -150,7 +150,7 @@
       </g>
 
       <g transform="translate(486, 32)">
-        <text x="0" y="0" fill="#5ca8d8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">729</text>
+        <text x="0" y="0" fill="#5ca8d8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700">1,105</text>
         <text x="0" y="21" fill="#8e8e93" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="1">SOURCES</text>
         <g transform="translate(0, 30)">
           <rect x="0" y="0" width="12" height="5" fill="#5ca8d8"/>
@@ -240,7 +240,7 @@
     <g transform="translate(24, 344)">
       <rect x="0" y="0" width="476" height="48" rx="6" fill="#0d0d0f" stroke="#25252b" stroke-width="1"/>
       <text x="16" y="20" fill="#5ca8d8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">MCP</text>
-      <text x="50" y="20" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">https://pretrain-index.pages.dev/mcp</text>
+      <text x="50" y="20" fill="#ededec" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">https://pretrainindex.org/mcp</text>
       <text x="16" y="38" fill="#8e8e93" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">/docs/ Scalar OpenAPI · /api/v1/index.jsonl · /AGENTS.md</text>
     </g>
   </g>

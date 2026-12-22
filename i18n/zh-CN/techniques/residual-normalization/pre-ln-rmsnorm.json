@@ -1,5 +1,5 @@
 {
-  "source_sha": "37185e831ecb0dd6",
+  "source_sha": "f03b1d04daff66b9",
   "name": "前置均方根归一化（Pre-LN with RMSNorm）",
   "summary": "将省去均值中心化的均方根归一化（RMSNorm）置于每个 Transformer 子层的输入端而非残差加法之后，从而稳定梯度流并降低归一化计算开销。",
   "ai_guide": {
@@ -11,13 +11,13 @@
     {
       "source_label": "Root Mean Square Layer Normalization (Zhang & Sennrich)",
       "metric": "wall_clock_step_time",
-      "delta": "在 65M–210M 规模上保持与 LayerNorm 持平的 BLEU / loss，同时将归一化环节开销加速 7% 至 64%",
-      "notes": "省去均值减法的同时完整保留了尺度缩放不变性（re-scaling invariance）。"
+      "delta": "在论文测试的各模型上，相比 LayerNorm 运行耗时降低 7% 至 64%，任务性能持平。",
+      "notes": "去掉均值减法同时保留重缩放不变性。其中 7% 端对应 Transformer 上的 RMSNorm（表 4：每千步耗时减少 6.9%，BLEU 相当）；64% 端对应排序嵌入模型上的部分 pRMSNorm 变体（表 8：每百步耗时减少 63.9%，而标准 RMSNorm 为 40.8%）。"
     },
     {
       "source_label": "2 OLMo 2 Furious (AllenAI)",
       "metric": "grad_norm_stability",
-      "delta": "在 7B–32B（4T–6T tokens, BF16）规模上，纯 Pre-LN 依然出现残差流增长尖峰；通过引入子层后 RMSNorm 与 QK-Norm 得以缓解",
+      "delta": "相比前置注意力归一化，在注意力与 MLP 输出端施加 RMSNorm 并结合 QK-Norm，有效抑制了梯度 L2 范数的增长与尖峰（尖峰得分从 0.108 降至 0.069）。",
       "notes": "在数万亿 token 规模下，仅靠 Pre-LN 无法限制注意力 logit 或深层残差增长。"
     }
   ],

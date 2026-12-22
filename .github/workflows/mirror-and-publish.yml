@@ -1,0 +1,106 @@
+name: Mirror to Codeberg & Sync Hugging Face Dataset
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      sync_hf:
+        description: "Force sync Hugging Face Dataset (Sudhendra/pretrain-index)"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  mirror-codeberg:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if CODEBERG_DEPLOY_KEY is configured
+        id: keycheck
+        env:
+          KEY: ${{ secrets.CODEBERG_DEPLOY_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "CODEBERG_DEPLOY_KEY secret not set; skipping Codeberg mirror."
+          fi
+
+      - name: Mirror main and tags to Codeberg
+        if: steps.keycheck.outputs.configured == 'true'
+        env:
+          CODEBERG_DEPLOY_KEY: ${{ secrets.CODEBERG_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$CODEBERG_DEPLOY_KEY" > ~/.ssh/codeberg_deploy_key
+          chmod 600 ~/.ssh/codeberg_deploy_key
+          ssh-keyscan -H codeberg.org >> ~/.ssh/known_hosts
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/codeberg_deploy_key -o IdentitiesOnly=yes" \
+            git push --force git@codeberg.org:Sudhendra/pretrain-index.git \
+            refs/heads/main:refs/heads/main --tags
+
+  sync-huggingface:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.sync_hf)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if HF_TOKEN is configured
+        id: hfcheck
+        env:
+          TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "HF_TOKEN secret not set; skipping Hugging Face dataset sync."
+          fi
+
+      - name: Setup Node.js & export HF dataset
+        if: steps.hfcheck.outputs.configured == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Export structured JSONL dataset & card
+        if: steps.hfcheck.outputs.configured == 'true'
+        run: |
+          npm ci
+          npm run export:hf
+
+      - name: Upload to Hugging Face Dataset (Sudhendra/pretrain-index)
+        if: steps.hfcheck.outputs.configured == 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 -m pip install --quiet huggingface_hub
+          python3 - <<'EOF'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo_id = "Sudhendra/pretrain-index"
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True, private=False)
+          tag = os.environ.get("RELEASE_TAG") or "latest"
+          api.upload_folder(
+              folder_path=".generated/hf-dataset",
+              repo_id=repo_id,
+              repo_type="dataset",
+              commit_message=f"Sync pretrain-index dataset ({tag})",
+              delete_patterns=["data/*.jsonl"],
+          )
+          print(f"Synced https://huggingface.co/datasets/{repo_id} ({tag})")
+          EOF

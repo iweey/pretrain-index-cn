@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { ROOT_DIR } from "../src/schema.ts";
+
+test("catalog commands run from a clean checkout with spaces in its path", async (t) => {
+  // Stay under the project for dependency resolution, but never reuse its generated artifacts.
+  const cwd = mkdtempSync(join(ROOT_DIR, ".test checkout-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const inputs = ["src", "web", "taxonomy.yaml", "AGENTS.md", "techniques", "recipes", "playbooks", "open-problems", "labs"];
+  for (const name of inputs) {
+    cpSync(join(ROOT_DIR, name), join(cwd, name), { recursive: true });
+  }
+  const run = (file: string) => execFileSync(process.execPath, ["--import", "tsx", file], { cwd });
+
+  await t.test("build writes the database, manifest and worker bundle", () => {
+    run("src/build.ts");
+    assert.ok(statSync(join(cwd, ".generated/catalog.sqlite")).size > 0);
+    const manifest = JSON.parse(readFileSync(join(cwd, ".generated/static/manifest.json"), "utf8"));
+    const bundle = JSON.parse(readFileSync(join(cwd, ".generated/worker-bundle.json"), "utf8"));
+    assert.ok(manifest.counts.techniques > 0);
+    assert.equal(bundle.techniques.length, manifest.counts.techniques);
+  });
+
+  await t.test("generate:sources writes repository-relative Markdown links", () => {
+    run("src/generate-sources.ts");
+    const sources = readFileSync(join(cwd, "SOURCES.md"), "utf8");
+    const links = [...sources.matchAll(/\]\(((?:techniques|recipes|labs)[/\\][^)]+)\)/g)];
+    assert.ok(links.length > 0);
+    for (const [, path] of links) {
+      assert.doesNotMatch(path, /\\/);
+      assert.ok(statSync(join(cwd, path)).isFile());
+    }
+  });
+});

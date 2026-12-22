@@ -1,5 +1,5 @@
 {
-  "source_sha": "3915c65c761c92b9",
+  "source_sha": "b7b1b7d81cda8d19",
   "name": "Dion3 / NorDion2（全栈正交化更新与 Gram Newton-Schulz）",
   "summary": "分布式 Muon/NorMuon 的全栈重塑方案，融合了四大创新：（1）带 t=3 重启的稳定化 float16 Gram Newton-Schulz；（2）面向 Hopper/Blackwell 的对称下三角 CuteDSL GEMM 内核；（3）结合 NorMuon 逐神经元归一化与 sqrt(1/f) 学习率迁移律的 Dion2 式分片 Top-L1 行正交化；（4）按形状分组的超大批量（megabatched）FSDP2 通信——将 Muon 优化器单步耗时缩短高达 6.5 倍，同时改善 1B–14B 验证集 Loss。",
   "ai_guide": {
@@ -11,7 +11,7 @@
     {
       "source_label": "Dion3: Full-Stack Orthogonal Updates（Amsel, Zhang, Ahn, Naeimi, Feng, Chen, Dao & Langford, 2026）",
       "metric": "val_loss_and_lr_scaling_law",
-      "delta": "所有 Dion3 分数比例设置（f=1/2、1/8、1/16）在整个训练过程中均比精调 NorMuon 低约 0.01 CE，其中 f=1/8 达到最低最终 Loss；最优学习率按 eta * sqrt(f) ≈ 0.01 干净迁移",
+      "delta": "Gram NS 搭配对称 CuteDSL Kernel 带来 1.5 倍以上“免费午餐”加速（在 MoE / Gemma alpha=8 上达 2.0 倍）；叠加分数子集更新后优化器总加速达 3.6 倍（f=1/2）至 6.5 倍（f=1/4）；巨批次（megabatching）将 1B/8 分片单步耗时降低 35%，14B/32 分片（4 节点）降低 6%。",
       "notes": "证明仅用误差反馈和 NorMuon 逐行归一化更新动量中 Top-L1 比例为 f 的行，不仅将计算/通信量降至 1/f，而且一旦学习率按 1/sqrt(f) 放大，效果还略优于全矩阵 NorMuon（f=1）。"
     },
     {

@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -17,4 +19,18 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - run: npm run lint:python
       - run: npm run build:worker
+
+      - name: Live-verify changed PR citations (arXiv + DOI + HTTP)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          CHANGED=$(git diff --name-only --diff-filter=AM "origin/${BASE_REF}...HEAD" -- 'techniques/**/*.md' 'recipes/*.md' 'labs/**/*.md' | paste -sd ',' -)
+          if [ -n "$CHANGED" ]; then
+            echo "Live-verifying sources in changed files: $CHANGED"
+            npm run verify:sources -- --strict-titles --files "$CHANGED"
+          else
+            echo "No technique/recipe/lab Markdown files changed; skipping live citation check."
+          fi

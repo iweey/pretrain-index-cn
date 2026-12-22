@@ -4,6 +4,7 @@ lab: example-lab # must match parent folder name under labs/<lab-id>/
 kind: model # model | hardware | ops | data | note
 title: Example Model / Hardware Deep-Dive
 year: 2026
+last_verified: "2026-12-20" # optional YYYY-MM-DD freshness date
 summary: Concise 1-2 sentence summary of what this focused sub-dossier covers for this lab.
 techniques:
   - qk-norm

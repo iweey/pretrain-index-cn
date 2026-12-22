@@ -1,5 +1,5 @@
 {
-  "source_sha": "b81bcb24bfb84cdc",
+  "source_sha": "3bd0bdbd2fe73967",
   "name": "OpenAI",
   "summary": "闭源前沿先驱，已全面走出 Azure 单云独占格局并横跨 7 条芯片/云算力路线（Stargate、Azure GB300 NVL72、NVIDIA 10 GW、AMD 6 GW MI450、Broadcom 10 GW + Jalapeño ASIC、AWS 2 GW Trainium3/4、Cerebras WSE-3），也是 Triton、µP 谱系、TopK SAE、权重稀疏 Transformer 与 gpt-oss 的缔造者。",
   "ai_guide": {

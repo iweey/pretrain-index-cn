@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+title: "pretrain-index: Foundation Model Pre-Training Knowledge Base & Lite-Graph"
+message: "If you reference or build upon pretrain-index in research, tooling, or pre-training pipelines, please cite it using the metadata below."
+type: dataset
+authors:
+  - given-names: Sudhendra
+    family-names: Kambhamettu
+    alias: Sudhendra
+version: "0.5.1"
+date-released: "2026-12-21"
+doi: "10.5281/zenodo.25500092"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25500092"
+    description: "Zenodo Concept DOI (always resolves to the latest version)"
+  - type: doi
+    value: "10.5281/zenodo.25500093"
+    description: "Zenodo Version DOI for v0.5.1"
+license: CC0-1.0
+repository-code: "https://github.com/Sudhendra/pretrain-index"
+url: "https://pretrainindex.org"
+abstract: >-
+  A Markdown-first, agent-optimized index and typed lite-graph of foundation
+  model pre-training techniques, milestone recipes, frontier lab hardware and
+  methodology dossiers, symptom-driven engineering playbooks, and active open
+  problems across all eras, scales, and modalities. Compiled clean-room under
+  CC0-1.0 from live-verified primary literature with explicit T1-T5 epistemic
+  tiers and disclosure boundaries.
+keywords:
+  - foundation-models
+  - pre-training
+  - large-language-models
+  - multimodal-models
+  - machine-learning-systems
+  - knowledge-graph
+  - open-science
+  - model-context-protocol

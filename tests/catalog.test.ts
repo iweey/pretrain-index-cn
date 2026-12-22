@@ -180,6 +180,203 @@ describe("pretrain-index corpus & engine", () => {
     assert.ok((db.getLab("deepseek")?.documents.length ?? 0) >= 1);
   });
 
+  it("preserves source counts and all linked IDs when searching by a single association", () => {
+    const technique = "aux-loss-free-moe-balancing";
+    const shared = bundle.sources.find((s) => s.technique_ids.includes(technique) && s.technique_count > 1);
+    assert.ok(shared, "expected a source shared by multiple techniques");
+    assert.deepEqual(db.listSources(technique).find((s) => s.url === shared.url), shared);
+
+    for (const q of [technique, "deepseek-v3-stack", " OpenAI "]) {
+      assert.deepEqual(db.listSources(q), memStore.listSources(q), `source search mismatch for ${q}`);
+    }
+  });
+
+  it("treats SQL wildcard characters literally in source searches", () => {
+    for (const q of ["_", "%"]) {
+      const actual = db.listSources(q);
+      const expected = memStore.listSources(q);
+      assert.equal(actual.length, expected.length, `source count mismatch for ${q}`);
+      assert.deepEqual(actual, expected);
+    }
+  });
+
+  it("finds every technique by its own id slug in both SQLite and MemoryCatalogStore", () => {
+    const missedDb: string[] = [];
+    const missedMem: string[] = [];
+    for (const t of bundle.techniques) {
+      const id = t.meta.id;
+      if (!db.searchTechniques({ q: id, limit: 1000 }).items.some((item) => item.id === id)) {
+        missedDb.push(id);
+      }
+      if (!memStore.searchTechniques({ q: id, limit: 1000 }).items.some((item) => item.id === id)) {
+        missedMem.push(id);
+      }
+    }
+    assert.deepEqual(missedDb, [], `SQLite FTS5 missed technique IDs: ${missedDb.slice(0, 10).join(", ")}`);
+    assert.deepEqual(missedMem, [], `MemoryCatalogStore missed technique IDs: ${missedMem.slice(0, 10).join(", ")}`);
+  });
+
+  it("maintains case-insensitive tag filter parity between SQLite and MemoryCatalogStore", () => {
+    const cases: Array<[Record<string, string>, Record<string, string>]> = [
+      [{ modality: "TEXT" }, { modality: "text" }],
+      [{ scale: "FRONTIER" }, { scale: "frontier" }],
+      [{ axis: "STABILITY" }, { axis: "stability" }],
+      [{ symptom: "LOSS-SPIKE" }, { symptom: "loss-spike" }],
+      [{ category: "ATTENTION-MECHANISMS" }, { category: "attention-mechanisms" }],
+    ];
+    for (const [upper, lower] of cases) {
+      const dbUpper = db.searchTechniques({ ...upper, limit: 1000 });
+      const dbLower = db.searchTechniques({ ...lower, limit: 1000 });
+      const memUpper = memStore.searchTechniques({ ...upper, limit: 1000 });
+      const memLower = memStore.searchTechniques({ ...lower, limit: 1000 });
+
+      assert.ok(dbUpper.total > 0, `expected matches for ${JSON.stringify(upper)}`);
+      assert.equal(dbUpper.total, dbLower.total, `SQLite case mismatch for ${JSON.stringify(upper)}`);
+      assert.equal(memUpper.total, memLower.total, `Memory case mismatch for ${JSON.stringify(upper)}`);
+      assert.deepEqual(
+        memUpper.items.map((t) => t.id).sort(),
+        dbUpper.items.map((t) => t.id).sort(),
+        `store parity mismatch for ${JSON.stringify(upper)}`,
+      );
+    }
+  });
+
+  it("handles FTS operator literals, hyphenated/backslash queries, and punctuation-only queries consistently", () => {
+    const totalCount = bundle.techniques.length;
+
+    // Quoted operator words must filter as literal search terms rather than being stripped into an empty query
+    const dbNot = db.searchTechniques({ q: "not", limit: 1000 });
+    const memNot = memStore.searchTechniques({ q: "not", limit: 1000 });
+    assert.ok(dbNot.total > 0 && dbNot.total < totalCount, `SQLite q="not" should filter results, got ${dbNot.total}`);
+    assert.equal(memNot.total, dbNot.total, `Memory q="not" count mismatch: ${memNot.total} vs ${dbNot.total}`);
+
+    // Hyphenated queries preserve phrase precision (not split into broad AND bags)
+    const dbZLoss = db.searchTechniques({ q: "z-loss", limit: 1000 });
+    const memZLoss = memStore.searchTechniques({ q: "z-loss", limit: 1000 });
+    assert.ok(dbZLoss.total > 0 && dbZLoss.total < 30, `SQLite q="z-loss" lost phrase precision: ${dbZLoss.total}`);
+    assert.equal(memZLoss.total, dbZLoss.total, `Memory q="z-loss" count mismatch: ${memZLoss.total} vs ${dbZLoss.total}`);
+    assert.equal(dbZLoss.items[0]?.id, "z-loss");
+    assert.ok(memZLoss.items.slice(0, 3).some((item) => item.id === "z-loss"));
+
+    const dbMtp = db.searchTechniques({ q: "multi-token-prediction", limit: 1000 });
+    const memMtp = memStore.searchTechniques({ q: "multi-token-prediction", limit: 1000 });
+    assert.ok(dbMtp.total > 0 && dbMtp.total < 20, `SQLite q="multi-token-prediction" lost phrase precision: ${dbMtp.total}`);
+    assert.equal(memMtp.total, dbMtp.total, `Memory q="multi-token-prediction" count mismatch: ${memMtp.total} vs ${dbMtp.total}`);
+    assert.equal(dbMtp.items[0]?.id, "multi-token-prediction");
+    assert.ok(memMtp.items.slice(0, 3).some((item) => item.id === "multi-token-prediction"));
+
+    // Versioned and decimal queries preserve phrase precision across both stores
+    for (const [q, expectedMax, expectedId] of [
+      ["v3.2", 5, "deepseek-sparse-attention-dsa"],
+      ["deepseek-v3.2", 5, "deepseek-sparse-attention-dsa"],
+      ["1.58", 5, "bitnet-158-qat-from-scratch"],
+    ] as const) {
+      const dbRes = db.searchTechniques({ q, limit: 1000 });
+      const memRes = memStore.searchTechniques({ q, limit: 1000 });
+      assert.ok(dbRes.total > 0 && dbRes.total <= expectedMax, `SQLite q=${JSON.stringify(q)} lost phrase precision: ${dbRes.total}`);
+      assert.equal(memRes.total, dbRes.total, `Memory q=${JSON.stringify(q)} count mismatch: ${memRes.total} vs ${dbRes.total}`);
+      assert.deepEqual(
+        memRes.items.map((item) => item.id).sort(),
+        dbRes.items.map((item) => item.id).sort(),
+        `ID parity mismatch for q=${JSON.stringify(q)}`,
+      );
+      assert.ok(dbRes.items.some((item) => item.id === expectedId), `expected ${expectedId} for q=${JSON.stringify(q)}`);
+    }
+
+    // Fresh MemoryCatalogStore lazily populates and caches search text only when a non-empty q runs
+    let aliasReads = 0;
+    const spiedBundle: WorkerBundle = {
+      ...bundle,
+      techniques: bundle.techniques.map((t) => {
+        const meta = Object.create(t.meta) as typeof t.meta;
+        Object.defineProperty(meta, "aliases", {
+          enumerable: true,
+          get() {
+            aliasReads += 1;
+            return t.meta.aliases;
+          },
+        });
+        return { ...t, meta };
+      }),
+    };
+    const freshMem = new MemoryCatalogStore(spiedBundle);
+    assert.equal(aliasReads, 0, "constructor must not eagerly normalize search text");
+    assert.ok(freshMem.searchTechniques({ category: "attention-mechanisms", limit: 1000 }).total > 0);
+    assert.equal(freshMem.searchTechniques({ q: "...", limit: 1000 }).total, totalCount);
+    assert.equal(aliasReads, 0, "non-q and punctuation-only queries must not normalize search text");
+
+    const filteredMem = freshMem.searchTechniques({ modality: "robotics-action", q: "flow", limit: 1000 });
+    assert.ok(filteredMem.items.some((item) => item.id === "vla-action-tokenization-and-chunking"));
+    assert.ok(aliasReads > 0 && aliasReads < totalCount, `filtered q should normalize only matching subset, got ${aliasReads}`);
+
+    const coldVersioned = freshMem.searchTechniques({ q: "deepseek-v3.2", limit: 1000 });
+    assert.equal(aliasReads, totalCount, "unfiltered q should lazily normalize remaining techniques");
+    const warmVersioned = freshMem.searchTechniques({ q: "deepseek-v3.2", limit: 1000 });
+    assert.equal(aliasReads, totalCount, "subsequent q searches must reuse cached normalized text");
+    assert.deepEqual(warmVersioned, coldVersioned);
+    assert.deepEqual(
+      coldVersioned.items.map((item) => item.id).sort(),
+      db.searchTechniques({ q: "deepseek-v3.2", limit: 1000 }).items.map((item) => item.id).sort(),
+    );
+
+    // Hyphenated multi-word queries and backslash-separated queries should return valid matches in both stores
+    for (const q of ["loss-spike", "kv-cache", "qk\\norm"]) {
+      const dbRes = db.searchTechniques({ q, limit: 1000 });
+      const memRes = memStore.searchTechniques({ q, limit: 1000 });
+      assert.ok(dbRes.total > 0, `SQLite expected hits for ${q}`);
+      assert.ok(memRes.total > 0, `Memory expected hits for ${q}`);
+    }
+
+    // Empty and punctuation-only queries should be treated identically as unfiltered queries
+    for (const q of ["", "   ", "---", "...", "!!!", "\\", '""']) {
+      const dbRes = db.searchTechniques({ q, limit: 1000 });
+      const memRes = memStore.searchTechniques({ q, limit: 1000 });
+      assert.equal(dbRes.total, totalCount, `SQLite punctuation query ${JSON.stringify(q)} should not filter`);
+      assert.equal(memRes.total, totalCount, `Memory punctuation query ${JSON.stringify(q)} should not filter`);
+    }
+  });
+
+  it("guards non-finite numeric search params against crashes and parity drift", () => {
+    const totalCount = bundle.techniques.length;
+    const cases = [
+      { limit: Number.NaN },
+      { limit: Number.POSITIVE_INFINITY },
+      { limit: Number.NEGATIVE_INFINITY },
+      { offset: Number.NaN },
+      { offset: Number.POSITIVE_INFINITY },
+      { era_min: Number.NaN, era_max: Number.NaN },
+    ];
+    for (const params of cases) {
+      const dbRes = db.searchTechniques(params);
+      const memRes = memStore.searchTechniques(params);
+      assert.equal(dbRes.total, totalCount, `SQLite total mismatch for ${JSON.stringify(params)}`);
+      assert.equal(memRes.total, totalCount, `Memory total mismatch for ${JSON.stringify(params)}`);
+      assert.equal(dbRes.items.length, 50, `SQLite default limit fallback mismatch for ${JSON.stringify(params)}`);
+      assert.equal(memRes.items.length, 50, `Memory default limit fallback mismatch for ${JSON.stringify(params)}`);
+    }
+
+    // Large finite offset >= 2^63 must clamp safely instead of triggering SQLite datatype mismatch
+    const dbHugeOffset = db.searchTechniques({ offset: 1e20 });
+    const memHugeOffset = memStore.searchTechniques({ offset: 1e20 });
+    assert.equal(dbHugeOffset.total, totalCount);
+    assert.equal(memHugeOffset.total, totalCount);
+    assert.equal(dbHugeOffset.items.length, 0);
+    assert.equal(memHugeOffset.items.length, 0);
+
+    // Float and negative limit/offset values truncate and clamp consistently across both stores
+    const dbFloatNeg = db.searchTechniques({ limit: 1.9, offset: -5 });
+    const memFloatNeg = memStore.searchTechniques({ limit: 1.9, offset: -5 });
+    assert.equal(dbFloatNeg.items.length, 1);
+    assert.equal(memFloatNeg.items.length, 1);
+    assert.equal(dbFloatNeg.items[0]?.id, memFloatNeg.items[0]?.id);
+
+    const dbZeroLimit = db.searchTechniques({ limit: 0, offset: 1.9 });
+    const memZeroLimit = memStore.searchTechniques({ limit: 0, offset: 1.9 });
+    assert.equal(dbZeroLimit.items.length, 1);
+    assert.equal(memZeroLimit.items.length, 1);
+    assert.equal(dbZeroLimit.items[0]?.id, memZeroLimit.items[0]?.id);
+  });
+
   it("serves all HTTP API, OpenAPI, Scalar, UI, and Streamable HTTP /mcp endpoints cleanly on both stores", async () => {
     const apps = [
       { label: "node-sqlite", app: createApp(db, createNodeAssetProvider()) },
@@ -226,6 +423,13 @@ describe("pretrain-index corpus & engine", () => {
       assert.equal(docsRes.status, 200);
       const docsHtml = await docsRes.text();
       assert.ok(docsHtml.includes('href="/"'), `${label} /docs/ should include home navigation link`);
+
+      // Large finite offset must return 200 OK cleanly over HTTP on both stores
+      const hugeOffsetRes = await app.request("/api/v1/techniques?offset=1e20");
+      assert.equal(hugeOffsetRes.status, 200, `${label} expected 200 for offset=1e20`);
+      const hugeOffsetJson = (await hugeOffsetRes.json()) as { total: number; items: unknown[] };
+      assert.equal(hugeOffsetJson.total, bundle.techniques.length);
+      assert.equal(hugeOffsetJson.items.length, 0);
 
       // 404 check
       const notFound = await app.request("/api/v1/techniques/does-not-exist-xyz");

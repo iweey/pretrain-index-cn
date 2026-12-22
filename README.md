@@ -1,6 +1,8 @@
 # pretrain-index
 
-**Live:** [https://pretrain-index.pages.dev](https://pretrain-index.pages.dev) · **Scalar API Docs:** [/docs/](https://pretrain-index.pages.dev/docs/) · **Remote MCP:** `https://pretrain-index.pages.dev/mcp` · **Agent Playbook:** [/AGENTS.md](https://pretrain-index.pages.dev/AGENTS.md)
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25500092-blue.svg)](https://doi.org/10.5281/zenodo.25500092)
+
+**Live:** [https://pretrainindex.org](https://pretrainindex.org) · **Scalar API Docs:** [/docs/](https://pretrainindex.org/docs/) · **Remote MCP:** `https://pretrainindex.org/mcp` · **HF Dataset:** [Sudhendra/pretrain-index](https://huggingface.co/datasets/Sudhendra/pretrain-index) · **Codeberg Mirror:** [Sudhendra/pretrain-index](https://codeberg.org/Sudhendra/pretrain-index) · **Agent Playbook:** [/AGENTS.md](https://pretrainindex.org/AGENTS.md)
 
 A Markdown-first, agent-optimized index and lite-graph of foundation model pre-training techniques—from classic foundations to bleeding-edge methods and practitioner lore, across all **8 pillars (27 categories)**, **9 modalities** (text, vision, audio, video, native multimodal, world models, robotics/VLA, bio/scientific), and **all scale regimes** (`<500M` speedruns to `100B+` frontier runs).
 
@@ -18,7 +20,7 @@ A Markdown-first, agent-optimized index and lite-graph of foundation model pre-t
 
 Transparency about where information comes from and how reliable each claim is sits at the core of `pretrain-index`:
 
-- **Primary sources only:** Every technique (`354/354`), frontier lab dossier (`24/24`), and composed recipe cites verifiable, publicly accessible literature — peer-reviewed papers (`doi.org`, PMLR, USENIX), arXiv preprints and frontier technical reports (`arxiv.org`), and public open-source training codebases/logs (`github.com`, e.g., `KellerJordan/modded-nanogpt`, `karpathy/nanochat`, `ArcInstitute/evo2`, OLMo, DeepSeek, Meta, NVIDIA, Google DeepMind, Moonshot/Kimi, Physical Intelligence, Kyutai, Thinking Machines). See the complete auto-generated bibliography in [SOURCES.md](SOURCES.md) or browse interactively at [pretrain-index.pages.dev/#sources](https://pretrain-index.pages.dev/#sources).
+- **Primary sources only:** Every technique (`354/354`), frontier lab dossier (`24/24`), and composed recipe cites verifiable, publicly accessible literature — peer-reviewed papers (`doi.org`, PMLR, USENIX), arXiv preprints and frontier technical reports (`arxiv.org`), and public open-source training codebases/logs (`github.com`, e.g., `KellerJordan/modded-nanogpt`, `karpathy/nanochat`, `ArcInstitute/evo2`, OLMo, DeepSeek, Meta, NVIDIA, Google DeepMind, Moonshot/Kimi, Physical Intelligence, Kyutai, Thinking Machines). See the complete auto-generated bibliography in [SOURCES.md](SOURCES.md) or browse interactively at [pretrainindex.org/#sources](https://pretrainindex.org/#sources).
 - **Schema-enforced provenance:** Every empirical metric in `observations[]` is validated by [src/schema.ts](src/schema.ts) to require a valid `source_url` and a specific `locator` (`Table`, `Section`, `Fig.`, or `PR`).
 - **Honest epistemic tiers (`T1`–`T5`):** Claims are explicitly separated into replicated controlled ablations (`T1`), single controlled ablations (`T2`), unablated frontier production adoption (`T3`), practitioner lore (`T4`), and untested hypotheses (`T5`) so tribal knowledge is never disguised as controlled proof.
 - **How the initial corpus was compiled:** The v0.1 corpus was authored as clean-room original synthesis (CC0 1.0) using AI-assisted literature research grounded in primary sources, with zero copy-pasted paper text, zero NDA/proprietary material, and independent minimal pseudocode. Like any living technical reference, errors or stale verdicts can happen — if you spot a broken link, misattributed metric, or outdated scaling claim, please open a [Citation Audit issue](.github/ISSUE_TEMPLATE/broken-citation.md) or submit a PR.
@@ -72,16 +74,16 @@ Exposes **13 read-only tools** (`get_manifest`, `search_techniques`, `get_techni
     }
   }
   ```
-- **Remote Streamable HTTP:** Connect any MCP client directly to `https://pretrain-index.pages.dev/mcp` (or `http://127.0.0.1:4174/mcp` locally).
+- **Remote Streamable HTTP:** Connect any MCP client directly to `https://pretrainindex.org/mcp` (or `http://127.0.0.1:4174/mcp` locally).
 
 ### HTTP API & Scalar Docs
 
-- Workbench UI: `https://pretrain-index.pages.dev/`
-- Scalar API Reference: `https://pretrain-index.pages.dev/docs/`
-- Streamable HTTP MCP: `https://pretrain-index.pages.dev/mcp`
-- Agent Playbook: `https://pretrain-index.pages.dev/AGENTS.md`
-- Compact Index (JSONL): `https://pretrain-index.pages.dev/api/v1/index.jsonl`
-- Lite-Graph JSON: `https://pretrain-index.pages.dev/api/v1/graph.json`
+- Workbench UI: `https://pretrainindex.org/`
+- Scalar API Reference: `https://pretrainindex.org/docs/`
+- Streamable HTTP MCP: `https://pretrainindex.org/mcp`
+- Agent Playbook: `https://pretrainindex.org/AGENTS.md`
+- Compact Index (JSONL): `https://pretrainindex.org/api/v1/index.jsonl`
+- Lite-Graph JSON: `https://pretrainindex.org/api/v1/graph.json`
 
 ### Deploy to Cloudflare Pages / Workers
 
@@ -89,7 +91,7 @@ Exposes **13 read-only tools** (`get_manifest`, `search_techniques`, `get_techni
 
 ```sh
 npm run build:worker   # builds corpus + Cloudflare Vite edge bundle
-npm run deploy:pages   # deploys UI, REST API, Scalar /docs/, and /mcp to pretrain-index.pages.dev
+npm run deploy:pages   # deploys UI, REST API, Scalar /docs/, and /mcp to pretrainindex.org
 ```
 
 ## Repository Layout
@@ -105,6 +107,21 @@ npm run deploy:pages   # deploys UI, REST API, Scalar /docs/, and /mcp to pretra
 - `src/` — Zero-bloat TypeScript validator, SQLite FTS5 + in-memory Worker compiler, Hono + Scalar API, MCP server, and CLI.
 - `web/` — Zero-framework vanilla HTML/CSS/JS workbench.
 - `tests/` — Automated `node:test` suite verifying schema, graph invariants, store parity, REST API, and MCP tools.
+
+## Citing pretrain-index
+
+`pretrain-index` is permanently archived on Zenodo (CERN). Please cite the **Concept DOI** (`10.5281/zenodo.25500092`), which always resolves to the latest version, or use GitHub's **Cite this repository** button backed by [CITATION.cff](CITATION.cff):
+
+```bibtex
+@dataset{kambhamettu2026pretrainindex,
+  author       = {Kambhamettu, Sudhendra},
+  title        = {pretrain-index: Foundation Model Pre-Training Knowledge Base \& Lite-Graph},
+  year         = {2026},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25500092},
+  url          = {https://doi.org/10.5281/zenodo.25500092}
+}
+```
 
 ## License
 

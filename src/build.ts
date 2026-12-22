@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { loadZhOverlay } from "./i18n.ts";
+import { pathToFileURL } from "node:url";
 import { validateCorpus } from "./parser.ts";
 import { loadTaxonomy, ROOT_DIR } from "./schema.ts";
 
@@ -54,7 +55,7 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
       CREATE TABLE techniques (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
-        category TEXT NOT NULL,
+        category TEXT NOT NULL COLLATE NOCASE,
         era INTEGER NOT NULL,
         summary TEXT NOT NULL,
         evidence_tier TEXT NOT NULL,
@@ -292,6 +293,7 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
       addTags("alias", m.aliases);
 
       const tagText = [
+        m.id,
         m.category,
         ...m.secondary_categories,
         ...m.aliases,
@@ -668,7 +670,7 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
 }
 
 // Run when invoked directly via `tsx src/build.ts`
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const stats = buildCatalog();
   console.log(
     `Built catalog.sqlite + static artifacts: ${stats.techniques} techniques, ${stats.recipes} recipes, ${stats.playbooks} playbooks, ${stats.openProblems} open problems, ${stats.labs} labs (+${stats.labDocs} sub-docs) (${stats.warnings} warning(s)).`,

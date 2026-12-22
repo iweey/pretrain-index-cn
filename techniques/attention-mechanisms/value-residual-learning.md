@@ -58,6 +58,20 @@ observations:
     notes: "Later speedrun iterations replaced/augmented v_1 reuse with dedicated token value embedding tables gated per layer."
     source_url: "https://github.com/KellerJordan/modded-nanogpt"
     locator: "README techniques list"
+  - source_label: "TinyStories on an M1 Pro (VincentLi1, MLX 0.33.0)"
+    date: "2026-12"
+    scale:
+      params_total: "9.7M (9,703,708)"
+      tokens: "19,273,728 vs 19,697,664"
+      seq_len: 512
+      precision: "BF16 compute, FP32 master weights"
+      hardware: "Apple M1 Pro, 14-core GPU, 16 GB"
+    outcome: positive
+    metric: "tinystories_val_loss_900s"
+    delta: "Adding first-layer value residuals: 1.612072 to 1.584224 (-0.027848 nats/token), throughput 21,413 to 21,885 tokens/s."
+    notes: "TinyStories V2 selection cross-entropy after 900 active training seconds. One tuning seed (191), 6,144 tokens/step, 131,072 validation tokens. Added 28 learned sigmoid gates to the 9,703,680-parameter NorMuon baseline, one per head in layers 2-8. Each initially mixed local and first-layer values equally. Throughput dipped transiently in r4 from 135 to 225 s, then recovered. The 2.2% higher token count in r5 cannot be attributed to value residuals alone."
+    source_url: "https://github.com/VincentLi1/tinystories-pretrain-index/blob/d5593168bdfc11ca41a7c50c83205edd7748bb64/RESULTS.md"
+    locator: "Index-assisted trials, index.r4 vs index.r5 (linked result.json files)"
 sources:
   - title: "Value Residual Learning"
     url: "https://arxiv.org/abs/2410.17897"

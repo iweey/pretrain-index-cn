@@ -1,5 +1,5 @@
 {
-  "source_sha": "0057b2c8cec7dbdb",
+  "source_sha": "639b077fe4b23987",
   "name": "原生 FP4 / NVFP4 预训练（2D 分块缩放 + 随机 Hadamard 变换 + 随机舍入）",
   "summary": "通过组合 16 元素微块与 E4M3 缩放因子、2D 16x16 权重块缩放、用于旋转离群值的随机 Hadamard 变换（RHT）、梯度上的随机舍入（SR）以及选择性保留 BF16/FP8 层，在 Blackwell 级别 GPU 上实现端到端的 4-bit 浮点（E2M1）预训练。",
   "ai_guide": {
@@ -11,7 +11,7 @@
     {
       "source_label": "Pretraining Large Language Models with NVFP4 (NVIDIA)",
       "metric": "相对 FP8 的验证集损失与下游表现（val_loss_and_downstream_vs_fp8）",
-      "delta": "在完整的 10 万亿 token（10T）训练中追平了 FP8 基线的验证集 loss 以及 MMLU-Pro / 代码 / 数学精度；移除随机舍入（SR）或 RHT 均会导致明显的 loss 退化",
+      "delta": "在 10T token 全流程训练中，稳定阶段验证损失与 FP8 基线偏差控制在 1% 以内（末期学习率衰减阶段略超 1.5%），MMLU-Pro（62.58 vs 62.62）与数学评测持平，代码评测略低于 FP8（56.67 vs 59.52，作者怀疑评测噪声所致）；移除随机舍入或随机哈达玛变换（RHT）会导致明显损失恶化。",
       "notes": "约 ~15% 的线性层（主要集中在网络末端，加上 embedding/lm_head/归一化层/注意力层）保留在更高精度（BF16/FP32），且在最终冷却阶段切换回高精度可消除残余差距。"
     },
     {

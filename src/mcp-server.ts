@@ -26,7 +26,7 @@ function errorResult(message: string) {
 export function createMcpServer(store: CatalogStore, assets?: StaticAssetProvider): McpServer {
   const server = new McpServer({
     name: "pretrain-index",
-    version: "0.5.0",
+    version: "0.5.1",
   });
 
   // --- Tools ---
@@ -52,6 +52,7 @@ export function createMcpServer(store: CatalogStore, assets?: StaticAssetProvide
           recipes: store.listRecipes().length,
           playbooks: store.listPlaybooks().length,
           open_problems: store.listOpenProblems().length,
+          labs: store.listLabs().length,
         },
       });
     },
@@ -62,7 +63,7 @@ export function createMcpServer(store: CatalogStore, assets?: StaticAssetProvide
     {
       title: "Search Pre-training Techniques",
       description:
-        "Ranked full-text search and multi-facet filtering across all 118+ pre-training techniques spanning text, vision, audio, video, world models, robotics/VLA, and bio/scientific pre-training.",
+        "Ranked full-text search and multi-facet filtering across all 354+ pre-training techniques spanning text, vision, audio, video, native multimodal, world models, robotics/VLA, and bio/scientific pre-training.",
       inputSchema: {
         q: z.string().optional().describe("Full-text query (e.g. 'logit explosion', 'rectified flow', 'muon')"),
         category: z.string().optional().describe("Category slug (e.g. 'attention-mechanisms', 'scientific-robotics')"),
@@ -178,7 +179,7 @@ export function createMcpServer(store: CatalogStore, assets?: StaticAssetProvide
     {
       title: "List Composed Pre-training Recipes",
       description:
-        "List end-to-end composed pre-training stacks across eras, scales, and modalities (GPT-2, Chinchilla, Llama 3, DeepSeek-V3, Qwen 3, Kimi K2, Nemotron-H, OLMo 2, SmolLM 3, modded-nanogpt, SD3/Flux, Moshi, π0 VLA, Evo 2).",
+        "List all 39+ end-to-end composed pre-training stacks across eras, scales, and modalities (2017 Transformer through GPT-3, Chinchilla, Llama 3/4, DeepSeek-V3/V3.2/V4, Qwen 3, Kimi K2/K3, Gemma 3/4, MiniMax-01/M2, GLM-4.5/5, Nemotron-H/3, OLMo 2/3, SmolLM 3, modded-nanogpt 2026, SD3/Flux, Wan 2.1, LTX-2, SolarWM, V-JEPA 2, Moshi, π0 VLA, Evo 2).",
       annotations: READ_ONLY_ANNOTATIONS,
     },
     async () => jsonResult({ items: store.listRecipes() }),
@@ -258,10 +259,10 @@ export function createMcpServer(store: CatalogStore, assets?: StaticAssetProvide
     {
       title: "List Frontier Labs & Hardware Fleets",
       description:
-        "List frontier AI labs (Google DeepMind, Anthropic, OpenAI, NVIDIA, Meta FAIR, DeepSeek, Moonshot Kimi, Hugging Face, Mistral, Zhipu GLM, MiniMax, Alibaba Qwen, xAI, ByteDance Seed, AllenAI OLMo, Apple, Microsoft, Cohere, Swiss AI, AWS, IBM, TII, Databricks, Speedruns) with their training accelerators, interconnect topologies, and signature pre-training techniques. Filter optionally by keyword, accelerator (e.g. 'TPU', 'Trainium', 'GH200', 'H800', 'MI250X', 'RoCEv2'), or openness tier.",
+        "List all 24 frontier AI lab dossiers (Google DeepMind, Anthropic, OpenAI, NVIDIA, Meta FAIR/MSL, DeepSeek, Moonshot Kimi, Hugging Face, Mistral, Zhipu GLM, MiniMax, Alibaba Qwen, xAI/SpaceXSI, ByteDance Seed, AllenAI OLMo, Apple, Microsoft, Cohere, Swiss AI, AWS, IBM, TII, Databricks, Open Speedruns) with their training accelerators, interconnect topologies, sub-dossier counts, and signature pre-training techniques. Filter optionally by keyword, accelerator (e.g. 'TPU', 'Trainium', 'GB200', 'GB300', 'Vera Rubin', 'H800', 'MI300X', 'Maia', 'RoCEv2'), or openness tier.",
       inputSchema: {
-        q: z.string().optional().describe("Keyword search across lab names, clusters, models, interconnects, and niche techniques"),
-        accelerator: z.string().optional().describe("Filter by hardware/interconnect substring (e.g. 'TPU', 'Trainium', 'GB200', 'GH200', 'MI250X', 'RoCEv2')"),
+        q: z.string().optional().describe("Keyword search across lab names, clusters, models, interconnects, sub-dossiers, and niche techniques"),
+        accelerator: z.string().optional().describe("Filter by hardware/interconnect substring (e.g. 'TPU', 'Trainium', 'GB200', 'GB300', 'Vera Rubin', 'H800', 'MI300X', 'Maia', 'RoCEv2')"),
         openness: z.string().optional().describe("Filter by openness tier: open-weights-and-data, open-weights, hybrid, closed-frontier"),
       },
       annotations: READ_ONLY_ANNOTATIONS,
@@ -274,7 +275,7 @@ export function createMcpServer(store: CatalogStore, assets?: StaticAssetProvide
     {
       title: "Get Frontier Lab Pre-training Dossier",
       description:
-        "Retrieve the full pre-training dossier for a specific frontier lab including cluster hardware fleets, interconnect topologies, niche/under-discussed pre-training tricks, failure ops lessons, linked technique IDs, recipes, and verified primary sources.",
+        "Retrieve the full pre-training dossier for a specific frontier lab including cluster hardware fleets, interconnect topologies, modular per-model/cluster sub-dossiers (documents[]), niche pre-training tricks, failure ops lessons, disclosure boundaries, linked technique IDs, recipes, and verified primary sources.",
       inputSchema: {
         id: z.string().min(2).describe("Lab ID slug (e.g. 'google-deepmind', 'anthropic', 'openai', 'deepseek', 'nvidia', 'meta-fair')"),
       },

@@ -44,10 +44,10 @@ observations:
       precision: "bf16"
     outcome: positive
     metric: "training_speed_and_perplexity"
-    delta: "2x-8x faster training than Mamba-1 via Tensor Core chunked matrix multiplication while expanding state size N from 16 to 64-128 and matching or beating Transformer++ on standard perplexity"
+    delta: "At N=64, the SSD implementation ran 2x-8x faster than Mamba-1's fused scan using tensor-core matrix multiplication. A separate benchmark found little SSD slowdown as N increased. On the Pile, ~125M-1.3B Mamba-2 language models matched or beat the Transformer++ baseline on perplexity."
     notes: "Pure SSMs still lag full softmax attention on exact associative recall / copy-heavy needle-in-a-haystack tasks, motivating hybrid SSM-Transformer architectures."
     source_url: "https://arxiv.org/abs/2405.21060"
-    locator: "Section 4-7, Table 1-3"
+    locator: "Section 4-7, Table 1-3; Section 9.2-9.3, Figure 9-10"
   - source_label: "Nemotron-H (NVIDIA, 2025)"
     date: "2025-04"
     scale:

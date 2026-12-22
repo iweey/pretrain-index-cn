@@ -40,14 +40,14 @@ observations:
   - source_label: "Scaling Vision Transformers to 22B (Dehghani et al.)"
     date: "2023-02"
     scale:
-      params_total: "22B"
+      params_total: "8B (with/without QK-Norm stability comparison; adopted in the 22B model)"
       precision: "bf16"
     outcome: positive
     metric: "training_stability"
     delta: "Eliminated training divergence caused by extreme attention logits (>1e4) without hurting ImageNet/transfer accuracy"
     notes: "Originally introduced in large-scale ViT pre-training and rapidly adopted across LLM and multimodal stacks."
     source_url: "https://arxiv.org/abs/2302.05442"
-    locator: "Section 2.2, Figure 3"
+    locator: "Section 2 (QK Normalization), Figure 1; Appendix B, Figure 11"
   - source_label: "2 OLMo 2 Furious (AllenAI)"
     date: "2024-12"
     scale:
@@ -59,7 +59,7 @@ observations:
     delta: "Substantially reduced gradient norm spikes and enabled higher stable peak LRs when combined with RMSNorm reordering and z-loss"
     notes: "Applied per-head/full Q and K projections prior to RoPE."
     source_url: "https://arxiv.org/abs/2501.00656"
-    locator: "Section 3.1, Figure 4"
+    locator: "Section 3.3.2, Figure 7"
   - source_label: "modded-nanogpt speedrun (Keller Jordan et al.)"
     date: "2024-10"
     scale:

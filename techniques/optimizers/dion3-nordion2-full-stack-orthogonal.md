@@ -72,7 +72,7 @@ observations:
       hardware: "1x GH200 & 4x GH200 (FSDP2), Hopper & Blackwell CuteDSL kernels"
     outcome: positive
     metric: "optimizer_step_wall_clock_speedup"
-    delta: "Gram NS + symmetric CuteDSL kernels gave 1.5x+ free-lunch speedup (2.0x on MoE/Gemma alpha=8); adding fractional updates yielded 3.6x (f=1/2) to 6.5x (f=1/4) total optimizer speedup; megabatching cut 1B/8-shard step time by 35% and 14B/4-shard by 6%"
+    delta: "Gram NS + symmetric CuteDSL kernels gave 1.5x+ free-lunch speedup (2.0x on MoE/Gemma alpha=8); adding fractional updates yielded 3.6x (f=1/2) to 6.5x (f=1/4) total optimizer speedup; megabatching cut 1B/8-shard step time by 35% and 14B/32-shard (4-node) by 6%"
     notes: "Fractional row selection also reduces FSDP all-to-all optimizer communication volume proportionally by 1/f."
     source_url: "https://arxiv.org/abs/2608.11612"
     locator: "Section 7 (Table 1), Section 8.2 (Fig. 6), Appendix A (Figs. 9–10)"

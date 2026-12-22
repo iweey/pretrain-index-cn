@@ -69,6 +69,20 @@ observations:
     notes: "Demonstrated wall-clock wins even under strict 8xH100 runtime pressure."
     source_url: "https://github.com/KellerJordan/modded-nanogpt"
     locator: "README techniques list"
+  - source_label: "TinyStories on an M1 Pro (VincentLi1, MLX 0.33.0)"
+    date: "2026-12"
+    scale:
+      params_total: "9.7M (9,703,680)"
+      tokens: "19,734,528 vs 19,273,728"
+      seq_len: 512
+      precision: "BF16 compute, FP32 master weights"
+      hardware: "Apple M1 Pro, 14-core GPU, 16 GB"
+    outcome: neutral
+    metric: "tinystories_val_loss_900s"
+    delta: "Adding NorMuon row scaling to Muon: 1.614503 to 1.612072 (-0.002431 nats/token), throughput 21,924 to 21,413 tokens/s."
+    notes: "TinyStories V2 selection cross-entropy after 900 active training seconds. One tuning seed (191), 6,144 tokens/step, 131,072 validation tokens. Row second-moment decay 0.95, preserving projection update norms. Same Newton-Schulz coefficients, no Polar Express. Small difference with uncertain repeatability."
+    source_url: "https://github.com/VincentLi1/tinystories-pretrain-index/blob/d5593168bdfc11ca41a7c50c83205edd7748bb64/RESULTS.md"
+    locator: "Index-assisted trials, index.r3 vs index.r4 (linked result.json files)"
 sources:
   - title: "The Polar Express: Optimal Matrix Sign Methods and Their Application to the Muon Algorithm"
     url: "https://arxiv.org/abs/2505.16932"

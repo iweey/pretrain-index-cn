@@ -1,12 +1,18 @@
+import { execFile } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { sep } from "node:path";
+import { promisify } from "node:util";
 import { validateCorpus } from "./parser.ts";
 import { ROOT_DIR } from "./schema.ts";
+
+const execFileAsync = promisify(execFile);
 
 interface SourceRecord {
   url: string;
   arxivId?: string;
   citedTitles: Set<string>;
   files: Set<string>;
+  archiveUrls: Set<string>;
 }
 
 function canonicalizeUrl(raw: string): string {
@@ -118,12 +124,44 @@ function extractDoi(url: string): string | undefined {
   return undefined;
 }
 
+async function checkViaCurl(url: string): Promise<{ status: number | "ERR"; note?: string }> {
+  try {
+    const { stdout } = await execFileAsync(
+      "curl",
+      ["-sS", "-L", "--http2", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code}", url],
+      { timeout: 17000 },
+    );
+    const code = Number.parseInt(stdout.trim(), 10);
+    if (Number.isFinite(code) && code >= 100) {
+      return { status: code, note: "verified-via-curl-http2" };
+    }
+    return { status: "ERR", note: `curl returned status ${stdout.trim() || "000"}` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "ERR", note: msg };
+  }
+}
+
+async function runPool<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 async function checkNonArxivUrl(url: string): Promise<{ status: number | "ERR"; note?: string }> {
   const doi = extractDoi(url);
   if (doi) {
     try {
       const r = await fetch(`https://doi.org/api/handles/${encodeURIComponent(doi)}`, {
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(10000),
       });
       if (r.ok) {
         const j = (await r.json()) as { responseCode?: number };
@@ -134,67 +172,146 @@ async function checkNonArxivUrl(url: string): Promise<{ status: number | "ERR"; 
       // fall through to direct HTTP check
     }
   }
-  const headers = {
+  const browserHeaders = {
     "User-Agent":
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
   };
-  try {
-    let res = await fetch(url, { method: "HEAD", redirect: "follow", headers, signal: AbortSignal.timeout(8000) });
-    if (res.status === 405 || res.status === 403 || res.status === 400 || res.status === 501) {
-      res = await fetch(url, { method: "GET", redirect: "follow", headers, signal: AbortSignal.timeout(8000) });
-      try {
-        await res.body?.cancel();
-      } catch {}
+  const verifierHeaders = {
+    "User-Agent": "pretrain-index-verifier/0.5 (+https://github.com/Sudhendra/pretrain-index)",
+    Accept: "*/*",
+  };
+  let lastErr: string | undefined;
+  let lastStatus: number | "ERR" = "ERR";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      let res: Response | null = null;
+      if (attempt === 0) {
+        try {
+          res = await fetch(url, {
+            method: "HEAD",
+            redirect: "follow",
+            headers: browserHeaders,
+            signal: AbortSignal.timeout(6000),
+          });
+        } catch {
+          res = null;
+        }
+        if (!res || res.status === 405 || res.status === 403 || res.status === 400 || res.status === 501) {
+          res = await fetch(url, {
+            method: "GET",
+            redirect: "follow",
+            headers: browserHeaders,
+            signal: AbortSignal.timeout(12000),
+          });
+          try {
+            await res.body?.cancel();
+          } catch {}
+        }
+      } else {
+        res = await fetch(url, {
+          method: "GET",
+          redirect: "follow",
+          headers: verifierHeaders,
+          signal: AbortSignal.timeout(12000),
+        });
+        try {
+          await res.body?.cancel();
+        } catch {}
+      }
+      if (res.status === 400) {
+        const target = url.endsWith("/") ? url : `${url}/`;
+        const retry = await fetch(target, {
+          method: "GET",
+          redirect: "follow",
+          headers: { "User-Agent": "Mozilla/5.0" },
+          signal: AbortSignal.timeout(12000),
+        });
+        try {
+          await retry.body?.cancel();
+        } catch {}
+        res = retry;
+      }
+      lastStatus = res.status;
+      if (res.status >= 500 && attempt < 1) {
+        await sleep(1500);
+        continue;
+      }
+      return { status: res.status };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      lastStatus = "ERR";
+      if (attempt < 1) await sleep(1500);
     }
-    if (res.status === 400) {
-      const target = url.endsWith("/") ? url : `${url}/`;
-      const retry = await fetch(target, {
-        method: "GET",
-        redirect: "follow",
-        headers: { "User-Agent": "Mozilla/5.0" },
-        signal: AbortSignal.timeout(8000),
-      });
-      try {
-        await retry.body?.cancel();
-      } catch {}
-      return { status: retry.status };
-    }
-    return { status: res.status };
-  } catch (err) {
-    return { status: "ERR", note: err instanceof Error ? err.message : String(err) };
   }
+  if (lastStatus === "ERR") {
+    const curlRes = await checkViaCurl(url);
+    if (typeof curlRes.status === "number") return curlRes;
+    return { status: "ERR", note: lastErr ?? curlRes.note };
+  }
+  return { status: lastStatus, note: lastErr };
 }
 
 async function main() {
   const outPathArgIdx = process.argv.indexOf("--out");
   const outPath = outPathArgIdx !== -1 ? process.argv[outPathArgIdx + 1] : undefined;
+  const filesArgIdx = process.argv.indexOf("--files");
+  const strictTitles = process.argv.includes("--strict-titles");
+  const fileFilter =
+    filesArgIdx !== -1 && process.argv[filesArgIdx + 1]
+      ? new Set(
+          process.argv[filesArgIdx + 1]
+            .split(/[,\n]/)
+            .map((s) => s.trim().replaceAll(sep, "/").replace(/^\.\//, ""))
+            .filter(Boolean),
+        )
+      : null;
   const { corpus } = validateCorpus(ROOT_DIR);
 
   const sources = new Map<string, SourceRecord>();
-  const add = (rawUrl: string, title: string, relPath: string) => {
+  const add = (rawUrl: string, title: string, relPath: string, rawArchiveUrl?: string) => {
+    if (fileFilter && !fileFilter.has(relPath)) return;
     const url = canonicalizeUrl(rawUrl);
     let rec = sources.get(url);
     if (!rec) {
-      rec = { url, arxivId: extractArxivId(url), citedTitles: new Set(), files: new Set() };
+      rec = { url, arxivId: extractArxivId(url), citedTitles: new Set(), files: new Set(), archiveUrls: new Set() };
       sources.set(url, rec);
     }
     if (title.trim()) rec.citedTitles.add(title.trim());
     rec.files.add(relPath);
+    if (rawArchiveUrl) {
+      const archiveUrl = canonicalizeUrl(rawArchiveUrl);
+      rec.archiveUrls.add(archiveUrl);
+      add(archiveUrl, `${title} (archive)`, relPath);
+    }
   };
 
   for (const t of corpus.techniques) {
-    for (const s of t.meta.sources) add(s.url, s.title, t.relPath);
+    for (const s of t.meta.sources) {
+      add(s.url, s.title, t.relPath, s.archive_url);
+    }
     for (const o of t.meta.observations) add(o.source_url, o.source_label, t.relPath);
   }
   for (const r of corpus.recipes) {
-    for (const s of r.meta.sources) add(s.url, s.title, r.relPath);
+    for (const s of r.meta.sources) {
+      add(s.url, s.title, r.relPath, s.archive_url);
+    }
   }
   for (const l of corpus.labs) {
-    for (const s of l.meta.sources) add(s.url, s.title, l.relPath);
+    for (const s of l.meta.sources) {
+      add(s.url, s.title, l.relPath, s.archive_url);
+    }
   }
   for (const d of corpus.labDocs) {
-    for (const s of d.meta.sources) add(s.url, s.title, d.relPath);
+    for (const s of d.meta.sources) {
+      add(s.url, s.title, d.relPath, s.archive_url);
+    }
+  }
+
+  if (fileFilter && sources.size === 0) {
+    console.log(`No sources found in ${fileFilter.size} scoped file(s) — skipping live check.`);
+    process.exit(0);
   }
 
   const arxivRecs = [...sources.values()].filter((s) => s.arxivId);
@@ -239,21 +356,39 @@ async function main() {
   console.log(`  arXiv done: ${arxivOk} OK, ${arxivMissing.length} missing, ${arxivMismatch.length} low-overlap.`);
 
   const webBroken: Array<{ url: string; status: number | "ERR"; note?: string; cited: string[]; files: string[] }> = [];
-  const webGated: Array<{ url: string; status: number; cited: string[]; files: string[] }> = [];
+  const webGated: Array<{ url: string; status: number | string; note?: string; cited: string[]; files: string[] }> = [];
   let webOk = 0;
 
   const CONCURRENCY = 20;
   console.log(`  Checking ${webRecs.length} non-arXiv URLs (concurrency=${CONCURRENCY})...`);
-  for (let i = 0; i < webRecs.length; i += CONCURRENCY) {
-    const chunk = webRecs.slice(i, i + CONCURRENCY);
-    const results = await Promise.all(chunk.map((rec) => checkNonArxivUrl(rec.url)));
-    for (let j = 0; j < chunk.length; j++) {
-      const rec = chunk[j];
-      const r = results[j];
-      if (typeof r.status === "number" && r.status >= 200 && r.status < 400) {
-        webOk++;
-      } else if (r.status === 403 || r.status === 429 || r.status === 999) {
-        webGated.push({ url: rec.url, status: r.status, cited: [...rec.citedTitles], files: [...rec.files].sort() });
+  const webResultsArr = await runPool(webRecs, CONCURRENCY, (rec) => checkNonArxivUrl(rec.url));
+  const webResults = new Map<string, { status: number | "ERR"; note?: string }>();
+  for (let i = 0; i < webRecs.length; i++) {
+    webResults.set(webRecs[i].url, webResultsArr[i]);
+  }
+  for (let i = 0; i < webRecs.length; i++) {
+    const rec = webRecs[i];
+    const r = webResultsArr[i];
+    if (typeof r.status === "number" && r.status >= 200 && r.status < 400) {
+      webOk++;
+    } else if (r.status === 403 || r.status === 429 || r.status === 999) {
+      webGated.push({ url: rec.url, status: r.status, cited: [...rec.citedTitles], files: [...rec.files].sort() });
+    } else {
+      const isTimeout = r.status === "ERR" && /timeout|abort|timed out/i.test(r.note ?? "");
+      const hasLiveArchive =
+        isTimeout &&
+        [...rec.archiveUrls].some((archiveUrl) => {
+          const ar = webResults.get(archiveUrl);
+          return ar && typeof ar.status === "number" && ar.status >= 200 && ar.status < 400;
+        });
+      if (hasLiveArchive) {
+        webGated.push({
+          url: rec.url,
+          status: "TIMEOUT_ARCHIVED",
+          note: "live timed out on CI; verified via archive_url",
+          cited: [...rec.citedTitles],
+          files: [...rec.files].sort(),
+        });
       } else {
         webBroken.push({
           url: rec.url,
@@ -313,13 +448,13 @@ async function main() {
     }
   }
   if (webGated.length) {
-    console.log(`\n[WARN] Bot-gated / 403 / 429 URLs (${webGated.length}):`);
+    console.log(`\n[WARN] Bot-gated / 403 / 429 / CI-tarpitted URLs (${webGated.length}):`);
     for (const x of webGated) {
-      console.log(`  - [${x.status}] ${x.url} | files=${x.files.join(", ")}`);
+      console.log(`  - [${x.status}] ${x.url}${x.note ? ` (${x.note})` : ""} | files=${x.files.join(", ")}`);
     }
   }
 
-  const hardFailures = arxivMissing.length + webBroken.length;
+  const hardFailures = arxivMissing.length + webBroken.length + (strictTitles ? arxivMismatch.length : 0);
   process.exit(hardFailures === 0 ? 0 : 1);
 }
 

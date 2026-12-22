@@ -1,0 +1,94 @@
+name: Archive & Attest Release Artifacts
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to archive (defaults to latest release tag)"
+        required: false
+        type: string
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies and verify corpus
+        run: |
+          npm ci
+          npm run check
+          npm test
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG=$(git describe --tags --abbrev=0)
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build offline archival bundle, git bundle, SQLite DB & checksums
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p release-artifacts
+          tar -czf "release-artifacts/pretrain-index-${TAG}-corpus.tar.gz" \
+            README.md AGENTS.md CONTRIBUTING.md CITATION.cff LICENSE SOURCES.md taxonomy.yaml \
+            techniques recipes labs playbooks open-problems templates \
+            .generated/static
+          git bundle create "release-artifacts/pretrain-index-${TAG}.git.bundle" --all
+          cp .generated/catalog.sqlite "release-artifacts/pretrain-index-${TAG}-catalog.sqlite"
+          (
+            cd release-artifacts
+            sha256sum \
+              "pretrain-index-${TAG}-corpus.tar.gz" \
+              "pretrain-index-${TAG}.git.bundle" \
+              "pretrain-index-${TAG}-catalog.sqlite" \
+              > SHA256SUMS.txt
+          )
+          ls -lh release-artifacts/
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Attest build provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-artifacts/*"
+
+      - name: Upload archival artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release upload "$TAG" \
+            "release-artifacts/pretrain-index-${TAG}-corpus.tar.gz" \
+            "release-artifacts/pretrain-index-${TAG}.git.bundle" \
+            "release-artifacts/pretrain-index-${TAG}-catalog.sqlite" \
+            "release-artifacts/SHA256SUMS.txt" \
+            --clobber
+
+      - name: Request Software Heritage permanent git snapshot
+        run: |
+          curl -fsSL -X POST \
+            "https://archive.softwareheritage.org/api/1/origin/save/git/url/https://github.com/Sudhendra/pretrain-index/" \
+            || echo "Software Heritage save request skipped or rate-limited (non-fatal)"

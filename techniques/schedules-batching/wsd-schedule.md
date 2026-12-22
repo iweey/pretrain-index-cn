@@ -43,10 +43,10 @@ observations:
       precision: "bf16"
     outcome: positive
     metric: "val_loss"
-    delta: "Matched or beat fixed-horizon Cosine LR while allowing branching decay checkpoints at any token budget"
+    delta: "Matched or beat fixed-horizon Cosine LR (compared on 0.036B models) while allowing branching decay checkpoints at any token budget"
     notes: "Showed sharp loss drop during the final 10% decay phase, especially when paired with higher-quality annealing data."
     source_url: "https://arxiv.org/abs/2404.06395"
-    locator: "Section 2.2, Figure 4-5"
+    locator: "Section 4.1-4.3, Figure 4-5"
   - source_label: "2 OLMo 2 Furious (AllenAI)"
     date: "2025-01"
     scale:
