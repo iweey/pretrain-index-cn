@@ -1,0 +1,43 @@
+{
+  "source_sha": "f977f088ba2cb64c",
+  "name": "无归一化与无 Warmup 初始化演进谱系（Fixup、SmallInit、ReZero、T-Fixup、Admin）",
+  "summary": "解析初始化与零初始化残差门控的历史浪潮（Fixup、SmallInit/ScaleNorm、ReZero、T-Fixup、Admin），通过在第 0 步让信号传播近似恒等映射，证明深层 ResNet 及 100–200 层 Transformer 无需 LayerNorm 或漫长学习率 Warmup 也能稳定训练。",
+  "ai_guide": {
+    "tldr": "通过精巧的初始权重缩放或把每层残差开关初始设为 0，让刚开训时的超深网络像一条畅通无阻的直管道，哪怕不加 LayerNorm、不做学习率预热也能不炸梯度。",
+    "pain_point": "在 2019–2020 年，稍微深一点的 Transformer 第 0 步就直接梯度爆炸，大家不得不小心翼翼地调 LayerNorm 和漫长的学习率 warmup。这五项经典工作发现，问题的根源在于刚初始化时每一层的随机扰动不断叠加放大。如果在起点就把每条残差分支的权重按深度缩小（Fixup/T-Fixup），或者干脆给每条支路装一个初始为 0 的可学习旋钮（ReZero），网络起步时就像一条畅通的高速公路主路，支路从零开始慢慢并入车流，彻底消除了起步连环追尾。不过它们只管得住“起步稳”，跑上万亿 Token 后还是得靠在线归一化（RMSNorm/QK-Norm）兜底。",
+    "when_to_care": "在理解现代架构设计脉络（如 LayerScale、AdaLN-Zero、DeepNorm、GPT-2 残差缩放）时是必读基石，在中小规模或学术探索无归一化网络时很有启发；但现代万亿 Token 或 FP8 生产级大模型不会纯靠无归一化初始化，而是把它们的残差缩放思想与 RMSNorm/QK-Norm/μP 结合使用。"
+  },
+  "observations": [
+    {
+      "source_label": "Fixup Initialization（Zhang 等，2019）",
+      "metric": "无归一化深度稳定性（norm_free_depth_stability）",
+      "delta": "通过按 L^(-1/(2m-2)) 缩放分支输出权重并将末层分支权重零初始化，在零归一化层的情况下稳定训练了 10,000 层 ResNet 与深层 Transformer",
+      "notes": "证明 BatchNorm/LayerNorm 并非初始化阶段前向/反向信号稳定性的严格必要条件。"
+    },
+    {
+      "source_label": "Transformers without Tears（SmallInit / ScaleNorm，Nguyen & Salazar，2019）",
+      "metric": "机器翻译收敛性（nmt_convergence）",
+      "delta": "提出 FixNorm/ScaleNorm 与 SmallInit（将权重初始化标准差缩小至 sqrt(2 / (5 * d))），在低资源与高资源任务上均稳定了 Pre-LN Transformer 训练",
+      "notes": "SmallInit 直接预告了现代缩小 Embedding 与投影层初始化方差的工程实践。"
+    },
+    {
+      "source_label": "ReZero is All You Need（Bachlechner 等，2020）",
+      "metric": "收敛速度与深度（convergence_speed_and_depth）",
+      "delta": "为每条残差分支添加一个零初始化标量 alpha=0（x + alpha * F(x)），使 100+ 层 Transformer 在无需 LayerNorm 或 warmup 的情况下稳定收敛",
+      "notes": "是 CaiT LayerScale（`layerscale-cait`）与 AdaLN-Zero 的直接鼻祖。"
+    },
+    {
+      "source_label": "T-Fixup: Improving Transformer Optimization（Huang 等，ICML 2020）",
+      "metric": "无 Warmup 训练（warmup_free_training）",
+      "delta": "将编码器投影权重按 0.67 * N^(-1/4) 缩放、输入 Embedding 与解码器投影权重按 (9N)^(-1/4) 缩放，使深层 Transformer 无需 LR warmup 或 LayerNorm 即可稳定训练",
+      "notes": "直接启发了微软 DeepNorm 的缩放常数设计。"
+    },
+    {
+      "source_label": "Admin: Understanding the Difficulty of Training Transformers（Liu 等，2020）",
+      "metric": "Post-LN 稳定性（post_ln_stability）",
+      "delta": "诊断出 Post-LN 的梯度失衡根源，并通过基于第 0 步实测分支输出方差初始化的自适应残差放大（Admin）实现了高达 60 层 Post-LN Transformer 的稳定训练",
+      "notes": "表明稳定早期残差方差即可摆脱脆弱的 Post-LN warmup 技巧。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在 2019 至 2020 年间，如果不配备极其精细的学习率预热（warmup）计划，深层 Transformer 动辄在第 0 步就发生梯度爆炸；许多研究者开始追问：`LayerNorm` 本身究竟是不可或缺的，还是仅仅用来掩盖糟糕残差初始化的创可贴？五篇紧密相关的经典论文证明，**仅靠解析残差初始化本身**，就能在 100 至 10,000 层网络中保证第 0 步干净的信号传播，而无需归一化层或漫长的 warmup：\n\n- **Fixup（2019）：** 对 `m` 层残差分支的末层做零初始化，并结合依赖深度 `L` 的权重缩放 `L^(-1/(2m-2))`。\n- **SmallInit / ScaleNorm（2019）：** 缩小权重初始化方差至 `std = sqrt(2 / (5 * d))`，并配合简化的归一化缩放。\n- **ReZero（2020）：** 在每条残差分支上放置单个零初始化标量门控 `alpha = 0`（`x + alpha * F(x)`）。\n- **T-Fixup（2020）：** 针对 Transformer 推导出的解析 `O(N^(-1/4))` 初始化缩放（作用于 `W_V, W_O, W_1, W_2`），实现了无 warmup、无归一化的 Transformer 训练。\n- **Admin（2020）：** 诊断了 Post-LN 的方差放大现象，并引入依据第 0 步实测激活标准差进行初始化的残差权重乘子。\n\n## 机制与净室架构\n\n这五项技术在第 0 步都在强制执行同一条核心不变量：**整个残差堆叠的雅可比矩阵保持接近单位矩阵（`d x_L / d x_0 ≈ I`），且每个块初始更新量的期望范数 `||F_l(x_l)||` 随深度 `L` 缩小，从而使跨层累积增长始终维持在 `O(1)` 量级**。\n\n- **ReZero：** 为每个子层添加一个可学习标量 `alpha_l = 0`：`x = x + alpha_l * F_l(x)`。实现极简，是 `layerscale-cait`（每通道初始化为 `1e-5` 的 `gamma`）以及 DiT 中 `AdaLN-Zero` 的直接先驱。\n- **T-Fixup：** 对于深度为 `N` 的编码器-解码器堆叠（Huang 等，ICML 2020），将编码器投影权重（`W_V, W_O, W_1, W_2`）按 `0.67 * N^(-1/4)` 缩放，将输入 Embedding 及解码器投影权重（`W_V, W_O, W_1, W_2`）按 `(9N)^(-1/4)` 缩放——确保第 0 步跨全深度的 Adam 总更新量维持 `O(1)`。（在纯解码器架构中，则统一将 `(9N)^(-1/4)` 应用于 `embed` 以及 `V, O, FFN` 权重。）\n- **Fixup / SmallInit：** 按深度解析缩小分支权重（`Fixup`），或将 Embedding/线性投影初始化得比标准 Xavier 更小（`SmallInit`：`sqrt(2 / (5d))`）。\n\n```python\nimport math\nimport torch\nimport torch.nn as nn\n\n\nclass ReZeroResidual(nn.Module):\n    \"\"\"ReZero (Bachlechner et al., 2020): zero-init scalar gate per residual branch.\"\"\"\n\n    def __init__(self, init_val: float = 0.0):\n        super().__init__()\n        self.alpha = nn.Parameter(torch.tensor(float(init_val)))\n\n    def forward(self, x: torch.Tensor, sublayer_out: torch.Tensor) -> torch.Tensor:\n        return x + self.alpha.to(x.dtype) * sublayer_out\n\n\n@torch.no_grad()\ndef apply_t_fixup_init_(blocks: nn.ModuleList, embed: nn.Embedding | None = None):\n    \"\"\"T-Fixup style decoder-depth scaling on embeddings, V, O, and FFN weights (no LayerNorm / no warmup).\"\"\"\n    n_layers = len(blocks)\n    scale = (9.0 * max(1, n_layers)) ** -0.25\n    if embed is not None:\n        d = embed.embedding_dim\n        nn.init.normal_(embed.weight, mean=0.0, std=d ** -0.5)\n        embed.weight.mul_(scale)\n    for block in blocks:\n        for attr in (\"v_proj\", \"o_proj\", \"w_gate\", \"w_up\", \"w_down\", \"fc_in\", \"fc_out\"):\n            layer = getattr(block, attr, None)\n            if isinstance(layer, nn.Linear):\n                nn.init.xavier_uniform_(layer.weight)\n                layer.weight.mul_(scale)\n```\n\n## 实战踩坑与代码/论文差异\n\n- **第 0 步稳定 != 万亿 Token 稳定：** Fixup、ReZero 和 T-Fixup 出色地稳定了*初始化阶段*——但如果没有在线归一化（`RMSNorm`、`QK-Norm`、`Sandwich-LN`）或超球面约束（`nGPT`），在经历数千亿步 AdamW 更新后，激活值与注意力 logit 仍会不受控制地漂移！如今，这些思想已经融入了*带归一化*的现代模型中（`gpt2` 残差初始化、`layerscale-cait`、`AdaLN-Zero`、`deepnorm`）。\n- **权重衰减会杀死 `ReZero.alpha`：** 就像 `layerscale-cait` 一样，必须将 `alpha` 排除在解耦权重衰减之外——否则权重衰减会不断把每个子层的门控拉回 `0`。\n- **零初始化的内层“死步”（`ReZero`）：** 当 `alpha = 0.0` 时，在第 0 步 `F_l` *内部*所有权重的梯度严格为 `0.0`（只有 `alpha.grad` 非零）。到了第 1 步，`alpha` 离开零点，正常学习随即启动。**切勿**把第 0 步 `F_l` 内部梯度为零误判为反向图断链！\n- **T-Fixup 编码器与编码器-解码器缩放差异：** 在 `N` 层编码器-解码器 Transformer（Huang 等，ICML 2020）中，编码器投影权重使用 `0.67 * N^(-1/4)`，而输入 Embedding 与解码器投影权重使用 `(9N)^(-1/4)`（纯解码器架构遵循 `(9N)^(-1/4)` 规则）。套用常数前务必核对自身架构拓扑。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 范围 / 说明 | 作用 |\n| --- | --- | --- | --- |\n| `ReZero alpha_init` | `0.0` | 每个子层一个标量 | 第 0 步精确恒等映射 |\n| `T-Fixup scale` | `(9 * N)^(-1/4)`（解码器/Embedding）/ `0.67 * N^(-1/4)`（编码器） | 堆叠深度 `N` | 保持 Adam 总更新量为 `O(1)` |\n| `SmallInit std` | `sqrt(2 / (5 * d))` | 宽度 `d` | 防止早期注意力饱和 |\n| `alpha` 上的 `weight_decay` | `0.0` | 严格排除 | 防止将残差块门控拉关 |\n\n## 100 步冒烟测试\n\n1. 在第 0 步验证 `rms(x_L)` 约等于 `rms(x_0)`（对于 ReZero/Fixup/T-Fixup 在 `1.0× – 1.2×` 范围内）——跨越 100+ 层零指数爆炸。\n2. 对于 ReZero，断言第 0 步时 `alpha.grad != 0`，并确认内层子层权重梯度在**第 1 步**（一旦 `alpha != 0`）变为非零。\n3. 观察第 100 步之后的注意力 logit 最大值与残差流 RMS——如果范数开始无界快速攀升，请搭配 `pre-ln-rmsnorm` / `qk-norm`，而不要纯粹无归一化硬跑。\n\n## 何时不要使用\n\n- **缺乏在线归一化的生产级多万亿 Token LLM 预训练：** 纯无归一化初始化无法阻止大步长 AdamW/Muon 更新下的中后期异常值与 logit 爆炸。请采用 `pre-ln-rmsnorm` + `sandwich-ln-and-peri-ln` + `qk-norm` + `mup-and-completep`（或 `u-mup-unit-scaled-parametrization`）。\n- **FP8 / FP4 低精度预训练：** 缺乏归一化时的无界残差增长会迅速撑破紧凑的低比特动态范围。\n"
+}

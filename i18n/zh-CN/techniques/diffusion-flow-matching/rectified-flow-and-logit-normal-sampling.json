@@ -1,0 +1,25 @@
+{
+  "source_sha": "0f56cc04a2b1e409",
+  "name": "Rectified Flow Matching、Logit-Normal 时间步采样与分辨率偏移（Resolution Shift）",
+  "summary": "用直线线性插值 x_t = (1-t)x_0 + t*eps 搭配速度回归（v = eps - x_0）取代弯曲的扩散加噪调度，并结合 SD3 提出的 Logit-Normal 中间时间步聚焦采样与分辨率相关时间步偏移，实现快速且高质量的高分辨率收敛。",
+  "ai_guide": {
+    "tldr": "把扩散模型从“绕弯路去噪”改成“沿直线匀速走到目标图像”，并把训练算力集中在最难的中间加噪阶段，同时随图像分辨率升高调大加噪强度，从而大幅减少推理步数并提升高分辨率画质。",
+    "pain_point": "传统扩散模型走的是弯曲的加噪轨迹，采样时往往需要走 50~250 小步才不跑偏；而且均匀采样时间步会浪费算力在“几乎无噪”和“纯噪声”两端。更麻烦的是，图像从 256px 放大到 1024px 后像素冗余暴增，同样比例的噪声根本“遮不住”原图，就像在大墙上撒同样一把沙子几乎看不出来，导致模型学不好全局构图。",
+    "when_to_care": "只要你正在预训练或微调任何现代连续生成模型（图像、视频、音频、机器人动作策略如 pi0），这几乎是 2024–2026 年的默认基础目标函数，尤其是分辨率升级到 1024px 或高清视频时必须正确配置时间步偏移。"
+  },
+  "observations": [
+    {
+      "source_label": "Flow Matching (Lipman et al., ICLR 2023) & Rectified Flow (Liu et al., ICLR 2023)",
+      "metric": "sampling_steps_and_fid",
+      "delta": "线性最优传输插值路径比保方差（variance-preserving）扩散路径更平直，带来更快的收敛速度、在 t=1 处精确的零终端信噪比（Zero-Terminal SNR），以及大幅减少的 ODE 采样步数（20-30 步对比 50-250 步）",
+      "notes": "已成为 2024-2026 年横跨 SD3、Flux、Wan、HunyuanVideo、Movie Gen 与 pi0 机器人策略的通用连续生成目标函数！"
+    },
+    {
+      "source_label": "Scaling Rectified Flow Transformers / SD3 (Esser et al., ICML 2024)",
+      "metric": "human_preference_and_highres_snr",
+      "delta": "用 Logit-Normal 采样（mean=0, std=1）取代均匀分布 t ~ U(0,1)，将算力集中于困难的中间噪声区间，在 61 种扩散/流公式中胜出；加入分辨率相关偏移 s=sqrt(m/n)（例如在 1024px 下 s=3.0）防止了高分辨率下的加噪不足",
+      "notes": "关键高分辨率洞察：图像宽高翻倍会使冗余像素变为 4 倍，因此若不进行偏移，相同噪声水平 t 在 1024px 下的有效信噪比会是 512px 的 2 倍！"
+    }
+  ],
+  "body": "## 机制原理\n\nRectified Flow 沿着一条直线 `x_t = (1 - t) * x_0 + t * eps`（`t ∈ [0, 1]`）连接干净数据 `x_0` 与高斯噪声 `eps ~ N(0, I)`，其精确的常速度目标为 `v = eps - x_0`，并使用简单的 MSE 损失 `||v_θ(x_t, t) - (eps - x_0)||^2`。（注意：精确满足 `x_1 = eps` 从构造上就保证了**零终端信噪比（Zero Terminal SNR）**！）\n\nSD3/Flux 中的两项训练细节带来了巨大的实证差异：\n1. **Logit-Normal 时间步采样（`t = sigmoid(u), u ~ N(m, s^2)`）：** 均匀采样 `t ~ U(0, 1)` 会在 `t ≈ 0`（平凡的微弱去噪）和 `t ≈ 1`（纯噪声均值预测）浪费大量算力。采样 `u ~ N(0, 1)` 可将训练梯度集中在感知上最困难的中间区间（`t ∈ [0.2, 0.8]`）。\n2. **分辨率相关时间步偏移（`t_shifted = s * t / (1 + (s - 1) * t)`）：** 更高分辨率的图像与多帧视频包含庞大得多的空间/时间像素冗余，因此 `t = 0.5` 在 `1024px` 或 `720p` 视频中看起来几乎还是干净的！通过 `s = sqrt(pixels_new / pixels_base)` 将 `t` 向上偏移（例如 1024px 图像取 `s = 3.0`；Wan/HunyuanVideo 中的高清视频取 `s = 5.0–12.0`！），就能在跨尺度训练中保持恒定的有效信噪比（SNR）！\n\n## 极简洁净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef rectified_flow_loss(model, x0: torch.Tensor, cond, shift: float = 3.0, logit_mean: float = 0.0, logit_std: float = 1.0):\n    B = x0.size(0)\n    # 1. Logit-normal timestep sampling + SD3/Flux resolution shift\n    u = torch.randn(B, device=x0.device) * logit_std + logit_mean\n    t = torch.sigmoid(u)\n    t = (shift * t) / (1.0 + (shift - 1.0) * t)\n    # 2. Straight-line interpolation & velocity regression (compute loss in FP32)\n    eps = torch.randn_like(x0)\n    t_view = t.view(B, *([1] * (x0.ndim - 1)))\n    xt = (1.0 - t_view) * x0 + t_view * eps\n    v_target = eps - x0\n    v_pred = model(xt, t, cond)\n    return F.mse_loss(v_pred.float(), v_target.float())\n```\n\n## 超参数旋钮与安全默认值\n\n- **偏移量 `s`：** `256px` 图像取 `s = 1.0`，`1024px` 图像取 `s = 3.0`（SD3/Flux），`480p–1080p` 多秒视频取 `s = 5.0–12.0`（`progressive-resolution-fps-video-curriculum`）。\n- **符号约定一致性（臭名昭著的常见 Bug！）：** 经典的 SD3/Flux 与 SiT（`arXiv:2401.08740`）将 `t = 0` 定义为干净数据（`x_t = (1-t)x_0 + t*eps`，`v = eps - x_0`），而 JiT（以及某些 SiT/REPA 分支代码）将 `t = 1` 定义为干净数据（`x_t = t*x_0 + (1-t)*eps`，`v = x_0 - eps`）。绝对不要在训练损失和 ODE 采样器之间混用两套约定！\n\n## 100 步冒烟测试\n\n- 验证你的 ODE 积分器（使用精确真值 `v_target = eps - x_0` 执行 `x <- x - dt * v_target`）能够在 **1 个单步欧拉积分** 内将 `eps` 精确重建回 `x_0`（误差 `< 1e-6`），并确认训练损失在分层 `t` 桶（`0.1, 0.3, 0.5, 0.7, 0.9`）上均平滑下降。\n\n## 权衡、失效模式与规模行为\n\n- **未偏移导致的高分辨率失效：** 当从 `256px` 扩展到 `1024px` 或视频时，如果跳过时间步偏移 `s`，模型虽然能学会清晰的局部纹理，却会生成崩坏的全局构图（例如长出多余肢体或布局错乱），因为全局结构正是在高 `t` 区间形成的！"
+}

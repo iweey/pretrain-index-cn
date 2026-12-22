@@ -1,0 +1,31 @@
+{
+  "source_sha": "85244f436e56db7b",
+  "name": "GELU 与 SiLU / Swish 平滑无界激活函数",
+  "summary": "平滑、非单调的两矩阵 FFN 激活函数——高斯误差线性单元（x * Phi(x)）与 Sigmoid 加权线性单元（x * sigmoid(beta * x)）——在三矩阵 SwiGLU 与稀疏 ReLU^2 成为标准之前，曾全面取代 ReLU 统治了 GPT、BERT 和 ViT 预训练时代。",
+  "ai_guide": {
+    "tldr": "把传统 ReLU 在零点处生硬的“一刀切”改成了带柔和过渡弧度的自门控曲线，让深度神经网络更好优化、不易出现“死亡神经元”。",
+    "pain_point": "老式 ReLU 只要输入小于 0 就把输出和梯度直接砍成 0，在深层 Transformer 里容易让部分神经元永远“死掉”不再更新，而且零点处的尖角转折在高学习率下会让优化不够顺滑。如果说 ReLU 像一扇“要么全开、要么砰地关死”的硬开关，那么 GELU 和 SiLU 就像带阻尼的调光旋钮：输入越正开得越亮，输入略负时还保留一丝柔和过渡，让梯度可以顺畅地流回前面每一层。",
+    "when_to_care": "在复现经典架构（BERT、GPT-2、ViT、DiT）或搭建极简两矩阵 FFN 基线时非常常用；而在当今前沿大模型预训练中，它们更多以“内核组件”的身份继续活在 SwiGLU（用 SiLU 做门控）和 GEGLU（用 GELU 做门控）之中。"
+  },
+  "observations": [
+    {
+      "source_label": "Gaussian Error Linear Units (GELUs)（Hendrycks & Gimpel，2016）",
+      "metric": "相较 ReLU 的收敛性（convergence_vs_relu）",
+      "delta": "通过受随机正则化启发的平滑门控机制，在 NLP、视觉与语音分类基准上全面优于 ReLU 和 ELU",
+      "notes": "随后成为 BERT、GPT-2、GPT-3 和 ViT 的默认 FFN 激活函数。"
+    },
+    {
+      "source_label": "Sigmoid-Weighted Linear Units（Elfwing 等，2017）",
+      "metric": "相较 ReLU 的任务奖励（task_reward_vs_relu）",
+      "delta": "提出 SiLU（x * sigmoid(x)）及其导数变体 dSiLU，相比硬截断的 ReLU 显著提升了优化平滑度",
+      "notes": "随后被神经架构搜索独立重新发现并命名为 Swish（Ramachandran 等，2017）。"
+    },
+    {
+      "source_label": "Searching for Activation Functions（Ramachandran 等，2017）",
+      "metric": "准确率与 BLEU（accuracy_and_bleu）",
+      "delta": "Swish（x * sigmoid(beta * x)）在深层网络与机器翻译基准上稳定追平或超越 ReLU",
+      "notes": "后来被用作 SwiGLU 内部的门控非线性函数。"
+    }
+  ],
+  "body": "## 问题与动机\n\n硬截断的 `ReLU(x) = max(0, x)` 在深层 Transformer 中存在两个广为人知的病灶：当预激活值持续为负时，神经元可能永久“死亡”；同时 `x = 0` 处不连续的导数会在高学习率自适应优化下引入略高的曲率噪声。2016–2017 年间，**GELU** 和 **SiLU / Swish** 通过将输入 `x` 乘以一个处于 `(0, 1)` 附近的平滑单调门控概率，同时解决了这两个问题。\n\n这两个激活函数主导了 2018–2022 年的预训练时代（BERT、GPT-2、GPT-3、ViT、DiT、T5-v1），如今依然至关重要——既作为简洁的两矩阵 FFN 基线，也作为 `SwiGLU`（`SiLU(gate) * up`）和 `GEGLU`（`GELU(gate) * up`）内部的核心门控非线性。\n\n## 机制与净室架构\n\n两种激活函数都具有统一的自门控形式 `f(x) = x * g(x)`，其中 `g(x) in (0, 1)` 随 `x` 平滑单调递增：\n\n- **GELU（精确版）：** `x * 0.5 * (1 + erf(x / sqrt(2)))` — 按输入的高斯累积分布概率 `Phi(x)` 对其加权。\n- **GELU（tanh 近似版，`gelu_new` / `gelu_pytorch_tanh`）：** `0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))` — 在缺乏 `erf` 硬件指令的老旧硬件上速度更快。\n- **SiLU / Swish：** `x * sigmoid(beta * x)` — 通常固定 `beta = 1.0`（即 SiLU / Swish-1）；注意 `GELU(x)` 可由 `x * sigmoid(1.702 * x)` 高度近似。\n\n这两个函数均具备**平滑**、**非单调**（GELU 在 `x ≈ -0.75` 附近、SiLU 在 `x ≈ -1.28` 附近会略微下探至零以下，随后渐近趋近于 `0`）以及**上无界**的特性。\n\n```python\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\nclass TwoMatrixSmoothFFN(nn.Module):\n    \"\"\"Classic 2-matrix Transformer FFN using exact/tanh GELU or SiLU.\"\"\"\n\n    def __init__(self, d_model: int, expansion: int = 4, act: str = \"gelu_exact\"):\n        super().__init__()\n        d_ff = d_model * expansion\n        self.fc_in = nn.Linear(d_model, d_ff, bias=False)\n        self.fc_out = nn.Linear(d_ff, d_model, bias=False)\n        self.act = act\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        h = self.fc_in(x)\n        if self.act == \"gelu_exact\":\n            h = F.gelu(h, approximate=\"none\")\n        elif self.act == \"gelu_tanh\":\n            h = F.gelu(h, approximate=\"tanh\")\n        elif self.act == \"silu\":\n            h = F.silu(h)\n        else:\n            raise ValueError(f\"Unknown activation: {self.act}\")\n        return self.fc_out(h)\n\n\ndef gelu_tanh_explicit(x: torch.Tensor) -> torch.Tensor:\n    return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * x.pow(3))))\n```\n\n## 实战踩坑与代码/论文差异\n\n- **检查点重载时精确 `erf` 与 `tanh` 近似不匹配：** 混用 `approximate=\"none\"`（`erf`）和 `approximate=\"tanh\"`（GPT-2 和 Gemma 使用的 `gelu_new` / `gelu_pytorch_tanh`）会引发细微的 logit 漂移，并在 30 层以上网络中逐层放大——在零样本评测和微调时尤为明显。务必在配置元数据中严格对齐确切变体。\n- **缺乏天然激活稀疏性：** 与 `relu-squared-activation`（通常轻松达到 >85% 的精确零值）不同，GELU 和 SiLU 几乎处处输出稠密非零值，无法直接享受稀疏跳过推理加速。\n- **两矩阵 vs 三矩阵参数对齐：** 将两矩阵 GELU/SiLU FFN（`d_ff = 4 * d_model`）与三矩阵 `swiglu-and-gated-ffns` 对比时，应将 SwiGLU 的隐藏维度缩小至 `~8/3 * d_model`（通常取整到 128 或 256 的倍数），以保证总 FFN 参数量与 FLOPs 一致。\n- **原地操作（In-place）显存陷阱：** 只有在反向传播不需要预激活张量时，`F.silu(h, inplace=True)` 才能节省峰值激活显存；PyTorch autograd 仍需保存 `h` 来计算 SiLU 的反向导数，因此务必实测显存收益，切勿想当然认为能免费省显存。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 范围 / 说明 | 作用 |\n| --- | --- | --- | --- |\n| `activation` | `gelu_exact` 或 `silu` | `gelu_exact`、`gelu_tanh`、`silu` | 选择高斯 CDF 门控还是 logistic 门控 |\n| `expansion_ratio` | `4` | `3 – 4`（两矩阵 FFN） | 相对于 `d_model` 的隐藏层宽度 |\n| `beta`（Swish） | `1.0` | `1.0`（固定）或 `1.702`（≈ GELU） | sigmoid 门控在原点附近的斜率 |\n| `bias` | `False`（现代）/ `True`（传统） | GPT-Neo/现代基线用 False | 早期 GPT-2/BERT 检查点带有 bias |\n\n## 100 步冒烟测试\n\n1. 在 100 步后检查中间深度的激活直方图：确认负半轴存在平滑尾部，最低下探至约 `-0.17`（GELU）或 `-0.28`（SiLU），且没有坍缩为全零的通道。\n2. 验证流经 `fc_in` 的梯度范数相对于 `fc_out` 符合预期（`x = 0` 附近平滑非零的导数能防止神经元死亡停滞）。\n3. 如果迁移或导出权重，断言训练激活算子与推理运行时算子在 BF16 下的最大绝对误差 `< 1e-3`（精确版与 tanh 版混用时，尾部 logit 误差会超过 `1e-2`）。\n\n## 何时不要使用\n\n- **前沿稠密或 MoE LLM 预训练：** 传统的两矩阵 GELU/SiLU 在单位 FLOP 困惑度上通常落后于等 FLOP 的 `swiglu-and-gated-ffns`（以及近期消融实验中的 `xielu-trainable-activation`）。\n- **极速刷榜 / 稀疏推理优化：** 当目标是最大化激活稀疏度或最小化激活带宽时，优先选用 `relu-squared-activation`。\n"
+}

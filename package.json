@@ -13,6 +13,7 @@
   },
   "scripts": {
     "validate": "tsx src/validate.ts",
+    "validate:i18n": "tsx src/validate-i18n.ts",
     "build": "tsx src/build.ts",
     "generate:sources": "tsx src/generate-sources.ts",
     "verify:sources": "tsx src/verify-sources.ts",

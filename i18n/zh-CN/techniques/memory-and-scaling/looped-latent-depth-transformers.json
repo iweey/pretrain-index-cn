@@ -1,0 +1,25 @@
+{
+  "source_sha": "cff05f654a47d95d",
+  "name": "循环深度与环路潜空间推理预训练（Huginn / LoopLM）",
+  "summary": "预训练一个权重共享的核心 Transformer 块，在每次前向传播时按随机采样次数循环展开，将计算深度与参数量彻底解耦，从而让模型在测试时能够悄无声息地在潜空间中按需扩展推理算力。",
+  "ai_guide": {
+    "tldr": "传统大模型每多想一步就得在显存里多堆一层新参数，或者在嘴上吐出一长串思考文字（CoT）；循环深度 Transformer 则是让同一组“大脑核心层”反复在心里循环思考任意多轮，参数极少却能在推理时靠多转几圈大幅提升智商！",
+    "pain_point": "标准 Transformer 面对“1+1=？”和奥数难题，花的层数竟然一模一样，而且想做更深度的思考就得把模型做得极庞大。循环深度（Huginn / LoopLM）把网络分成“读题（Prelude）→ 循环思考核心（Recurrent Core）→ 写答案（Coda）”三段：中间几层权重共享的模块像人脑反复推演一样一遍遍更新隐状态，而且每转一圈都会把原始读题记忆重新锚定进来防止“想忘题了”；训练时随机抽圈数并用截断反传省显存，推理时遇到难题直接多循环 32 轮就能跨级打败大得多的模型。",
+    "when_to_care": "当你构建参数受限（如 1B–8B 端侧或高性价比推理模型）、希望在潜空间中灵活缩放测试时计算（Test-Time Compute）而不完全依赖冗长显式思维链（CoT）时，这是极具潜力的新范式。"
+  },
+  "observations": [
+    {
+      "source_label": "Scaling up Test-Time Compute with Latent Reasoning (Geiping et al., UMD, NeurIPS 2025)",
+      "metric": "测试时推理缩放（test_time_reasoning_scaling）",
+      "delta": "3.5B 模型（Huginn-0125，800B tokens）在推理时将 4 层循环核心展开至 32+ 潜空间步，追平或逼近约 ~10B–30B 级别模型的推理精度；训练采用随机对数正态循环次数与截断 BPTT",
+      "notes": "核心训练技巧：每步随机采样循环次数 r，并仅穿过最后 k 步（如 k=8）反向传播，以封顶显存占用并防止循环梯度消失/爆炸。"
+    },
+    {
+      "source_label": "Reasoning with Latent Thoughts / Looped Transformers (Saunshi et al., ICLR 2025)",
+      "metric": "有效深度与推理能力（effective_depth_and_reasoning）",
+      "delta": "证明将一个 k 层模块循环 L 次，仅需极小比例的参数量即可在多跳算法与推理任务上追平深得多的非循环 Transformer",
+      "notes": "同时在 7.7T token 规模上得到了采用熵正则自适应退出的 Ouro-1.4B/2.6B LoopLM 的佐证。"
+    }
+  ],
+  "body": "## 机制\n\n标准 Transformer 将每个 token 锁死在完全相同的固定深度 `L` 上，把参数量与每 token FLOPs 线性绑定。**循环深度 / 环路 Transformer（Recurrent-Depth / Looped Transformers）** 将模型划分为三个阶段：\n1. **前奏（Prelude，`P` 层）**：将输入 token 嵌入为初始潜状态 `e`。\n2. **循环核心（Recurrent Core，`R` 层，权重共享）**：迭代精炼隐藏状态 `s_t = Core(s_{t-1}, e)` 共 `r` 步（训练期间随机采样 `r`，例如均值为 `16–32` 的泊松/对数正态分布，且在测试时可自由缩放！）。至关重要的是，每一步都必须重新注入原始前奏状态 `e`（通过拼接+适配器或残差锚点），以防循环转多之后忘掉原始输入 token！\n3. **尾声（Coda，`C` 层）**：将最终状态 `s_r` 解码为词表 logits。\n\n为了在预训练期间控住激活显存上限并维持训练稳定，**截断反向传播（Truncated BPTT）** 在前 `r - k` 次预热迭代中截断梯度，仅严格穿过最后的 `k` 次迭代（例如 `k = 8`）进行反向传播。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef recurrent_depth_forward(prelude, core, adapter, coda, x, num_iters: int, bptt_window: int = 8):\n    e = prelude(x)\n    s = torch.randn_like(e) * 0.02  # or learned/zero init; prelude `e` anchors every step\n    no_grad_steps = max(0, num_iters - bptt_window)\n    with torch.no_grad():\n        for _ in range(no_grad_steps):\n            s = core(adapter(torch.cat([s, e], dim=-1)))\n    s = s.detach()\n    for _ in range(num_iters - no_grad_steps):\n        s = core(adapter(torch.cat([s, e], dim=-1)))\n    return coda(s)\n```\n\n## 超参数旋钮与安全默认值\n\n- **前奏重注入（`adapter([s, e])`）**：绝对必需！如果不把 `e` 喂回每一次迭代，循环状态在约 4–8 圈后就会坍缩为不动点并丢失原始 token 保真度。\n- **三明治归一化（Sandwich normalization）**：在 `core` 内部同时使用 `pre-ln-rmsnorm` + 子层后 RMSNorm，确保反复迭代施加不会导致激活范数爆炸。\n- **训练期随机化循环次数**：每步随机采样 `r`（切勿固定 `r = const`），使模型学会一条迭代收敛的精炼轨迹，从而泛化到测试时任意的 `r`。\n\n## 100 步冒烟测试\n\n- 在**同一个**训练检查点上，分别在 `r = 1, 2, 4, 8, 16, 32` 下评测验证集困惑度：健康的循环模型必须随着 `r` 增大呈现严格单调下降的困惑度！如果 `r = 16` 比 `r = 8` 更差，说明归一化或前奏重注入配置有误。\n\n## 权衡、失效模式与规模表现\n\n- **显存与算力权衡**：以更高的单参数 FLOPs 换取极小的模型权重体积（每 GB 极高的知识/推理密度），但每 token 的 KV Cache 仍会随 `r` 增长，除非跨循环复用或原地更新 KV 状态。\n- 在 `100B+` 前沿规模下相对稀疏 MoE 尚未得到验证（`untested-at-scale`）；目前在参数受限（`1B–8B`）的推理模型中杠杆效应最大。"
+}

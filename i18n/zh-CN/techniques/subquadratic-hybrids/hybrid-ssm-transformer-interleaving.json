@@ -1,0 +1,25 @@
+{
+  "source_sha": "97b557aee6969d44",
+  "name": "混合 SSM / 线性注意力与稀疏全注意力交替架构",
+  "summary": "将 75%–92% 的 Transformer 自注意力层替换为 O(1) 状态的 SSM 或线性注意力层（Mamba-2 或 Gated DeltaNet），同时保留均匀间隔的全 Softmax 注意力层，在不牺牲“大海捞针”精确回忆的前提下实现超过 90% 的 KV Cache 压缩。",
+  "ai_guide": {
+    "tldr": "不用每层都用极吃显存的全注意力，而是每 3 到 11 层高效的线性/Mamba 层中间才插 1 层全注意力，既把长文本显存砍掉九成，又保留了翻书精准找原话的能力。",
+    "pain_point": "纯 Transformer 读 256K 长文时，每一层都要把前面所有字的 KV 缓存下来，显存动辄撑爆；而纯 Mamba/线性注意力虽然显存恒定，但受限于固定大小的压缩记忆，遇到“把三万字前的某串密钥原封不动抄下来”就会记混。交替混合架构就像配齐了一支阅读团队：80%–90% 的队员负责高速速读和归纳摘要（SSM/线性层），每隔几层安排一位“照相记忆专家”（全注意力层）专门负责跨全篇精准查原文。",
+    "when_to_care": "当你构建 64K–1M 超长上下文大模型、线上推理受困于 KV Cache 显存和解码吞吐瓶颈，又不想承担纯 SSM 模型在精确检索与指令遵循上的掉点风险时，3:1 或 7:1 交替混合架构已是工业界最稳妥的主流选择。"
+  },
+  "observations": [
+    {
+      "source_label": "Jamba：混合 Transformer-Mamba 语言模型（AI21 Labs）",
+      "metric": "kv_cache_and_long_context",
+      "delta": "采用 1:7 的 Attention:Mamba 配比，将 KV Cache 削减 8 倍（256K 上下文仅占 4 GB），同时质量持平稠密 Mixtral/Llama 并稳定支撑 256K 检索",
+      "notes": "证明哪怕每 8 层仅保留 1 层注意力，也足以消除纯 SSM 的联想回忆瓶颈。"
+    },
+    {
+      "source_label": "Nemotron-H（NVIDIA）",
+      "metric": "accuracy_and_inference_throughput",
+      "delta": "仅使用约 8% 的自注意力层，便在精度上持平或超越同级纯 Transformer 模型（Llama 3.1 8B / Qwen2.5 72B），同时带来高达 3 倍的长上下文推理加速",
+      "notes": "将 Mamba-2 + 稀疏注意力与 ReLU^2 FFN 搭配，并彻底移除了 RoPE 与绝对位置编码，完全依赖 Mamba 的递推提供位置信息！"
+    }
+  ],
+  "body": "## 机制\n\n纯注意力机制在全部 `L` 层上都要支付 `O(L * S)` 的 KV Cache 成本；纯 SSM / 线性注意力虽然拥有 `O(1)` 的 KV Cache，但在任意距离精确复制与多键检索上会失效。**混合交替架构（Hybrid interleaving）**利用了一项经验规律：实际上只有一小部分（`~8%–25%`）网络层真正需要全局 Softmax 的 token 间精确寻址，而其余层更擅长局部语法处理、循环状态追踪与上下文压缩。\n\n常见生产级配比：\n- **约 1:11 / 约 8% 注意力（Nemotron-H）：** 52 层中仅 4 层注意力（8B）或 118 层中仅 10 层注意力（56B），与 Mamba-2 及独立 ReLU² FFN 层交替排布。\n- **1:7 注意力（Jamba）：** 每 7 层 Mamba 搭配 1 层 Attention。\n- **1:3 注意力（Qwen3-Next / Kimi Linear）：** 每 3 层 `gated-deltanet-linear-attention` 后接 1 层全 Softmax 注意力（通常搭配 `gated-attention`）。\n\n## 极简洁净室伪代码\n\n```python\n# Clean hybrid layer schedule (e.g., 3:1 Linear/SSM : Full Attention)\ndef build_hybrid_schedule(num_layers: int, attn_every: int = 4) -> list[str]:\n    # Always place at least one full attention layer in the middle and near the top\n    return [\"full_attn\" if (i + 1) % attn_every == 0 else \"linear_ssm\" for i in range(num_layers)]\n```\n\n## 关键超参数与安全默认值\n\n- **切勿将所有全注意力层堆在底部或顶部：** 在深度方向上均匀间隔布置注意力层（尤其要确保中部三分之一与顶部三分之一附近各至少有一层），在长上下文大海捞针检索上显著优于集中堆放。\n- **位置编码的交互效应：** Mamba/GDN 层本身天然具备因果性与位置感知能力；Nemotron-H 甚至在其稀疏注意力层上也省去了 RoPE（NoPE！），无需重调 RoPE 频率即可获得极其干净的长度外推表现！\n\n## 100 步冒烟测试\n\n- 在 `300M` 代理训练上**同时**验证合成多查询联想回忆（MQAR）与标准语言建模困惑度：一个健康的 `3:1` 或 `7:1` 混合模型应当在 MQAR 上持平纯 Transformer，而 `100%` 纯 SSM 会在此项上大幅跌落。\n\n## 权衡、失效模式与规模行为\n\n- **流水线并行（Pipeline Parallelism）负载均衡：** 注意力层与 SSM/MLP 层的 FLOP 和显存特征截然不同；在按 `PP` 阶段切分混合模型时，务必按**阶段计算耗时**（而非单纯的层数！）均衡切分，以免注意力密集的阶段成为流水线拖尾瓶颈。\n- **推理引擎复杂度：** 要求在 vLLM / SGLang 中同时管理混合 KV Cache 与循环状态缓存（现代推理引擎现已提供良好支持，但仍比纯 GQA 架构更复杂）。"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "71813f6ee2ec0a7d",
+  "name": "稀疏自编码器（SAE）扩展、分布式激活混洗与电路追踪诊断（Circuit Tracing）",
+  "summary": "通过在 PB 级多轮分布式混洗激活（消除序列顺序伪影）上训练 TopK/稀疏自编码器（SAE），将机制可解释性诊断扩展至前沿 LLM，随后利用跨层转码器（CLT）与雅可比归因图（Circuit Tracing）将单个单义特征连接为提示词级计算图。",
+  "ai_guide": {
+    "tldr": "把大模型里混杂着多种含义的神经元拆解成数百万个“一次只亮少数几个、含义单一清晰”的概念字典（SAE），再把这些概念连成“思考流程图”（Circuit Tracing），从而真正看懂模型内部是怎么推理或产生幻觉的。",
+    "pain_point": "普通预训练监控只告诉你模型“分数涨了还是崩了”，根本不知道里面学了什么；而直接看单个神经元又像听几十个电台叠在一起播音（多义叠加）。更工程化的坑在于：如果直接按文章顺序把激活喂给 SAE 训练，它会偷懒去记文档顺序，必须把上百 TB 的激活数据在集群间彻底打乱再学。",
+    "when_to_care": "当你已经拥有中大型或前沿预训练检查点，想要深入审计模型内部的知识表征、虚假捷径、安全拒答、幻觉成因或多跳推理电路（而不满足于黑盒评测指标）时，这是目前最前沿的可解释性诊断工具链。"
+  },
+  "observations": [
+    {
+      "source_label": "Scaling Monosemanticity: Extracting Interpretable Features from Claude 3 Sonnet (Anthropic, 2024)",
+      "metric": "monosemantic_feature_extraction_and_steering",
+      "delta": "利用大规模稀疏自编码器，从生产级前沿模型中提取出数千万个可解释、跨语言、多模态且可进行因果干预操控的特征",
+      "notes": "需要约 100 TB 级的多轮分布式激活混洗，以防止字典学习过程中产生序列/批次顺序伪影。"
+    },
+    {
+      "source_label": "Scaling and Evaluating Sparse Autoencoders (OpenAI, arXiv:2406.04093)",
+      "metric": "reconstruction_vs_sparsity_and_dead_latents",
+      "delta": "TopK 自编码器直接强制目标稀疏度 k，大幅降低了死潜变量（dead latents）比例，并在潜变量数量与稀疏度之间建立了清晰的缩放定律",
+      "notes": "以直接 k-稀疏激活选择和下游特征质量指标，对 Anthropic 的 L1 惩罚 SAE 形成了有力互补。"
+    },
+    {
+      "source_label": "Circuit Tracing: Revealing Computational Graphs in Language Models (Anthropic, 2025)",
+      "metric": "causal_circuit_attribution",
+      "delta": "采用跨层转码器（CLTs）与基于雅可比的归因图，直接跨模型层追踪多步内部特征计算（例如规划、多跳检索与幻觉电路）",
+      "notes": "将可解释性从孤立的特征字典推进到了提示词级的因果计算图。"
+    }
+  ],
+  "body": "## 机制原理\n\n常规预训练诊断指标（验证损失、BPB、梯度范数）只能告诉你模型*何时*变好或出现尖峰，却无法告诉你它内部究竟构建了*什么电路*。这套诊断技术栈引入了**三大可扩展的可解释性原语**：\n\n1. **稀疏自编码器（SAEs）与 TopK 扩展：**\n   - 将稠密的残差流或 MLP 激活 `x ∈ R^d` 映射到一个宽阔的超完备稀疏基 `f = σ(W_enc (x - b_pre) + b_enc) ∈ R^M`（`M >> d`，例如 `1M–16M`+ 个潜变量），并重建 `x_hat = W_dec f + b_pre`。\n   - 通过 L1 惩罚或 **`TopK`**（`arXiv:2406.04093`，严格保留最大的 `k` 个正潜变量）强制稀疏性，将多义神经元解纠缠为可解释的单义特征，用于跨检查点审计能力习得、偏置或虚假捷径。\n2. **多轮分布式激活混洗（Multi-Pass Distributed Activation Shuffling）：**\n   - 从同一篇文档的连续 token 中提取激活会带来严重的自相关性；在未混洗的数据流上训练 SAE 会学到批次/文档顺序伪影，而非通用特征。\n   - 在前沿规模（保存的激活高达 `~100 TB`+），数据体量远超单节点内存。**多轮分布式混洗**启动 `N` 个并行工作进程读取分片、在本地随机打乱并将数据块分散写入 `K` 个输出桶——如此递归，直至每个桶都能完整装入内存完成最终均匀混洗。\n3. **电路追踪（跨层转码器 + 归因图）：**\n   - 用**跨层转码器（Cross-Layer Transcoder, CLT）**替代每一层的 MLP，它读取第 `l` 层的残差流，并将稀疏线性特征贡献直接写入下游各层 `l'..L`。\n   - 在特定提示词上冻结注意力模式和 LayerNorm 分母，随后通过**雅可比矩阵 / 虚拟权重（virtual weights）**反向追踪，输出一张**特征到特征的归因图（attribution graph）**，清晰揭示多跳推理、规划、拒答与幻觉电路。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass TopKSparseAutoencoder(nn.Module):\n    \"\"\"Minimal TopK SAE (Gao et al., arXiv:2406.04093) with unit-norm decoder columns.\"\"\"\n    def __init__(self, d_model: int, n_latents: int, k: int):\n        super().__init__()\n        self.k = k\n        self.b_pre = nn.Parameter(torch.zeros(d_model))\n        self.encoder = nn.Linear(d_model, n_latents, bias=True)\n        self.decoder = nn.Linear(n_latents, d_model, bias=False)\n        with torch.no_grad():\n            self.decoder.weight.copy_(F.normalize(self.decoder.weight, dim=0))\n\n    def forward(self, x: torch.Tensor):\n        # Center input, project to overcomplete basis, keep strictly top-k positive features\n        pre = self.encoder(x.float() - self.b_pre.float())\n        vals, idx = torch.topk(F.relu(pre), k=self.k, dim=-1)\n        z = torch.zeros_like(pre).scatter_(-1, idx, vals)\n        x_hat = F.linear(z, self.decoder.weight.float()) + self.b_pre.float()\n        mse = (x_hat - x.float()).pow(2).mean()\n        return x_hat.to(x.dtype), z, mse\n\ndef distributed_shuffle_pass(shards, num_buckets: int, rng_seed: int = 0):\n    \"\"\"Single pass of N-to-K bucket shuffle for out-of-core activation randomization.\"\"\"\n    g = torch.Generator().manual_seed(rng_seed)\n    buckets = [[] for _ in range(num_buckets)]\n    for shard in shards:\n        perm = torch.randperm(shard.shape[0], generator=g)\n        shuffled = shard[perm]\n        for b, chunk in enumerate(torch.tensor_split(shuffled, num_buckets, dim=0)):\n            buckets[b].append(chunk)\n    return [torch.cat(b, dim=0) for b in buckets]\n```\n\n## 超参数旋钮与安全默认值\n\n- **扩展倍率（`M / d`）与稀疏度（`k`）：** 常见诊断扫描采用 `8×–64×` 扩展倍率与每 token `k = 32..128` 个活跃潜变量（`TopK` 避免了调节脆弱的 L1 系数）。\n- **解码器列归一化：** 在每次优化器步之后将 `W_dec` 的各列归一化为单位 L2 范数（并投影剔除平行于列方向的梯度分量），防止模型通过缩小潜变量并放大解码器范数来“作弊”绕过稀疏约束。\n- **死潜变量监控：** 追踪在 `10M` token 上激活 `0` 次的潜变量占比（`dead_latent_frac`）；若超过 `10–20%`，则启用辅助重建损失（`AuxK`）唤醒死潜变量。\n- **交叉熵恢复率指标：** 衡量将重建后的 `x_hat` 拼接回冻结 Transformer 前向传播时所保留的语言模型交叉熵损失百分比（`(L_zero - L_sae) / (L_zero - L_clean)`）；健康的 SAE 应恢复 `> 90–95%`。\n\n## 100 步冒烟测试\n\n- 在小模型某一中间层缓存并混洗过的激活上，运行一个 `4×` 扩展、`TopK (k=32)` 的 SAE 训练 100 步：\n  - 验证重建 MSE 单调下降、L0 稀疏度严格等于 **`k`**，且 `decoder.weight` 各列范数始终保持在 `1.000 ± 1e-4`。\n  - 验证 `cross_entropy_recovered` 在前 100–500 步内从 `~0%` 干净攀升至 `> 70%`。\n- 通过测量混洗*前*与混洗*后*相邻 token 激活的余弦相似度来检验分布式混洗：混洗后的滞后-1 相似度必须与随机配对基线一致。\n\n## 权衡、失效模式与规模行为\n\n- **计算与存储成本：** 在 `100B+` 规模下跨数十层缓存并混洗原始激活会吞噬惊人的磁盘带宽（`~100 TB`）；应优先采用流式激活生成，或聚焦特定的中/后层再搭配分布式多轮分桶混洗。\n- **重建精度与可解释性失配：** 单纯最小化 MSE 可能诱发“特征分裂（feature splitting）”或充满噪声的高频潜变量——务必将 MSE / CE 恢复率与因果干预操控及归因图合理性检查结合使用。\n- **非线性注意力盲区：** 标准 Circuit Tracing 针对给定提示词线性化了注意力模式与 LayerNorm 缩放因子；应将归因图视为局部机制解释，而非跨任意分布外提示词的穷尽数学证明。"
+}

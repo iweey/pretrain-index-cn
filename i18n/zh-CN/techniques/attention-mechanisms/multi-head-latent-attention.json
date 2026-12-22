@@ -1,0 +1,25 @@
+{
+  "source_sha": "d8528f9d7a356baf",
+  "name": "多头潜注意力与解耦 RoPE（Multi-Head Latent Attention / MLA）",
+  "summary": "将 Key 和 Value 联合压缩进单一低秩潜向量 c_KV（并可选压缩 Query），同时将 RoPE 路由至独立的解耦头维度，使推理期上投影矩阵能够直接吸收进 W_Q/W_O，在超越 MHA 建模质量的同时将 KV Cache 削减 90% 以上。",
+  "ai_guide": {
+    "tldr": "不再把每个注意力头庞大的 Key 和 Value 原封不动塞进显存缓存，而是先压成一份极小的“压缩潜向量”存下来，等推理时靠矩阵结合律直接算，显存省了 93% 以上效果还比标准 MHA 更好。",
+    "pain_point": "GQA 靠“减少 KV 头数”省显存，但头太少会损失多样性。DeepSeek 的 MLA 换了条高明思路：先把所有头的 K 和 V 联合压成一个紧凑的“浓缩胶囊”（c_KV）放进 KV Cache；推理时把解压缩矩阵直接合并进 Query 和输出矩阵里，根本不用把 K/V 还原回显存。唯一麻烦的是 RoPE 位置旋转夹在中间会破坏矩阵合并，于是 MLA 专门把位置信息拆出一小条独立通道（解耦 RoPE），完美兼得极致压缩与超强效果。",
+    "when_to_care": "当你构建中大型或前沿长上下文大模型（尤其像 DeepSeek-V2/V3 这样的 MoE 架构）、且推理期 KV Cache 成本是核心瓶颈时，MLA 是比 GQA 更进一步的王牌方案；不过它的训练算力略高于 GQA，工程实现也更复杂。"
+  },
+  "observations": [
+    {
+      "source_label": "DeepSeek-V2 Technical Report",
+      "metric": "kv_cache_and_val_loss",
+      "delta": "相较 DeepSeek 67B 将 KV Cache 削减 93.3%（等效于每层约 2.25 个 GQA KV 头；相较同宽 128 头 MHA 削减 98.24%），同时在语言建模与基准评测上超越 MHA、GQA 和 MQA",
+      "notes": "核心洞察：将标准 RoPE 置于压缩后的 K 向量内部会破坏解码时的 W_UK 矩阵吸收；将 RoPE 解耦到专用维度（d_R = 64）即可恢复精确吸收。"
+    },
+    {
+      "source_label": "DeepSeek-V3 Technical Report",
+      "metric": "production_scale_efficiency",
+      "delta": "在 128 个注意力头上采用 d_c=512 的 KV 潜向量 + d_R=64 的共享解耦 RoPE 键（每 Token 每层仅 576 个元素，而标准 MHA 为 32,768 个）",
+      "notes": "同时采用了低秩 Query 压缩（d_c'=1536），专门用于降低训练阶段的激活显存占用。"
+    }
+  ],
+  "body": "## 核心机制\n\nMLA 用低秩瓶颈 `c_KV = W_DKV(h)` 取代直接的 `K, V` 投影（在上投影之前通常会经过 RMSNorm 归一化），随后从中重构完整的多头内容键 `k_C = W_UK(c_KV)` 和值 `v_C = W_UV(c_KV)`。由于 `W_UK` 是线性变换，在解码阶段满足 `q_C^T (W_UK c_KV) = (q_C^T W_UK) c_KV`，因此可以将 `W_UK` 吸收进 `W_Q`、将 `W_UV` 吸收进 `W_O`，使得真正进入 KV Cache 的只有极小的潜向量 `c_KV`。\n\n**为何解耦 RoPE（Decoupled RoPE）必不可少：** 如果把位置相关的旋转矩阵 `R_t` 直接施加在 `k_C = W_UK c_KV` 上，`R_t` 就会插在 `q_C` 与 `W_UK` 之间，破坏矩阵乘法结合律，从而摧毁权重吸收机制。MLA 的解法是将每个注意力头拆分为一个**无位置编码的内容切片（NoPE content slice）**（`d_nope`，通过 `c_KV` 压缩）以及一个较小的**RoPE 位置切片**（`d_rope`，如 64 维，配备单个共享的类 MQA 位置键 `k_R` 与 `c_KV` 一同缓存），然后拼接为 `[q_C; q_R]` 与 `[k_C; k_R]`。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass MLABlock(nn.Module):\n    def __init__(self, d_model=4096, n_heads=32, d_c_kv=512, d_nope=128, d_rope=64, d_v=128):\n        super().__init__()\n        self.n_heads, self.d_nope, self.d_rope, self.d_v = n_heads, d_nope, d_rope, d_v\n        self.w_dkv = nn.Linear(d_model, d_c_kv, bias=False)\n        self.kv_norm = nn.RMSNorm(d_c_kv)\n        self.w_uk = nn.Linear(d_c_kv, n_heads * d_nope, bias=False)\n        self.w_uv = nn.Linear(d_c_kv, n_heads * d_v, bias=False)\n        # Single shared decoupled RoPE key (MQA-style positional key)\n        self.w_kr = nn.Linear(d_model, d_rope, bias=False)\n        self.w_q = nn.Linear(d_model, n_heads * (d_nope + d_rope), bias=False)\n        self.w_o = nn.Linear(n_heads * d_v, d_model, bias=False)\n\n    def forward(self, x, apply_rope):\n        B, S, _ = x.shape\n        c_kv = self.kv_norm(self.w_dkv(x))  # Only this + k_r are cached at inference\n        k_c = self.w_uk(c_kv).view(B, S, self.n_heads, self.d_nope)\n        v = self.w_uv(c_kv).view(B, S, self.n_heads, self.d_v)\n        k_r = apply_rope(self.w_kr(x).view(B, S, 1, self.d_rope)).expand(-1, -1, self.n_heads, -1)\n\n        q = self.w_q(x).view(B, S, self.n_heads, self.d_nope + self.d_rope)\n        q_c, q_r = q.split([self.d_nope, self.d_rope], dim=-1)\n        q_r = apply_rope(q_r)\n\n        Q = torch.cat([q_c, q_r], dim=-1).transpose(1, 2)\n        K = torch.cat([k_c, k_r], dim=-1).transpose(1, 2)\n        V = v.transpose(1, 2)\n        out = F.scaled_dot_product_attention(Q, K, V, is_causal=True)\n        return self.w_o(out.transpose(1, 2).contiguous().view(B, S, -1))\n```\n\n## 超参数旋钮与安全默认值\n\n- **DeepSeek-V2/V3 经典配比：** `d_c_kv = 4 * d_nope`（例如 `d_nope = 128` 对应 `512`），`d_rope = 64`，`d_v = 128`。\n- **潜向量 RMSNorm（朴素复现中极易漏掉的关键细节）：** 务必在上投影之前对 `c_kv`（若压缩了 Q 也包括 `c_q`）施加 `RMSNorm`，以稳定训练并防止低秩坍缩。\n- **注意力 Softmax 缩放因子：** 必须按 `1 / sqrt(d_nope + d_rope)` 缩放，切勿误用 `1 / sqrt(d_nope)`。\n\n## 100 步冒烟测试\n\n- 验证训练走的是**未吸收（unabsorbed）**路径（在 `[d_nope + d_rope]` 上跑标准 FlashAttention，其中 `d_q = d_k = 192` 而 `d_v = 128`——注意 FlashAttention-2/3 通过 padding 或 FlashMLA 支持 `head_dim_qk != head_dim_v`），并在启动长程训练前，核实吸收版解码与未吸收前向传播之间的数值等价性（FP32 下 `max |diff| < 1e-3`）。\n\n## 权衡、失效模式与尺度表现\n\n- 在**训练**期间，MLA 的注意力计算量实际上略*高于* GQA，因为 `Q/K` 头维度达到 `d_nope + d_rope`（如 192 vs 128）且需要物化 `W_UK`/`W_UV`；它真正的压倒性优势在于**推理 KV Cache 占用以及单位缓存字节所能承载的预训练质量**。\n- **配合 Muon 时的注意力 Logit 稳定性：** 与 MHA 一样，MLA 的解耦 RoPE 键（`k_r`）及内容投影在使用 Muon 优化器时可能出现 logit 增长；Kimi K2 通过直接对 `W_Q`、`W_UK` 与 `W_KR` 施加 `qk-clip-muonclip` 解决了这一问题。"
+}

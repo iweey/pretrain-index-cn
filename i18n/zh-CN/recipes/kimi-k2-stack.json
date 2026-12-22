@@ -1,0 +1,11 @@
+{
+  "source_sha": "0a4fb7b11fa9d623",
+  "name": "Kimi K2 1T MoE MuonClip 技术栈",
+  "summary": "1 万亿参数稀疏 MoE（32B 激活、384 专家），将 DeepSeek 风格 MLA 与月之暗面的 MuonClip（Muon + 解耦权重衰减 + RMS 匹配 + QK-Clip tau=100）相结合，在 15.5T Token 上实现零损失尖峰稳定训练。",
+  "ai_guide": {
+    "tldr": "月之暗面把 Muon 优化器首次成功推上 1 万亿参数和 15.5T Token 的超大规模战场，并用独创的 QK-Clip 直接把注意力爆炸扼杀在摇篮里，全程实现“零 Loss 尖峰”。",
+    "pain_point": "Muon 优化器比 AdamW 更省数据、收敛更快，但一上超大模型，它的高秩更新特别容易让注意力分数（QK Logits）突然炸飞导致训练崩溃；如果改架构加 QK-Norm 又会影响推理算子兼容性。Kimi K2 发明了 QK-Clip：只在训练更新权重时动态把过大的 Q/K 权重按阈值缩放回来，推理时完全零改动。",
+    "when_to_care": "只要你想在百亿到万亿参数模型上尝试 Muon 优化器、又担心中途出现 Loss Spike 毁掉几百万算力预算，Kimi K2 的 MuonClip 配方是最值得照抄的工程保险。"
+  },
+  "body": "## 技术栈概览\n\nKimi K2 证明了 `muon-optimizer` 可以在不改动 MLA 推理算子的前提下平稳扩展至 `1T` 参数与 `15.5T` Token：通过在 Moonlight 的解耦权重衰减 + 更新 RMS 匹配（`0.2 * sqrt(max(A, B))`）基础上引入 `qk-clip-muonclip`（`tau = 100`），直接对 Q/K 权重进行裁剪以遏制注意力 Logit 爆炸。\n\n## 相比前代的核心差异\n\n- 首个公开端到端使用 `muon-optimizer`（`qk-clip-muonclip`）训练的 1T 参数前沿模型，在比 AdamW 具备更高 Token 利用效率的同时，跨越 15.5T Token 实现**零损失尖峰（zero loss spikes）**。\n- 保留了与 DeepSeek-V3 兼容的 `multi-head-latent-attention`（将注意力头数由 128 缩减至 64 以优化推理延迟）与 `aux-loss-free-moe-balancing`，同时在二维权重矩阵上以 MuonClip 全面取代 AdamW。"
+}

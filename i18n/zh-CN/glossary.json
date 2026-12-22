@@ -1,0 +1,1915 @@
+[
+  {
+    "id": "transformer",
+    "term": "Transformer",
+    "zh": "Transformer 架构",
+    "aliases": [
+      "Transformer架构"
+    ],
+    "category": "核心架构",
+    "one_liner": "当今大模型最核心的神经网络骨架，靠“注意力机制”让一句话里的每个词都能直接看懂其他词。",
+    "analogy": "就像开圆桌会议，每个人都能同时听见并关注其他所有人的发言，而不是像老式模型那样只能逐个传话。",
+    "why_matters": "几乎所有大语言模型（GPT、Llama、DeepSeek、Qwen）和多模态基础模型都建立在 Transformer 之上。"
+  },
+  {
+    "id": "self-attention",
+    "term": "Self-Attention",
+    "zh": "自注意力机制 (Self-Attention)",
+    "aliases": [
+      "注意力机制",
+      "自注意力",
+      "Attention"
+    ],
+    "category": "注意力机制",
+    "one_liner": "让模型在处理某个词时，自动计算它应该把多少注意力分配给上下文里的其他词。",
+    "analogy": "读“小明把杯子摔了，因为它太滑了”时，大脑瞬间把“它”和“杯子”连线，这就是注意力。",
+    "why_matters": "决定了模型理解长文语义、推理和关联上下文的能力，同时也是长文本显存和算力的主要瓶颈。"
+  },
+  {
+    "id": "qkv",
+    "term": "Query / Key / Value",
+    "zh": "查询/键/值 (Q/K/V)",
+    "aliases": [
+      "QKV",
+      "Query",
+      "Key",
+      "Value"
+    ],
+    "category": "注意力机制",
+    "one_liner": "注意力计算的三组向量：Query 代表“我想找什么”，Key 代表“我有什么标签”，Value 代表“我实际携带的内容”。",
+    "analogy": "去图书馆查资料：Query 是你搜的关键词，Key 是书脊上的索引标签，Value 是书里真正的内容。",
+    "why_matters": "理解 Q/K/V 就能秒懂为什么有 QK-Norm、GQA、MLA 和 KV Cache 等一大批优化技术。"
+  },
+  {
+    "id": "softmax",
+    "term": "Softmax",
+    "zh": "Softmax 归一化函数",
+    "aliases": [
+      "softmax"
+    ],
+    "category": "数学基础",
+    "one_liner": "把一组任意大小的打分（Logits）转换成加起来等于 100% 的概率分布，分数越高的项占比越大。",
+    "analogy": "把评委给的原始分数（比如 10 分、8 分、2 分）换算成得票百分比（如 88%、11%、1%）。",
+    "why_matters": "用在注意力权重分配和词表预测两处核心环节；输入数值过大时容易溢出导致训练崩盘。"
+  },
+  {
+    "id": "logit",
+    "term": "Logit",
+    "zh": "未归一化对数几率 (Logit)",
+    "aliases": [
+      "Logits",
+      "logits",
+      "注意力 Logit"
+    ],
+    "category": "数学基础",
+    "one_liner": "神经网络在进入 Softmax 转成概率之前输出的“原始打分”。",
+    "analogy": "比赛里还没折算成百分比的原始裁判打分，可以是正数、负数，理论上可以很大。",
+    "why_matters": "大模型训练中如果 Logits 数值失控飙升（Logit 爆炸），会直接引发注意力坍缩或 Loss 尖峰。"
+  },
+  {
+    "id": "cross-entropy",
+    "term": "Cross-Entropy",
+    "zh": "交叉熵损失 (Cross-Entropy)",
+    "aliases": [
+      "交叉熵",
+      "CE Loss",
+      "Next-Token Prediction"
+    ],
+    "category": "训练目标",
+    "one_liner": "衡量模型预测下一个词的概率分布与正确答案差距有多大的“扣分尺”。",
+    "analogy": "做选择题时，正确答案你只给了 1% 把握就重扣分，给了 99% 把握几乎不扣分。",
+    "why_matters": "大模型预训练最核心的优化目标，模型越会猜下一个词，交叉熵 Loss 就越低。"
+  },
+  {
+    "id": "perplexity",
+    "term": "Perplexity",
+    "zh": "困惑度 (PPL)",
+    "aliases": [
+      "PPL",
+      "困惑度"
+    ],
+    "category": "评测指标",
+    "one_liner": "交叉熵 Loss 取指数后的直观指标，表示模型预测下一个词时平均在“多少个候选词之间犹豫”。",
+    "analogy": "困惑度为 10，就相当于模型每次填空都像在 10 个等可能选项里猜一个；越接近 1 说明越胸有成竹。",
+    "why_matters": "衡量语言模型拟合文本流畅度和长上下文外推能力最常用的基础指标。"
+  },
+  {
+    "id": "bpb",
+    "term": "BPB",
+    "zh": "每字节比特数 (Bits-Per-Byte)",
+    "aliases": [
+      "Bits-Per-Byte",
+      "bits-per-byte",
+      "每字节比特数"
+    ],
+    "category": "评测指标",
+    "one_liner": "衡量模型每压缩 1 个原始字节的文本平均需要多少比特，与分词器词表大小无关。",
+    "analogy": "就像把两本字号不同的书都换算成“每千字占多少页”来公平比厚薄。",
+    "why_matters": "不同模型分词器词表不同，直接比 Loss 不公平，用 BPB 才能跨词表公平对比模型压缩能力。"
+  },
+  {
+    "id": "token",
+    "term": "Token",
+    "zh": "词元 (Token)",
+    "aliases": [
+      "Tokens",
+      "词元"
+    ],
+    "category": "数据与分词",
+    "one_liner": "大模型读写的最小文本片段，可能是一个完整英文词、词根，或一两个汉字。",
+    "analogy": "就像乐高积木的基本颗粒，任何文章都要先拆成一块块 Token 积木再喂给模型。",
+    "why_matters": "训练成本、上下文长度和推理收费全都按 Token 数量计量。"
+  },
+  {
+    "id": "tokenizer",
+    "term": "Tokenizer",
+    "zh": "分词器 (Tokenizer)",
+    "aliases": [
+      "分词器",
+      "Tokenization"
+    ],
+    "category": "数据与分词",
+    "one_liner": "负责把人类文字切分成整数编号（Token ID），并在模型输出后再还原成文字的“翻译官”。",
+    "analogy": "像一本密码本，把常用字词编成固定数字代号，让只认识数字的神经网络能读写文本。",
+    "why_matters": "分词效率直接影响训练吞吐、中文和代码表现以及算术能力，且一旦开训几乎无法中途更换。"
+  },
+  {
+    "id": "bpe",
+    "term": "BPE",
+    "zh": "字节对编码 (Byte-Pair Encoding)",
+    "aliases": [
+      "Byte-Pair Encoding",
+      "字节对编码"
+    ],
+    "category": "数据与分词",
+    "one_liner": "最主流的分词算法：从单个字符/字节出发，不断把语料里最常相邻出现的一对片段合并成新词元。",
+    "analogy": "像整理常用词库：如果“深度”和“学习”总黏在一起出现，就把“深度学习”合体成一个整体编号。",
+    "why_matters": "GPT、Llama、DeepSeek、Qwen 等主流模型几乎全部采用字节级 BPE 分词。"
+  },
+  {
+    "id": "fertility",
+    "term": "Fertility",
+    "zh": "分词切分率 (Fertility)",
+    "aliases": [
+      "切分率"
+    ],
+    "category": "数据与分词",
+    "one_liner": "平均一个自然词需要被分词器拆成多少个 Token；数值越低代表压缩越高效。",
+    "analogy": "运同样一批货，切分率越低说明每个集装箱装得越满，跑的趟数越少。",
+    "why_matters": "中文或代码若切分率过高，同样的内容会消耗更多上下文窗口与算力。"
+  },
+  {
+    "id": "embedding",
+    "term": "Embedding",
+    "zh": "词嵌入向量 (Embedding)",
+    "aliases": [
+      "词嵌入",
+      "嵌入层",
+      "lm_head"
+    ],
+    "category": "核心架构",
+    "one_liner": "把离散的 Token 编号映射成一串连续小数（向量），让语义相近的词在空间里离得更近。",
+    "analogy": "给每个词分配一个“多维 GPS 坐标”，猫和狗的坐标挨得很近，而和冰箱离得很远。",
+    "why_matters": "词表非常大时（10万+），嵌入层和输出头会吃掉大量显存，也是容易产生梯度不稳定的位置。"
+  },
+  {
+    "id": "residual-connection",
+    "term": "Residual Connection",
+    "zh": "残差连接 (残差流)",
+    "aliases": [
+      "残差连接",
+      "残差流",
+      "Residual Stream",
+      "Skip Connection"
+    ],
+    "category": "核心架构",
+    "one_liner": "把每一层的输入直接加回这一层的输出（y = x + f(x)），给信息和梯度留一条“高速直通车”。",
+    "analogy": "写文章批注时保留原文主干，每一层只负责往主干上“增补修改意见”，而不是彻底重写。",
+    "why_matters": "没有残差连接，几十上百层的深度网络梯度会迅速消失，根本无法训练。"
+  },
+  {
+    "id": "layernorm",
+    "term": "LayerNorm",
+    "zh": "层归一化 (LayerNorm)",
+    "aliases": [
+      "层归一化",
+      "Pre-LN",
+      "Post-LN"
+    ],
+    "category": "归一化与稳定性",
+    "one_liner": "把同一层里一个 Token 的所有特征数值重新调整到均值 0、方差 1，防止激活值越算越大或越小。",
+    "analogy": "给音频轨做自动增益控制，不管原声多大声，过一遍都调成标准音量。",
+    "why_matters": "现代大模型普遍用 Pre-LN（归一化放在子层之前）来保障深层网络的训练稳定性。"
+  },
+  {
+    "id": "rmsnorm",
+    "term": "RMSNorm",
+    "zh": "均方根归一化 (RMSNorm)",
+    "aliases": [
+      "均方根归一化"
+    ],
+    "category": "归一化与稳定性",
+    "one_liner": "LayerNorm 的精简加速版：省掉“减均值”步骤，只按均方根缩放数值幅度。",
+    "analogy": "直接按音量大小缩放，不做额外的零点平移，省工序但听感几乎没差。",
+    "why_matters": "计算更快、显存读写更少，已是 Llama、Qwen、DeepSeek、Gemma 等几乎所有现代大模型的标配。"
+  },
+  {
+    "id": "qk-norm",
+    "term": "QK-Norm",
+    "zh": "查询-键归一化 (QK-Norm)",
+    "aliases": [
+      "QK Norm",
+      "Query-Key Normalization",
+      "QK归一化"
+    ],
+    "category": "注意力与稳定性",
+    "one_liner": "在计算 Q 和 K 的点积之前，先各自做一次 RMSNorm/LayerNorm，从根源封死注意力打分爆炸。",
+    "analogy": "合唱团开唱前先给每个人的麦克风加上限幅器，防止某人突然破音把整个音响炸掉。",
+    "why_matters": "在百亿级以上大模型和视觉 Transformer（ViT/DiT）里几乎是防 Loss 尖峰的标配护栏。"
+  },
+  {
+    "id": "rope",
+    "term": "RoPE",
+    "zh": "旋转位置编码 (RoPE)",
+    "aliases": [
+      "Rotary Position Embedding",
+      "旋转位置编码"
+    ],
+    "category": "位置编码",
+    "one_liner": "通过对 Q 和 K 向量按所在位置做不同角度的“旋转”，让模型自然感知两个词之间的相对距离。",
+    "analogy": "像给每个词戴上一块指针角度随位置递增的手表，两个词一对比表盘夹角就知道彼此隔了多远。",
+    "why_matters": "当今 LLM 最主流的位置编码方案，且可通过修改旋转频率（如 YaRN）扩展到超长上下文。"
+  },
+  {
+    "id": "yarn",
+    "term": "YaRN",
+    "zh": "YaRN 长上下文外推",
+    "aliases": [
+      "NTK-aware",
+      "上下文外推"
+    ],
+    "category": "位置编码",
+    "one_liner": "按频率分档拉伸 RoPE 旋转周期的方法，让原本只练过 4K 长度的模型平滑扩展到 128K+ 长文。",
+    "analogy": "把尺子拉长时，高频小刻度尽量保持清晰（看清近邻词），低频大刻度均匀拉宽（看清远距离段落）。",
+    "why_matters": "低成本将短上下文预训练模型扩展为长上下文模型的核心技术。"
+  },
+  {
+    "id": "alibi",
+    "term": "ALiBi",
+    "zh": "线性偏置注意力 (ALiBi)",
+    "aliases": [
+      "Attention with Linear Biases"
+    ],
+    "category": "位置编码",
+    "one_liner": "不改 Q/K 向量，而是直接在注意力分数上按词距减去一个固定惩罚项，越远扣分越多。",
+    "analogy": "听旁边人说话最清楚，离得越远声音按固定坡度衰减，天然偏向关注近处信息。",
+    "why_matters": "实现极简且具备长度外推能力，但长距离精确检索能力通常弱于 RoPE + YaRN。"
+  },
+  {
+    "id": "swiglu",
+    "term": "SwiGLU",
+    "zh": "SwiGLU 门控前馈激活",
+    "aliases": [
+      "GEGLU",
+      "GLU",
+      "门控线性单元"
+    ],
+    "category": "前馈网络",
+    "one_liner": "把前馈网络（FFN）拆成两路，一路算出特征，另一路经 Swish 函数当“阀门”控制放行多少信息。",
+    "analogy": "像带智能调光开关的水龙头，不只是放大水流，还能按内容动态拧大或关小每一路通道。",
+    "why_matters": "相比老式 ReLU/GELU，在同等参数和算力下稳定带来更低 Loss，已成现代大模型默认 FFN。"
+  },
+  {
+    "id": "ffn",
+    "term": "FFN",
+    "zh": "前馈神经网络 (FFN / MLP)",
+    "aliases": [
+      "MLP",
+      "前馈网络"
+    ],
+    "category": "核心架构",
+    "one_liner": "Transformer 每一层紧跟在注意力后面的独立计算模块，负责对每个词吸收到的信息做深加工和知识记忆。",
+    "analogy": "注意力层像开会收集大家意见，FFN 层像散会后每个人回工位独自消化整理笔记。",
+    "why_matters": "占稠密大模型约三分之二的参数和计算量，也是 MoE 稀疏化的核心改造对象。"
+  },
+  {
+    "id": "kv-cache",
+    "term": "KV Cache",
+    "zh": "键值缓存 (KV Cache)",
+    "aliases": [
+      "KV 缓存",
+      "键值缓存"
+    ],
+    "category": "注意力与推理",
+    "one_liner": "模型逐字生成文本时，把前面已经算过的 Key 和 Value 存进显存复用，避免每生成一个新词就重算整篇前文。",
+    "analogy": "读长篇小说做笔记时，前面章节的摘要直接翻笔记看，不用每读一页就从第一章重读一遍。",
+    "why_matters": "上下文越长、并发越高，KV Cache 显存占用越大；GQA 和 MLA 都是为了把它狠狠压小。"
+  },
+  {
+    "id": "mha",
+    "term": "MHA",
+    "zh": "多头注意力 (MHA)",
+    "aliases": [
+      "Multi-Head Attention",
+      "多头注意力"
+    ],
+    "category": "注意力机制",
+    "one_liner": "把注意力拆成多个独立的“头”，让不同头同时关注语法、指代、语义等不同维度的关系。",
+    "analogy": "派 8 个不同专业的助教同时读同一段文章，一个盯语法、一个盯人物、一个盯时间线。",
+    "why_matters": "Transformer 的原始标准配置，但每个头都要存一份 K/V，推理期 KV Cache 显存开销较大。"
+  },
+  {
+    "id": "gqa",
+    "term": "GQA",
+    "zh": "分组查询注意力 (GQA)",
+    "aliases": [
+      "Grouped-Query Attention",
+      "分组查询注意力",
+      "MQA"
+    ],
+    "category": "注意力机制",
+    "one_liner": "让多个 Query 头共享同一组 Key 和 Value 头，在几乎不掉效果的前提下大幅缩小 KV Cache。",
+    "analogy": "8 个助教分成 2 组，每组 4 人共用一套参考书，书架空间立省四分之三但干活几乎一样好。",
+    "why_matters": "Llama 3、Qwen、Gemma 等几乎所有主流现代大模型都在用 GQA 平衡精度与推理显存。"
+  },
+  {
+    "id": "mla",
+    "term": "MLA",
+    "zh": "多头潜在注意力 (MLA)",
+    "aliases": [
+      "Multi-Head Latent Attention",
+      "多头潜在注意力"
+    ],
+    "category": "注意力机制",
+    "one_liner": "DeepSeek 提出的注意力架构：先把 K 和 V 联合压缩成一个很小的“低秩潜在向量”存进缓存，算注意力时再解压还原。",
+    "analogy": "存档案前先打成高压缩率 ZIP 包放进柜子，用的时候再按需解压，显存暴降但表达力不减反增。",
+    "why_matters": "能在比 GQA 更小的 KV Cache 占用下获得接近甚至超越 MHA 的建模质量。"
+  },
+  {
+    "id": "flashattention",
+    "term": "FlashAttention",
+    "zh": "FlashAttention 显存感知注意力",
+    "aliases": [
+      "FlashAttention-2",
+      "FlashAttention-3",
+      "FA2",
+      "FA3"
+    ],
+    "category": "系统与算子",
+    "one_liner": "不改变任何数学结果，但通过分块把注意力计算塞进 GPU 超快片上缓存（SRAM），免去把巨大的注意力矩阵反复读写显存。",
+    "analogy": "炒菜时把切好的配料都放在手边砧板（SRAM）一次性翻炒，而不是每放一颗葱就跑一趟大冰箱（HBM）。",
+    "why_matters": "把长序列训练的显存从平方级降为线性级，速度提升 2–4 倍，是现代预训练绝对必备算子。"
+  },
+  {
+    "id": "attention-sink",
+    "term": "Attention Sink",
+    "zh": "注意力汇聚 (Attention Sink)",
+    "aliases": [
+      "注意力汇聚",
+      "注意力沉降"
+    ],
+    "category": "注意力机制",
+    "one_liner": "因为 Softmax 要求所有权重之和必须等于 1，模型在“没什么需要特别关注”时会把多余权重全倾倒到第一个初始 Token 上。",
+    "analogy": "规定每天必须把 100 元零花钱全花完，没东西买时就把剩下的全塞进第一个储蓄罐。",
+    "why_matters": "解释了为什么滑动窗口推理必须保留开头的几个 Token，以及为什么会催生带零偏置的注意力改进。"
+  },
+  {
+    "id": "moe",
+    "term": "MoE",
+    "zh": "混合专家模型 (Mixture of Experts)",
+    "aliases": [
+      "Mixture of Experts",
+      "混合专家",
+      "Sparse MoE",
+      "稀疏 MoE"
+    ],
+    "category": "MoE 与路由",
+    "one_liner": "把原本一个巨大的 FFN 拆成几十上百个小“专家”子网络，每个 Token 只动态激活其中少数几个专家来算。",
+    "analogy": "一家综合医院有 64 个专科医生，病人挂号后由分诊台（Router）指派最对口的 2 位专家接诊，既博学又省力。",
+    "why_matters": "让模型总参数突破千亿甚至万亿（知识容量巨大），但每次前向只需算一小部分激活参数，极大提升算力效率。"
+  },
+  {
+    "id": "router",
+    "term": "Router",
+    "zh": "MoE 路由器 (Router / Gating)",
+    "aliases": [
+      "路由",
+      "门控路由",
+      "Load Balancing",
+      "负载均衡"
+    ],
+    "category": "MoE 与路由",
+    "one_liner": "MoE 模型里的“分诊台”，给每个 Token 打分并挑选出最合适的 Top-K 个专家。",
+    "analogy": "如果分诊台老把所有病人都塞给 1 号医生，1 号累瘫而其他医生闲死——这就是“路由坍缩”。",
+    "why_matters": "路由负载均衡（辅助损失或无辅助损失偏置调节）直接决定 MoE 的硬件吞吐和最终精度。"
+  },
+  {
+    "id": "aux-loss",
+    "term": "Auxiliary Loss",
+    "zh": "负载均衡辅助损失 (Aux Loss)",
+    "aliases": [
+      "辅助损失",
+      "aux-loss",
+      "Aux-Loss-Free"
+    ],
+    "category": "MoE 与路由",
+    "one_liner": "在主交叉熵损失之外额外加一项惩罚，强迫 MoE 路由器把 Token 均匀分给各个专家。",
+    "analogy": "给分诊台定 KPI：哪个科室排队太长就扣绩效分。但 KPI 太死板又可能把眼科病人硬塞去骨科。",
+    "why_matters": "DeepSeek-V3 等前沿模型开始采用“无辅助损失（Aux-Loss-Free）”偏置调节，既均衡又不伤语言质量。"
+  },
+  {
+    "id": "upcycling",
+    "term": "Upcycling",
+    "zh": "稠密转稀疏升级 (Sparse Upcycling)",
+    "aliases": [
+      "Sparse Upcycling",
+      "模型升级"
+    ],
+    "category": "模型生长",
+    "one_liner": "不从零训练 MoE，而是把一个训好的稠密模型权重复制多份初始化成各个专家，再继续训练成 MoE。",
+    "analogy": "把一个全科老医生克隆成多位分身，再让他们分别进修成不同专科的专家，比从零培养快得多。",
+    "why_matters": "大幅节省冷启动算力，但长训后期往往需要额外加噪或丢弃技巧打破专家同质化。"
+  },
+  {
+    "id": "backpropagation",
+    "term": "Backpropagation",
+    "zh": "反向传播 (Backprop)",
+    "aliases": [
+      "反向传播",
+      "反向计算",
+      "Backward Pass"
+    ],
+    "category": "深度学习基础",
+    "one_liner": "根据模型预测犯错的程度（Loss），从输出层一路往回推导每个参数该往哪个方向微调多少。",
+    "analogy": "菜炒咸了，从端上桌的结果往回查：是最后撒盐多了，还是前面酱油倒多了，各自按责任比例整改。",
+    "why_matters": "反向传播需要保留前向计算的中间激活值，因此通常是显存占用和算力消耗的大头（约占总算力 2/3）。"
+  },
+  {
+    "id": "gradient",
+    "term": "Gradient",
+    "zh": "梯度 (Gradient)",
+    "aliases": [
+      "梯度",
+      "Grad Norm",
+      "梯度范数"
+    ],
+    "category": "深度学习基础",
+    "one_liner": "指示每个模型参数“往哪边改、改多猛能让误差下降最快”的方向和斜率向量。",
+    "analogy": "蒙眼下山时，脚底感受到的最陡下坡方向和坡度大小。",
+    "why_matters": "监控梯度范数（Grad Norm）是预训练最重要的体检指标：一旦突然暴涨，往往预示着即将发生 Loss 尖峰。"
+  },
+  {
+    "id": "gradient-clipping",
+    "term": "Gradient Clipping",
+    "zh": "梯度裁剪 (Gradient Clipping)",
+    "aliases": [
+      "梯度裁剪",
+      "ZClip",
+      "AGC"
+    ],
+    "category": "训练稳定性",
+    "one_liner": "当一步算出来的整体梯度太大（超过阈值如 1.0）时，按比例把步子强行缩回安全范围，防止一次迈步直接把参数踢飞。",
+    "analogy": "下山时给步伐绑上安全绳，哪怕遇到悬崖陡坡，一步最多也只能跨出固定距离。",
+    "why_matters": "几乎所有大模型预训练都默认开启（常设为 1.0），进阶版如 ZClip 会根据历史统计动态收紧阈值。"
+  },
+  {
+    "id": "learning-rate",
+    "term": "Learning Rate",
+    "zh": "学习率 (LR)",
+    "aliases": [
+      "学习率",
+      "LR",
+      "Warmup",
+      "预热"
+    ],
+    "category": "优化与调度",
+    "one_liner": "控制模型每一步按梯度更新参数时迈多大步子的核心超参数。",
+    "analogy": "下山时的步幅：步子太大容易在山谷两边反复震荡甚至飞出去，步子太小又半天走不到谷底。",
+    "why_matters": "配合前期预热（Warmup，慢慢迈开步子）与后期衰减（Cosine 或 WSD），是决定收敛效果的第一杠杆。"
+  },
+  {
+    "id": "wsd",
+    "term": "WSD",
+    "zh": "预热-稳定-衰减调度 (WSD)",
+    "aliases": [
+      "Warmup-Stable-Decay",
+      "余弦退火",
+      "Cosine Schedule",
+      "Cooldown",
+      "退火"
+    ],
+    "category": "优化与调度",
+    "one_liner": "先把学习率预热到高点，然后长时间保持恒定平台，等想停训时再快速衰减并混入高质量数据冲刺收尾。",
+    "analogy": "长跑先热身、再匀速巡航（随时可决定跑 10 公里还是 20 公里），最后 1 公里全力冲刺。",
+    "why_matters": "相比传统余弦调度（必须提前锁死总训练步数），WSD 让大模型团队可以灵活续训、随时切出高质量检查点。"
+  },
+  {
+    "id": "weight-decay",
+    "term": "Weight Decay",
+    "zh": "权重衰减 (Weight Decay)",
+    "aliases": [
+      "权重衰减",
+      "WD"
+    ],
+    "category": "优化与调度",
+    "one_liner": "每次更新参数时顺手把权重往 0 的方向轻轻拉回一点，防止参数数值无止境膨胀。",
+    "analogy": "像给弹簧加一点温和的阻尼，防止模型权重越漂越远而失去弹性或数值失控。",
+    "why_matters": "在单轮大语料预训练里，权重衰减不只是防过拟合，更是控制有效学习率和抑制参数范数爆炸的关键。"
+  },
+  {
+    "id": "batch-size",
+    "term": "Batch Size",
+    "zh": "批大小 (Batch Size)",
+    "aliases": [
+      "批大小",
+      "Critical Batch Size",
+      "临界批大小",
+      "梯度累积"
+    ],
+    "category": "优化与调度",
+    "one_liner": "每更新一次模型参数之前，并行看完多少个 Token 的数据求平均梯度。",
+    "analogy": "做民意调查：每次只问 1 个人噪声太大，问 100 万人又太慢；临界批大小就是“又准又快”的甜点人数。",
+    "why_matters": "批大小太小吃不满千卡 GPU，太大又浪费算力收益递减；大模型常采用由小到大的 Batch Warmup。"
+  },
+  {
+    "id": "adamw",
+    "term": "AdamW",
+    "zh": "AdamW 优化器",
+    "aliases": [
+      "Adam",
+      "一阶矩",
+      "二阶矩",
+      "beta2"
+    ],
+    "category": "优化器",
+    "one_liner": "深度学习最经典的自适应优化器：同时记住梯度的滑动平均方向（一阶矩动量）和历史波动幅度（二阶矩方差），再配解耦权重衰减。",
+    "analogy": "下山时既有惯性冲过小坑（一阶矩），又能根据不同方向的颠簸程度自动调大或调小步长（二阶矩）。",
+    "why_matters": "过去十年预训练的绝对基线，但每个参数要额外存 2 份 FP32 状态，极其吃显存；大模型常把 beta2 从 0.999 降到 0.95 以更快响应尖峰。"
+  },
+  {
+    "id": "muon",
+    "term": "Muon",
+    "zh": "Muon 正交化矩阵优化器",
+    "aliases": [
+      "NorMuon",
+      "Newton-Schulz",
+      "正交化更新"
+    ],
+    "category": "优化器",
+    "one_liner": "针对二维权重矩阵的新一代优化器，用快速的 Newton-Schulz 迭代把动量矩阵近似“正交化”，让每个特征方向获得均衡更新幅度。",
+    "analogy": "传统 AdamW 像逐个元素独立微调像素，Muon 像从整体几何结构上把倾斜的画框一口气扶正，步子又准又省显存。",
+    "why_matters": "在 modded-nanogpt 速通与 Kimi K2 等前沿大规模训练中展现出比 AdamW 更高的样本与算力效率。"
+  },
+  {
+    "id": "loss-spike",
+    "term": "Loss Spike",
+    "zh": "损失尖峰 (Loss Spike)",
+    "aliases": [
+      "损失尖峰",
+      "Loss 尖峰",
+      "训练发散"
+    ],
+    "category": "训练稳定性",
+    "one_liner": "训练过程中原本平稳下降的 Loss 曲线突然像针一样向上暴冲，严重时变成 NaN 导致训练报废。",
+    "analogy": "心电图本来平稳跳动，突然冒出一根极高的异常尖刺，不处理就可能直接宕机。",
+    "why_matters": "千亿模型训练一趟成本数百万美元，QK-Norm、Z-Loss、Adam beta2=0.95、批跳过与检查点回滚都是为了防它和救它。"
+  },
+  {
+    "id": "z-loss",
+    "term": "Z-Loss",
+    "zh": "Z-Loss 对数配分函数正则",
+    "aliases": [
+      "z-loss",
+      "Router Z-Loss"
+    ],
+    "category": "训练稳定性",
+    "one_liner": "在主交叉熵损失上加一个极小的惩罚项，专门把 Softmax 分母的对数 $\\log Z$ 摁在 0 附近，防止输出 Logits 整体漂移失控。",
+    "analogy": "因为 Softmax 对所有打分同时加 1000 概率不变，但浮点数会算爆，Z-Loss 就是给打分钉一个“海拔基准零点”。",
+    "why_matters": "几乎零成本却能显著减少大模型（尤其低精度和 MoE 路由）中的数值溢出与 Loss 尖峰。"
+  },
+  {
+    "id": "mtp",
+    "term": "MTP",
+    "zh": "多 Token 预测 (Multi-Token Prediction)",
+    "aliases": [
+      "Multi-Token Prediction",
+      "多 Token 预测"
+    ],
+    "category": "训练目标",
+    "one_liner": "不让模型每次只猜紧接着的 1 个词，而是同时预测未来连续 2–4 个词，强迫模型提前做长远规划。",
+    "analogy": "下棋时不只想下一步，强迫自己每步都提前预判接下来三步棋，棋力自然更强。",
+    "why_matters": "DeepSeek-V3 等前沿模型将其作为预训练辅助目标，既提升表征质量，推理期还能直接用于投机解码加速。"
+  },
+  {
+    "id": "bf16",
+    "term": "BF16",
+    "zh": "脑浮点 16 位 (BF16 / bfloat16)",
+    "aliases": [
+      "bfloat16",
+      "FP16",
+      "FP32",
+      "混合精度"
+    ],
+    "category": "低精度训练",
+    "one_liner": "用 16 位存储数字，但保留了和 FP32 一样宽的指数位（数值范围极大），只牺牲一点小数尾数精度。",
+    "analogy": "相比老式 FP16（尺子刻度细但量程太短，一不小心就量爆表），BF16 是量程超大、不易爆表的工程专用尺。",
+    "why_matters": "几乎彻底淘汰了易溢出的 FP16，成为大模型混合精度训练的黄金安全底线。"
+  },
+  {
+    "id": "fp8",
+    "term": "FP8",
+    "zh": "8 位浮点训练 (FP8 / MXFP8)",
+    "aliases": [
+      "MXFP8",
+      "FP4",
+      "NVFP4",
+      "E4M3",
+      "E5M2",
+      "低精度"
+    ],
+    "category": "低精度训练",
+    "one_liner": "把矩阵乘法的激活值和权重进一步压缩到 8 位（甚至 4 位）浮点数，让 H100/Blackwell GPU 的算力吞吐再翻倍。",
+    "analogy": "把高清照片压缩成高保真轻量化格式来极速搬运，关键在于用“分块缩放（Blockwise Scaling）”保住细节不失真。",
+    "why_matters": "DeepSeek-V3 证明了细粒度分块 FP8 可稳定训完 14.8T Token 的超大规模模型，是降本提速核心利器。"
+  },
+  {
+    "id": "quantization",
+    "term": "Quantization",
+    "zh": "量化 (Quantization / QAT)",
+    "aliases": [
+      "量化",
+      "QAT",
+      "量化感知训练",
+      "离群值",
+      "Outlier"
+    ],
+    "category": "低精度训练",
+    "one_liner": "用更少比特（如 8-bit、4-bit 甚至 1.58-bit）表示权重或激活值以节省显存和带宽；QAT 是在训练期就提前模拟量化误差。",
+    "analogy": "把小数点后 6 位四舍五入成整数；QAT 相当于考试前就拿粗笔头练字，上考场自然不掉分。",
+    "why_matters": "激活值里常有极少数数值超大的“离群值（Outliers）”把量化尺子拉坏，Hadamard 旋转和分块缩放就是专门治它的。"
+  },
+  {
+    "id": "hadamard-rotation",
+    "term": "Hadamard Rotation",
+    "zh": "Hadamard 正交旋转",
+    "aliases": [
+      "Hadamard",
+      "随机舍入",
+      "Stochastic Rounding"
+    ],
+    "category": "低精度训练",
+    "one_liner": "在量化前用极快的正交矩阵把向量“均匀打散”，把集中在个别通道上的超大离群值摊薄到所有维度。",
+    "analogy": "把碗里一大块没化开的盐疙瘩快速搅匀，整碗汤咸度均匀，就不会有一口咸死一口没味。",
+    "why_matters": "在 FP4 / MXFP4 等超低比特训练中是消除离群值、避免精度崩盘的关键数值技巧。"
+  },
+  {
+    "id": "scaling-law",
+    "term": "Scaling Law",
+    "zh": "缩放定律 (Scaling Laws)",
+    "aliases": [
+      "缩放定律",
+      "Chinchilla",
+      "IsoFLOP",
+      "等算力"
+    ],
+    "category": "缩放定律",
+    "one_liner": "描述模型效果（Loss）如何随参数量 N、数据量 D 和总算力 C 按光滑幂律提升的定量规律。",
+    "analogy": "盖楼前的造价与承重公式：先用 1% 的小钱做几组小样测试，就能精准预测砸一千万美元后大楼能有多稳。",
+    "why_matters": "Chinchilla 定律指出训练最优配比约每参数 20 Token；但考虑推理省钱，现代模型普遍大幅“过训练（Overtraining）”到 100–1000+ Token/参数。"
+  },
+  {
+    "id": "mup",
+    "term": "μP",
+    "zh": "最大更新参数化 (μP / CompleteP)",
+    "aliases": [
+      "muP",
+      "CompleteP",
+      "超参迁移"
+    ],
+    "category": "初始化与参数化",
+    "one_liner": "一套严谨的权重初始化与逐层学习率缩放规则，让在 50M 小模型上调出来的最优学习率能“零改动”直接搬到百亿大模型上。",
+    "analogy": "像按比例缩放风洞模型，小风洞测出的最佳翼角直接套到大飞机上依然成立，不用拿真飞机试错。",
+    "why_matters": "直接在大模型上试错调参贵到承受不起，μP 让超参搜索成本下降几个数量级。"
+  },
+  {
+    "id": "ablation",
+    "term": "Ablation",
+    "zh": "受控消融实验 (Ablation)",
+    "aliases": [
+      "消融实验",
+      "受控消融"
+    ],
+    "category": "评测与方法论",
+    "one_liner": "其他所有条件完全锁死不变，只单独打开或关闭某一项技术，以此确认它到底有没有真实收益。",
+    "analogy": "做菜觉得变好吃了，但一次改了火候、酱油和锅，不知道谁立功；消融就是每次只换一样来精准归因。",
+    "why_matters": "本知识库的 T1/T2 证据等级只认严谨消融，把“实证有效”和“行业传闻”彻底区分开。"
+  },
+  {
+    "id": "data-deduplication",
+    "term": "Deduplication",
+    "zh": "语料去重 (Deduplication)",
+    "aliases": [
+      "去重",
+      "MinHash",
+      "数据去污染",
+      "Decontamination"
+    ],
+    "category": "数据清洗",
+    "one_liner": "从海量网页语料里剔除完全重复或高度近似的文档，避免模型反复背诵同一段垃圾或广告。",
+    "analogy": "刷题库前先把重复印了 50 遍的同一道题删干净，把宝贵学习时间留给新题型。",
+    "why_matters": "重复数据不仅浪费算力，还会引发记忆过拟合、加剧退化，是数据工程性价比最高的步骤之一。"
+  },
+  {
+    "id": "document-packing",
+    "term": "Document Packing",
+    "zh": "文档打包与文档内掩码",
+    "aliases": [
+      "序列打包",
+      "Packing",
+      "Intra-Document Masking"
+    ],
+    "category": "数据与课程",
+    "one_liner": "把多篇短文章首尾相接塞满一个固定长序列（如 8192 Token）避免空白填充浪费，同时用注意力掩码隔离不同文章防止串味。",
+    "analogy": "拼车坐满不跑空座，同时在每位乘客中间拉一道隔帘，互不干扰聊天。",
+    "why_matters": "大幅提升训练有效 Token 吞吐，并防止无关文档之间产生错误的跨文档注意力关联。"
+  },
+  {
+    "id": "curriculum-learning",
+    "term": "Curriculum Learning",
+    "zh": "课程学习与数据退火 (Curriculum)",
+    "aliases": [
+      "课程学习",
+      "Mid-Training",
+      "退火阶段",
+      "中训"
+    ],
+    "category": "数据与课程",
+    "one_liner": "按顺序安排训练数据难度与配比：前期看广博的通用语料，后期（冷却/退火期）大幅提高数学、代码、推理和高品质教科书占比。",
+    "analogy": "先通读百科全书打底，考前最后两周集中猛刷精选真题和重难点笔记，成绩飙升最明显。",
+    "why_matters": "退火期数据配方往往只需占总算力的 5%–15%，却能带来巨大的基准测试跳升。"
+  },
+  {
+    "id": "fsdp",
+    "term": "FSDP",
+    "zh": "全分片数据并行 (FSDP / ZeRO)",
+    "aliases": [
+      "ZeRO",
+      "ZeRO-3",
+      "数据并行",
+      "DP",
+      "DDP"
+    ],
+    "category": "分布式并行",
+    "one_liner": "原本数据并行每张卡都要存一份完整模型；FSDP/ZeRO 把模型参数、梯度和优化器状态切碎均摊到所有卡上，算到哪层临时拼哪层。",
+    "analogy": "以前 8 个人每人背一整套 8 册百科全书，太重；现在每人只背 1 册，要查别册时瞬间传阅一下。",
+    "why_matters": "让单卡显存装不下的大模型能轻松扩展到几十上百张卡协同训练。"
+  },
+  {
+    "id": "tensor-parallelism",
+    "term": "Tensor Parallelism",
+    "zh": "张量并行 (TP)",
+    "aliases": [
+      "TP",
+      "张量并行",
+      "Sequence Parallelism",
+      "SP"
+    ],
+    "category": "分布式并行",
+    "one_liner": "把单个巨大的矩阵乘法按行或列竖着切开，交给同一台机器里多张高速互联（NVLink）的 GPU 并行算完再汇总。",
+    "analogy": "把一张超大的数学计算表撕成 8 栏，同一张桌上的 8 个人同时算各自那一栏，算完立刻汇总。",
+    "why_matters": "适合单机 8 卡 NVLink 内部使用，能极大降低单卡显存和激活峰值，但跨机通信代价高。"
+  },
+  {
+    "id": "pipeline-parallelism",
+    "term": "Pipeline Parallelism",
+    "zh": "流水线并行 (PP)",
+    "aliases": [
+      "PP",
+      "流水线并行",
+      "DualPipe",
+      "Zero-Bubble",
+      "气泡"
+    ],
+    "category": "分布式并行",
+    "one_liner": "把深层模型按层数切成多段放进不同机器（如 1–20 层在 A 机、21–40 层在 B 机），像工厂流水线一样把微批次依次传过去。",
+    "analogy": "汽车装配线：1 号工位装底盘，2 号装发动机，3 号喷漆；如果衔接不好就会出现工人干等（流水线气泡）。",
+    "why_matters": "跨机通信量极小，是万卡集群训练超大模型的核心维度，DualPipe 等调度专门用来消灭空闲气泡。"
+  },
+  {
+    "id": "context-parallelism",
+    "term": "Context Parallelism",
+    "zh": "上下文并行 (CP / Ring Attention)",
+    "aliases": [
+      "CP",
+      "上下文并行",
+      "Ring Attention"
+    ],
+    "category": "分布式并行",
+    "one_liner": "当单条训练文本长达 128K 甚至 1M Token 单卡装不下时，把同一条长序列按时间步切成多段分给多张 GPU，边环形传递 KV 边算注意力。",
+    "analogy": "一本百万字巨著一个人捧不动，8 个人每人拿一章，轮流交换摘要把全书脉络串起来。",
+    "why_matters": "训练超长上下文大模型（128K–1M+）不可或缺的分布式维度。"
+  },
+  {
+    "id": "expert-parallelism",
+    "term": "Expert Parallelism",
+    "zh": "专家并行 (EP / All-to-All)",
+    "aliases": [
+      "EP",
+      "专家并行",
+      "All-to-All",
+      "DeepEP"
+    ],
+    "category": "分布式并行",
+    "one_liner": "专门针对 MoE 模型的并行方式：把不同专家放到不同 GPU 上，靠 All-to-All 通信把每个 Token 精准派发到对应专家所在的卡。",
+    "analogy": "不同专科医生分布在不同楼层，靠高速电梯（All-to-All）把病人精准送到对应楼层看完再送回。",
+    "why_matters": "决定超大规模 MoE（如 DeepSeek-V3）训练吞吐的核心系统瓶颈。"
+  },
+  {
+    "id": "collective-comm",
+    "term": "All-Reduce",
+    "zh": "集合通信原语 (All-Reduce / All-Gather)",
+    "aliases": [
+      "All-Gather",
+      "Reduce-Scatter",
+      "NCCL",
+      "通信重叠"
+    ],
+    "category": "分布式并行",
+    "one_liner": "多张 GPU 之间高效同步数据的标准操作：All-Reduce 把各卡梯度求和并广播给所有人；All-Gather 拼齐分片参数；Reduce-Scatter 求和后再分片。",
+    "analogy": "团队各成员算完自己的账本后，通过高效的对账协议瞬间汇总出总账并人手一份。",
+    "why_matters": "分布式训练优化的核心就是把这些通信藏到 GPU 矩阵计算的后台同时做（通信与计算重叠）。"
+  },
+  {
+    "id": "nvlink-infiniband",
+    "term": "NVLink",
+    "zh": "高速互联网络 (NVLink / InfiniBand / RoCEv2)",
+    "aliases": [
+      "InfiniBand",
+      "RoCEv2",
+      "RDMA",
+      "互联"
+    ],
+    "category": "硬件与集群",
+    "one_liner": "连接 GPU 的高速数据通道：NVLink 是单机内部 GPU 之间的超宽高速路，InfiniBand 和 RoCEv2 是跨机器机柜之间的高速光纤网。",
+    "analogy": "NVLink 像楼内直达电梯（900–1800 GB/s），InfiniBand/RoCEv2 像城市间的高铁专网。",
+    "why_matters": "互联带宽直接决定张量并行能扩到多大（如 NVL72 整机柜 72 卡直连），以及万卡集群的实际效率。"
+  },
+  {
+    "id": "mfu",
+    "term": "MFU",
+    "zh": "模型算力利用率 (MFU)",
+    "aliases": [
+      "Model FLOPs Utilization",
+      "算力利用率",
+      "TFLOPS"
+    ],
+    "category": "系统与性能",
+    "one_liner": "模型实际有效计算速度除以 GPU 芯片理论峰值算力的百分比；通常 40%–55% 就算非常优秀的工程水平。",
+    "analogy": "买了一台极速 300 公里/小时的跑车，在真实路况下平均能跑 150 公里/小时，MFU 就是 50%。",
+    "why_matters": "衡量分布式训练系统是否写得好、有没有被通信或显存卡住的头号效率指标。"
+  },
+  {
+    "id": "hbm-sram",
+    "term": "HBM",
+    "zh": "高带宽显存与片上缓存 (HBM / SRAM)",
+    "aliases": [
+      "SRAM",
+      "显存带宽",
+      "OOM",
+      "显存溢出"
+    ],
+    "category": "硬件与系统",
+    "one_liner": "HBM 是 GPU 的大仓库显存（容量几十 GB，速度较快），SRAM 是计算核心旁边超小但快几十倍的极速工作台（容量仅几十 MB）。",
+    "analogy": "HBM 是大书房书架，SRAM 是手边书桌；算子融合就是尽量把中间草稿留在书桌上算完，少跑书架。",
+    "why_matters": "现代 GPU 算力极快但搬运数据慢（内存墙），减少 HBM 读写（如 FlashAttention、融合算子）往往比省算力提速更明显。"
+  },
+  {
+    "id": "activation-checkpointing",
+    "term": "Activation Checkpointing",
+    "zh": "激活重计算 (梯度检查点)",
+    "aliases": [
+      "激活重计算",
+      "梯度检查点",
+      "Gradient Checkpointing",
+      "Selective AC"
+    ],
+    "category": "显存优化",
+    "one_liner": "前向计算时故意丢掉一部分不那么贵重但极占显存的中间结果，等反向传播需要时再花一点算力临时重新算一遍。",
+    "analogy": "草稿纸不够用时，只记下关键步骤的答案，回头核对时按公式快速重推中间步骤，用时间换空间。",
+    "why_matters": "防止大模型训练显存溢出（OOM）的必备手段；选择性重计算只重算轻算子（如 LayerNorm/Softmax），几乎不掉速。"
+  },
+  {
+    "id": "fused-kernel",
+    "term": "Fused Kernel",
+    "zh": "融合算子 (Fused Kernel / Triton)",
+    "aliases": [
+      "融合算子",
+      "Triton",
+      "CUDA",
+      "Liger",
+      "CCE"
+    ],
+    "category": "系统与算子",
+    "one_liner": "把原本分开执行的多个小操作（如乘法 + 激活 + 归一化）合并成一个 GPU 核函数一次性算完，避免把中间结果反复写回显存。",
+    "analogy": "把洗菜、切菜、下锅合成一条龙，省掉每一步都装盘端进冰箱再端出来的折腾。",
+    "why_matters": "在大词表交叉熵（CCE）、RMSNorm、RoPE、SwiGLU 上融合算子能同时省下海量显存并显著提速。"
+  },
+  {
+    "id": "sdc-straggler",
+    "term": "SDC",
+    "zh": "静默数据损坏与慢节点 (SDC / Straggler)",
+    "aliases": [
+      "Silent Data Corruption",
+      "Straggler",
+      "慢节点",
+      "异步检查点"
+    ],
+    "category": "集群容错",
+    "one_liner": "SDC 指某块硬件暗中算错数却不报错（悄悄污染整个模型）；Straggler 指万卡里某一台机器变慢拖累全员干等。",
+    "analogy": "万人划龙舟时，有一个桨手悄悄划反了（SDC），或者有一个桨手慢半拍（Straggler），全船都被拖垮。",
+    "why_matters": "在万卡级前沿训练中，硬件故障每天都在发生，自动隔离慢节点、校验算术正确性和异步保存检查点是存活底线。"
+  },
+  {
+    "id": "ssm-mamba",
+    "term": "SSM",
+    "zh": "状态空间模型与线性注意力 (SSM / Mamba)",
+    "aliases": [
+      "Mamba",
+      "State Space Model",
+      "Linear Attention",
+      "线性注意力",
+      "DeltaNet",
+      "RWKV"
+    ],
+    "category": "亚二次方混合架构",
+    "one_liner": "不同于标准注意力把所有历史词都两两比对（复杂度随长度平方增长），这类架构把历史压缩进固定大小的“状态记忆”里，长文本复杂度仅线性增长。",
+    "analogy": "注意力像把所有聊天记录全铺在桌上反复翻查，SSM/线性注意力像边听边持续更新一页固定大小的“核心备忘录”。",
+    "why_matters": "超长上下文推理速度极快、几乎零 KV Cache，常与标准注意力按比例交错组成混合架构兼得召回精度与效率。"
+  },
+  {
+    "id": "vit-patch",
+    "term": "ViT",
+    "zh": "视觉 Transformer (ViT / Patch)",
+    "aliases": [
+      "Vision Transformer",
+      "Patchification",
+      "NaViT",
+      "VLM"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "把一张图片切成网格状的小方块（Patch），把每个小方块当成一个“视觉词元”送进 Transformer 处理。",
+    "analogy": "把一幅拼图拆成一块块小拼图块排成一排，让原本读文字的 Transformer 也能读懂图像。",
+    "why_matters": "现代多模态大模型（VLM）的视觉眼睛；NaViT 等原生分辨率方法避免了强行把长图压扁变形。"
+  },
+  {
+    "id": "clip-siglip",
+    "term": "CLIP",
+    "zh": "图文对比预训练 (CLIP / SigLIP)",
+    "aliases": [
+      "SigLIP",
+      "对比学习",
+      "Contrastive"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "给模型看海量“图片+文字描述”配对，拉近匹配图文在向量空间的距离，推远不匹配的图文。",
+    "analogy": "海量连连看训练：让“小狗在草地跑”的照片和对应句子在脑海里牢牢绑定在一起。",
+    "why_matters": "赋予视觉编码器强大的高层语义理解能力；SigLIP 改用逐对 Sigmoid 损失，省去全局大 Batch 通信同步。"
+  },
+  {
+    "id": "jepa-mae",
+    "term": "JEPA",
+    "zh": "潜在预测与掩码自编码 (JEPA / MAE)",
+    "aliases": [
+      "MAE",
+      "DINOv2",
+      "自监督",
+      "Self-Supervised"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "遮住图片或视频的一部分让模型去猜：MAE 直接重建像素，而 JEPA 在高层“语义特征空间”里预测被遮住的内容，不纠结无关像素噪点。",
+    "analogy": "遮住视频下一秒：MAE 试图画出每一片树叶精确的像素位置，JEPA 只需准确预判“车会往左转”的高层语义。",
+    "why_matters": "不依赖人工标注就能从海量图像/视频中学会强大的物理与视觉表征。"
+  },
+  {
+    "id": "diffusion-flow",
+    "term": "Flow Matching",
+    "zh": "扩散模型与流匹配 (Diffusion / Flow Matching)",
+    "aliases": [
+      "Diffusion",
+      "扩散模型",
+      "Rectified Flow",
+      "校正流",
+      "DiT",
+      "MMDiT",
+      "CFG"
+    ],
+    "category": "扩散与生成",
+    "one_liner": "学会如何把一团纯随机噪声一步步“雕刻”成清晰图片或视频；Flow Matching / 校正流让这条去噪路线尽量拉成直线，只需更少步数就能出高清图。",
+    "analogy": "传统扩散像走弯弯曲曲的山路把石头雕成雕像，校正流把路线拉直成高速直线，几步就能成形。",
+    "why_matters": "SD3、Flux、Sora 等几乎所有新一代视觉与视频生成模型（DiT/MMDiT）的核心训练范式。"
+  },
+  {
+    "id": "vae",
+    "term": "VAE",
+    "zh": "变分自编码器 (VAE / 潜空间)",
+    "aliases": [
+      "Latent Space",
+      "潜空间",
+      "3D VAE",
+      "时空 VAE"
+    ],
+    "category": "多模态与视频",
+    "one_liner": "先把高分辨率图片或视频像素压缩进低维紧凑的“潜空间（Latent）”里，让后面的生成模型在潜空间高效运算，最后再由解码器还原成高清画面。",
+    "analogy": "画家先用极简素描草图构思整幅画（潜空间），定稿后再用高清上色机渲染成 4K 大图。",
+    "why_matters": "没有 VAE 压缩，直接对 4K 视频逐像素跑注意力会把算力瞬间撑爆；VAE 重建天花板也决定了画质上限。"
+  },
+  {
+    "id": "audio-codec-rvq",
+    "term": "RVQ",
+    "zh": "神经音频编解码器 (Audio Codec / RVQ)",
+    "aliases": [
+      "Audio Codec",
+      "Mimi",
+      "音频词元",
+      "Full-Duplex"
+    ],
+    "category": "音频与语音",
+    "one_liner": "把连续的声音波形多层残差量化（RVQ）成离散的“声音 Token”序列，让大语言模型能像处理文字一样直接理解和说出自然语音。",
+    "analogy": "第一层记清说了什么话（语义），后几层逐级补齐音色、语气和环境细节（声学），层层叠加还原真声。",
+    "why_matters": "实现原生端到端语音对话和全双工实时听说的关键基础组件。"
+  },
+  {
+    "id": "world-model",
+    "term": "World Model",
+    "zh": "世界模型 (World Model)",
+    "aliases": [
+      "世界模型",
+      "Action-Conditioned",
+      "Rollout"
+    ],
+    "category": "视频与世界模型",
+    "one_liner": "能根据当前画面和“采取什么动作（如向左转、抓起杯子）”推演物理世界接下来会如何演变的生成式模拟器。",
+    "analogy": "在脑海里预演物理规律的“想象力沙盒”：还没真的伸手碰杯子，脑中就能模拟出杯子会不会倒。",
+    "why_matters": "连接视频生成、自动驾驶与具身机器人的前沿方向，核心挑战在于长时推演不漂移、保持空间记忆一致。"
+  },
+  {
+    "id": "vla",
+    "term": "VLA",
+    "zh": "视觉-语言-动作模型 (VLA)",
+    "aliases": [
+      "Action Chunking",
+      "动作分块",
+      "具身机器人"
+    ],
+    "category": "科学与机器人",
+    "one_liner": "让看懂图像和听懂指令的多模态大模型直接输出机械臂或机器人的控制动作；动作分块（Action Chunking）指一次预测未来一小段平滑动作轨迹。",
+    "analogy": "端杯子时大脑不是每毫秒现算一个关节角度，而是直接规划出“伸手-握住-抬起”一整段流畅动作。",
+    "why_matters": "将互联网海量图文预训练知识迁移到真实物理机器人操作的核心范式。"
+  },
+  {
+    "id": "distillation",
+    "term": "Distillation",
+    "zh": "知识蒸馏 (Distillation)",
+    "aliases": [
+      "蒸馏",
+      "Logit Distillation",
+      "教师模型",
+      "学生模型"
+    ],
+    "category": "模型生长与迁移",
+    "one_liner": "让一个已经训好的超大“教师模型”输出软概率分布（不只是正确答案，还包括各个错选项的相似程度），手把手教小巧的“学生模型”。",
+    "analogy": "死记标准答案（硬标签）不如听名师讲解“为什么选 A，B 差点意思，C 完全不对”（软概率），小模型学得又快又好。",
+    "why_matters": "Gemma 2/3、Qwen 等小尺寸高能模型的核心秘诀：在同等推理体积下大幅超越从零预训练。"
+  },
+  {
+    "id": "synthetic-data",
+    "term": "Synthetic Data",
+    "zh": "合成数据 (Synthetic Data)",
+    "aliases": [
+      "合成数据",
+      "重述改写",
+      "Model Collapse"
+    ],
+    "category": "数据工程",
+    "one_liner": "用强大的已有模型对原始网页做改写润色、生成教科书级解题步骤或代码问答，用来补充高质量训练语料。",
+    "analogy": "请特级教师把杂乱的网帖整理成逻辑清晰的精编讲义再发给学生学。",
+    "why_matters": "优质人类网页语料接近见顶，高质量合成数据已成为突破数据瓶颈的关键，但需防范盲目自循环导致的“模型坍缩”。"
+  },
+  {
+    "id": "tpu-gpu",
+    "term": "TPU",
+    "zh": "AI 加速芯片集群 (GPU / TPU / Trainium)",
+    "aliases": [
+      "H100",
+      "H200",
+      "H800",
+      "GB200",
+      "GH200",
+      "Trainium",
+      "MI250X",
+      "MI300X"
+    ],
+    "category": "硬件与集群",
+    "one_liner": "专门为大规模矩阵乘法打造的算力芯片：NVIDIA GPU（H100/GB200）生态最通用，Google TPU 靠 3D 环面互联著称，AWS Trainium 主打云端性价比。",
+    "analogy": "普通 CPU 像全能小轿车，GPU/TPU 像专门拉集装箱矩阵的重型货运高铁编组。",
+    "why_matters": "硬件的显存容量、FP8 支持和片间互联拓扑会反过来深刻塑造实验室的模型架构选择（如 DeepSeek 针对 H800 定制 MLA 与 DualPipe）。"
+  },
+  {
+    "id": "checkpointing-rollback",
+    "term": "Checkpoint Rollback",
+    "zh": "检查点回滚与批跳过",
+    "aliases": [
+      "检查点回滚",
+      "Batch Skipping",
+      "批跳过",
+      "Async Checkpointing"
+    ],
+    "category": "训练稳定性与容错",
+    "one_liner": "训练中一旦遭遇无法恢复的 Loss 尖峰或硬件故障，直接退回到最近一次健康存档（Checkpoint），跳过引发异常的那几批“毒数据”继续训。",
+    "analogy": "打长篇 RPG 游戏勤存档，万一踩进恶性 Bug 死档，读档退回 10 分钟前绕开那个坑继续打。",
+    "why_matters": "PaLM、Llama 3、OLMo 2 等超大规模训练中保障数月长跑不前功尽弃的标准运维手段。"
+  },
+  {
+    "id": "overtraining",
+    "term": "Overtraining",
+    "zh": "过训练 (Inference-Optimal Overtraining)",
+    "aliases": [
+      "过训练",
+      "推理最优"
+    ],
+    "category": "缩放定律",
+    "one_liner": "故意给较小模型喂远超 Chinchilla 理论最优值（20×参数量）的海量 Token（如 7B 模型喂 15T Token），换取上线后极低的推理成本。",
+    "analogy": "多花点学费把一个轻量级全能员工培养到极致，上线后每天给他开的“算力工资（推理费）”极省。",
+    "why_matters": "Llama 3 8B、Qwen3 等小尺寸强模型的共同路线，但过度训练后模型对低比特量化会更敏感。"
+  },
+  {
+    "id": "post-norm-sandwich",
+    "term": "Sandwich-LN",
+    "zh": "三明治/周边归一化 (Sandwich-LN / Peri-LN)",
+    "aliases": [
+      "Peri-LN",
+      "三明治归一化",
+      "Sub-LN"
+    ],
+    "category": "归一化与稳定性",
+    "one_liner": "不只在注意力/FFN 输入前加归一化（Pre-LN），在输出汇入残差流之前也再套一层归一化，双保险控住激活值幅度。",
+    "analogy": "进门安检一次，出门汇入主干道前再限速一次，防止深层残差流越积越大失控。",
+    "why_matters": "Gemma 2/3、CogView、OLMo 2 等模型采用此设计来兼顾深层稳定性与表达力。"
+  },
+  {
+    "id": "hyper-connections",
+    "term": "Hyper-Connections",
+    "zh": "超连接与流形约束 (mHC / Hyper-Connections)",
+    "aliases": [
+      "mHC",
+      "超连接",
+      "Value Residual"
+    ],
+    "category": "核心架构",
+    "one_liner": "把原本只有“单车道”的残差流拓宽成多条可学习的并行通道，并用数学约束（如双随机矩阵）保证多车道之间混合时不放大数值。",
+    "analogy": "把单车道乡间公路升级成带智能立交桥的多车道高速，信息可以分流传递而不互相挤爆。",
+    "why_matters": "突破传统单残差流的信息瓶颈，同时靠流形约束解决深层大规模训练时的稳定性难题。"
+  },
+  {
+    "id": "fp32-master-weights",
+    "term": "Master Weights",
+    "zh": "FP32 主权重 (Master Weights)",
+    "aliases": [
+      "主权重",
+      "Kahan Summation",
+      "精度孤岛"
+    ],
+    "category": "低精度训练",
+    "one_liner": "前向和反向虽然用 BF16/FP8 跑得飞快，但优化器里保留一份高精度 FP32 权重底稿，防止极小的梯度更新在低精度下被四舍五入抹成 0。",
+    "analogy": "平时记账快速估算，但总账本保留到小数点后四位，免得几分钱的日积月累全被抹零。",
+    "why_matters": "保障低精度训练长期收敛不掉点的核心机制，也常需在 Norm、RoPE、Softmax 等“精度孤岛”保持 FP32。"
+  },
+  {
+    "id": "context-length",
+    "term": "Context Length",
+    "zh": "上下文窗口长度 (Context Length)",
+    "aliases": [
+      "上下文长度",
+      "长上下文",
+      "Long-Context"
+    ],
+    "category": "数据与位置编码",
+    "one_liner": "模型一次最多能同时“看在眼里”的 Token 总数（如 4K、32K、128K、1M）。",
+    "analogy": "人的短期工作记忆桌面大小：桌子越大，一次能同时摊开对照的整本书或代码库就越多。",
+    "why_matters": "直接训超长上下文极贵，业界通常先用 4K/8K 训完主体，再在中训阶段通过序列长度课程逐步拉长到 128K+。"
+  },
+  {
+    "id": "emergent-grokking",
+    "term": "Scaling Ladder",
+    "zh": "缩放阶梯 (Scaling Ladder)",
+    "aliases": [
+      "缩放阶梯",
+      "Proxy Scale",
+      "代理规模"
+    ],
+    "category": "评测与方法论",
+    "one_liner": "用同一套代码在 100M、300M、1B、3B 等多档从小到大的模型上做阶梯实验，拟合曲线来验证某项改进在百亿规模是否依然有效。",
+    "analogy": "造桥前先做 1:100、1:50、1:20 几档缩比模型做承重测试，确认趋势稳定后再动工建真桥。",
+    "why_matters": "避免被“仅小模型有效、放大就失效”的伪优化误导，是前沿实验室做架构选型的核心纪律。"
+  },
+  {
+    "id": "sliding-window-attention",
+    "term": "Sliding Window Attention",
+    "zh": "滑动窗口注意力 (SWA)",
+    "aliases": [
+      "滑动窗口",
+      "SWA",
+      "局部注意力"
+    ],
+    "category": "注意力机制",
+    "one_liner": "每个 Token 只关注自己前面固定窗口大小（如 4096）内的邻居，不再看整篇全文，把显存和计算压到线性级别。",
+    "analogy": "看长卷轴画时只透过一个固定宽度的取景框滑动着看，靠多层叠加也能间接把远处信息传过来。",
+    "why_matters": "Mistral、Gemma 2/3、Qwen 等模型把滑动窗口与全局注意力交替混用，兼顾长文本效率与全局召回。"
+  },
+  {
+    "id": "sparse-attention",
+    "term": "Sparse Attention",
+    "zh": "稀疏注意力 (Sparse Attention)",
+    "aliases": [
+      "稀疏注意力",
+      "NSA",
+      "Native Sparse Attention"
+    ],
+    "category": "注意力机制",
+    "one_liner": "不再让每个词跟所有历史词两两算注意力，而是动态挑出最相关的少数块来精细计算，跳过无关内容。",
+    "analogy": "查千页词典时先按目录跳到对应页码精读，而不是从第 1 页逐字翻到第 1000 页。",
+    "why_matters": "在 128K–1M 超长上下文下大幅加速预训练与推理，如 DeepSeek NSA。"
+  },
+  {
+    "id": "nope",
+    "term": "NoPE",
+    "zh": "无显式位置编码 (NoPE)",
+    "aliases": [
+      "No Position Embedding",
+      "混合 RoPE/NoPE"
+    ],
+    "category": "位置编码",
+    "one_liner": "完全不加 RoPE 或绝对位置编码，单靠因果注意力掩码（只能看前面）让模型隐式学会位置顺序。",
+    "analogy": "不给队伍编号，但每个人只能看到排在自己前面的人数，照样能推算出自己排第几。",
+    "why_matters": "把 RoPE 层与 NoPE 层交替混用（如 Llama 4 / SmolLM3）已被证实能显著增强超长上下文外推。"
+  },
+  {
+    "id": "mrope",
+    "term": "M-RoPE",
+    "zh": "多维旋转位置编码 (M-RoPE / 3D RoPE)",
+    "aliases": [
+      "mRoPE",
+      "2D RoPE",
+      "3D RoPE"
+    ],
+    "category": "位置编码",
+    "one_liner": "把 RoPE 的维度拆分成时间、高度、宽度三组，分别编码视频帧序和图像二维坐标，同时无缝兼容一维文本。",
+    "analogy": "给文字发一维门牌号，给图片发经纬度坐标，给视频发“时间+经纬度”三维坐标。",
+    "why_matters": "Qwen-VL、视频 DiT 等原生多模态模型统一理解图文视频的核心位置编码设计。"
+  },
+  {
+    "id": "relu-squared",
+    "term": "ReLU²",
+    "zh": "平方 ReLU 激活 (Squared ReLU)",
+    "aliases": [
+      "Squared ReLU",
+      "ReLU2",
+      "GELU"
+    ],
+    "category": "前馈网络",
+    "one_liner": "把负数置零、正数直接平方的极简激活函数，比 GELU 更稀疏且在大模型上往往具备意外优异的缩放效率。",
+    "analogy": "弱信号直接静音，强信号平方放大，让网络自动把精力集中在少数关键特征神经元上。",
+    "why_matters": "高激活稀疏性不仅提质，还极利于推理期剪枝与稀疏计算加速。"
+  },
+  {
+    "id": "parallel-transformer",
+    "term": "Parallel Transformer Block",
+    "zh": "并行 Transformer 块",
+    "aliases": [
+      "并行块",
+      "Parallel Block"
+    ],
+    "category": "核心架构",
+    "one_liner": "把原本“先算注意力、再算 FFN”的串联结构改成两者同时基于同一份输入并行计算，再把结果相加。",
+    "analogy": "原本先开完会再写报告，改成一边听会一边同步整理草稿，整体耗时缩短约 15%。",
+    "why_matters": "PaLM、GPT-J 等模型用它融合矩阵投影以提升大规模张量并行吞吐。"
+  },
+  {
+    "id": "shared-expert",
+    "term": "Shared Expert",
+    "zh": "共享专家 (Shared Expert)",
+    "aliases": [
+      "共享专家",
+      "细粒度专家",
+      "Fine-Grained MoE"
+    ],
+    "category": "MoE 与路由",
+    "one_liner": "在 MoE 里设置少数几个“不管什么词都必定激活”的常驻专家专门处理通用语法，其余细粒度路由专家专攻细分领域知识。",
+    "analogy": "医院里每个病人都先过全科基础分诊（共享专家），再按病症挂细分的亚专科（路由专家）。",
+    "why_matters": "DeepSeekMoE 与 Qwen MoE 的核心创新，避免每个路由专家都重复浪费容量去背基础常识。"
+  },
+  {
+    "id": "dropless-moe",
+    "term": "Dropless MoE",
+    "zh": "无丢弃 MoE (Dropless / MegaBlocks)",
+    "aliases": [
+      "Token Dropping",
+      "MegaBlocks",
+      "无丢弃路由"
+    ],
+    "category": "MoE 与路由",
+    "one_liner": "早期 MoE 给每个专家设了固定名额，超额的 Token 会被直接丢弃不算；无丢弃 MoE 用块稀疏矩阵核动态承接所有分配过来的 Token。",
+    "analogy": "诊室不再到点就拒诊赶人，而是动态加派临时诊桌把当天挂号病人都看完。",
+    "why_matters": "彻底消除 Token 丢弃带来的梯度噪声和信息损失，已成为现代 MoE 训练标配。"
+  },
+  {
+    "id": "logit-explosion",
+    "term": "Logit Explosion",
+    "zh": "注意力 Logit 爆炸 / 熵坍缩",
+    "aliases": [
+      "Logit 爆炸",
+      "Entropy Collapse",
+      "熵坍缩",
+      "Softcapping"
+    ],
+    "category": "训练稳定性",
+    "one_liner": "注意力打分数值越来越极端，导致 Softmax 后的权重全部塌缩到 1 个词上（熵趋近于 0），梯度随之爆炸或消失。",
+    "analogy": "放大器增益调太高出现啸叫，所有声音糊成一声刺耳尖叫，模型瞬间失去分辨能力。",
+    "why_matters": "QK-Norm、注意力 Logit 软截断（Softcapping）和 Z-Loss 都是直接针对这一病灶的特效药。"
+  },
+  {
+    "id": "fim",
+    "term": "FIM",
+    "zh": "中间填空预训练 (Fill-in-the-Middle)",
+    "aliases": [
+      "Fill-in-the-Middle",
+      "中间填空"
+    ],
+    "category": "数据与训练目标",
+    "one_liner": "把一段代码拆成“前缀+后缀+中间”，训练模型根据前后文补全中间缺失的代码块，而不只是从左往右续写。",
+    "analogy": "练完形填空而不只练续写作文，这样写代码补全插件时能同时参考光标上面和下面的代码。",
+    "why_matters": "几乎所有代码大模型（StarCoder、DeepSeek-Coder、Qwen-Coder）预训练的必备数据变换。"
+  },
+  {
+    "id": "span-corruption",
+    "term": "Span Corruption",
+    "zh": "片段掩码去噪 (Span Corruption / UL2)",
+    "aliases": [
+      "UL2",
+      "去噪目标",
+      "Denoising"
+    ],
+    "category": "训练目标",
+    "one_liner": "随机挖掉文本里的若干连续片段并用特殊占位符替换，让模型结合双向前后文还原被挖掉的内容。",
+    "analogy": "拿涂改带随机遮住一段话里的几个词组，靠前后文逻辑把它们准确补写回来。",
+    "why_matters": "T5 和 UL2 系列的基石，擅长双向语义理解与低算力微调。"
+  },
+  {
+    "id": "shampoo-soap",
+    "term": "SOAP",
+    "zh": "二阶/Kronecker 预条件优化器 (Shampoo / SOAP / PSGD)",
+    "aliases": [
+      "Shampoo",
+      "PSGD",
+      "Sophia",
+      "二阶优化器",
+      "Preconditioner"
+    ],
+    "category": "优化器",
+    "one_liner": "相比 Adam 只看单个参数的方差，这类方法估计参数矩阵行与列之间的相关性（近似曲率），像给梯度装上地形导航仪抄近路下山。",
+    "analogy": "Adam 像只看脚下坡度一步步挪，二阶预条件优化器像掏出等高线地图直接沿山谷中线斜切冲下去。",
+    "why_matters": "单步计算略贵，但在同等步数和算力预算下往往能明显减少达到目标 Loss 所需的迭代次数。"
+  },
+  {
+    "id": "lion-adafactor",
+    "term": "Lion",
+    "zh": "轻量内存优化器 (Lion / Adafactor / 8-bit Adam)",
+    "aliases": [
+      "Adafactor",
+      "8-bit Adam",
+      "优化器状态量化"
+    ],
+    "category": "优化器",
+    "one_liner": "通过只取动量符号（Lion）、低秩分解二阶矩（Adafactor）或把优化器状态压成 8 位来砍掉一半以上的优化器显存。",
+    "analogy": "把随身携带的厚重笔记本换成精简速记卡，省下大片显存去装更大的模型或更长序列。",
+    "why_matters": "AdamW 的 FP32 状态占显存极高，这类方法在显存吃紧时立竿见影。"
+  },
+  {
+    "id": "ema-swa",
+    "term": "EMA",
+    "zh": "权重指数移动平均 (EMA / SWA / WSM)",
+    "aliases": [
+      "SWA",
+      "Checkpoint Averaging",
+      "权重平均",
+      "Power EMA"
+    ],
+    "category": "优化与调度",
+    "one_liner": "不直接拿训练最后一步抖动较大的权重，而是把最近一段时间的多个检查点权重按比例平均，得到更平滑泛化的最终模型。",
+    "analogy": "不靠一次模拟考成绩定型，而是取近十次考试表现的稳健均值，消除偶然手抖误差。",
+    "why_matters": "在扩散模型（Power EMA）和 LLM 退火收尾（WSM/检查点平均）中几乎免费送一波指标提升。"
+  },
+  {
+    "id": "grad-accum",
+    "term": "Gradient Accumulation",
+    "zh": "梯度累积 (Gradient Accumulation)",
+    "aliases": [
+      "微批次",
+      "Micro-Batch"
+    ],
+    "category": "优化与系统",
+    "one_liner": "显存一次装不下大 Batch 时，连续跑几个小微批次把梯度累加起来，再统一更新一次参数；需注意按总有效 Token 数归一化而非简单求均值。",
+    "analogy": "一趟搬不完 100 块砖，分 4 趟每趟搬 25 块凑齐了再一起砌墙。",
+    "why_matters": "若按“每步局部平均”再求均值且各微批次有效 Token 数不同，会导致隐藏的梯度加权偏差 Bug。"
+  },
+  {
+    "id": "diloco",
+    "term": "DiLoCo",
+    "zh": "低通信分布式训练 (DiLoCo / DeMo)",
+    "aliases": [
+      "DeMo",
+      "低通信训练",
+      "去中心化训练"
+    ],
+    "category": "分布式并行",
+    "one_liner": "每台机器先独立本地训几百步（内循环），隔很久才把参数变化量压缩同步一次（外循环），大幅降低跨机房带宽需求。",
+    "analogy": "分支团队先各自闭门干一周，周五再开一次简短同步会合并进度，而不是每写一行代码都开全员大会。",
+    "why_matters": "让跨地域、低速互联网连接的松散算力集群也能协同预训练大模型。"
+  },
+  {
+    "id": "zero-bubble",
+    "term": "Zero-Bubble Pipeline",
+    "zh": "零气泡流水线 (Zero-Bubble / DualPipe)",
+    "aliases": [
+      "零气泡",
+      "流水线气泡",
+      "1F1B"
+    ],
+    "category": "分布式并行",
+    "one_liner": "把反向传播拆成“算激活梯度（B）”和“算权重梯度（W）”两步，巧妙插空填满流水线里的空闲等待时间。",
+    "analogy": "做饭时趁水烧开的空档去切菜洗碗，把原本干等的空隙全塞满有效活儿。",
+    "why_matters": "将跨机流水线并行的 MFU 推近理论上限，DeepSeek-V3 的 DualPipe 正是双向零气泡的工业典范。"
+  },
+  {
+    "id": "cce-liger",
+    "term": "Chunked Cross-Entropy",
+    "zh": "分块融合交叉熵 (CCE / Liger Kernel)",
+    "aliases": [
+      "Apple CCE",
+      "Liger Kernel",
+      "Cut Cross-Entropy"
+    ],
+    "category": "显存与算子",
+    "one_liner": "词表高达 15 万+ 时，传统做法会先把 `[Token数 × 15万]` 的巨大 Logits 矩阵完整写进显存；分块交叉熵边算投影边累加 Loss，根本不物化整张矩阵。",
+    "analogy": "统计 15 万人的投票箱时边唱票边记总数，不用把 15 万张选票全铺在地板上占地方。",
+    "why_matters": "直接省下数十 GB 峰值显存，让大词表模型在有限显存里轻松跑长上下文。"
+  },
+  {
+    "id": "cuda-graphs",
+    "term": "CUDA Graphs",
+    "zh": "CUDA 图捕获 (CUDA Graphs)",
+    "aliases": [
+      "Kernel Launch Overhead",
+      "算子下发开销"
+    ],
+    "category": "系统与算子",
+    "one_liner": "把一连串固定的 GPU 算子调用提前录成一张执行图，训练每一步只需 CPU 喊一声“播放”，免去成百上千次逐个下发指令的延迟。",
+    "analogy": "把 50 道固定工序录成一键宏指令，不用每道工序都等厂长挨个发口令。",
+    "why_matters": "在小批次或极细粒度算子密集的训练/推理中显著消除 CPU 瓶颈。"
+  },
+  {
+    "id": "fp8-blockwise",
+    "term": "Blockwise FP8",
+    "zh": "细粒度分块 FP8 缩放 (Blockwise FP8)",
+    "aliases": [
+      "分块 FP8",
+      "Delayed Scaling",
+      "延迟缩放"
+    ],
+    "category": "低精度训练",
+    "one_liner": "不再整张大矩阵共用一个 FP8 缩放系数，而是每 1×128 激活块或 128×128 权重块单独配缩放系数，精准驯服局部离群值。",
+    "analogy": "拍大合影时按不同区域分区测光，暗处不黑成一团、亮处不过曝，比全图统一曝光清晰得多。",
+    "why_matters": "DeepSeek-V3 实现稳定、几乎无损的 14.8T Token FP8 预训练的关键技术。"
+  },
+  {
+    "id": "kahan-summation",
+    "term": "Kahan Summation",
+    "zh": "Kahan 补偿求和",
+    "aliases": [
+      "补偿求和",
+      "Swamping",
+      "数值吞没"
+    ],
+    "category": "低精度训练",
+    "one_liner": "在纯 BF16 更新权重时，额外存一个极小的误差补偿变量记录被四舍五入丢掉的尾数，留到下一步补加上去。",
+    "analogy": "每次买菜抹掉的几分零头都记在小本本上，凑够一毛再统一结清，长期算账分毫不差。",
+    "why_matters": "无需存完整 FP32 主权重也能防止小学习率下权重更新被低精度“吞没归零”。"
+  },
+  {
+    "id": "stochastic-rounding",
+    "term": "Stochastic Rounding",
+    "zh": "随机舍入 (Stochastic Rounding)",
+    "aliases": [
+      "随机舍入"
+    ],
+    "category": "低精度训练",
+    "one_liner": "把高精度数压成低精度时，不总往最近的刻度四舍五入，而是按距离比例随机向上或向下取整，使长期期望误差严格为 0。",
+    "analogy": "一个数落在 1 和 2 之间偏向 1.2，则 80% 概率取 1、20% 概率取 2，大量累加后平均值精准等于 1.2。",
+    "why_matters": "消除低精度梯度累积和 FP4/BF16 更新中的系统性舍入偏差。"
+  },
+  {
+    "id": "model-growth",
+    "term": "Progressive Stacking",
+    "zh": "渐进式模型生长 (Stacking / Depth Up-Scaling)",
+    "aliases": [
+      "渐进堆叠",
+      "宽度扩展",
+      "Depth Up-Scaling",
+      "HyperCloning"
+    ],
+    "category": "模型生长",
+    "one_liner": "先用小模型（少层数或窄宽度）快速训完前半程，再通过复制/插值扩展层数或宽度变身大模型继续训，省掉前期海量算力。",
+    "analogy": "先练好扎实的少年体型基本功，再按骨骼比例拉伸长高继续深造，比从头背着百斤沙袋学走路省力。",
+    "why_matters": "在严格算力预算下，模型生长可节省 20%–40% 的总预训练计算量。"
+  },
+  {
+    "id": "engram-peer",
+    "term": "Parametric Lookup Memory",
+    "zh": "参数化查表记忆 (PEER / Engram / Memory Layers)",
+    "aliases": [
+      "PEER",
+      "Engram",
+      "Memory Layers",
+      "N-gram 记忆"
+    ],
+    "category": "参数记忆",
+    "one_liner": "把静态事实知识（如地名、人名、固定搭配）从昂贵的稠密计算层里抽出来，放进超大规模但每次只查几行的稀疏记忆表里。",
+    "analogy": "考试允许带一本索引极快的专业字典：大脑计算力专攻逻辑推理，查字典负责记冷门事实。",
+    "why_matters": "用极低 FLOPs 成本大幅扩充模型知识容量，解耦“记知识”与“做推理”。"
+  },
+  {
+    "id": "mod-mor",
+    "term": "Mixture-of-Depths",
+    "zh": "动态计算深度 (MoD / MoR / Looped Transformer)",
+    "aliases": [
+      "MoD",
+      "MoR",
+      "Looped Transformer",
+      "循环深度"
+    ],
+    "category": "参数记忆与深度",
+    "one_liner": "不再强迫“的、了”等简单词和复杂数学题词走一样多的网络层，而是按难度动态决定跳过部分层或循环多思考几轮。",
+    "analogy": "读报时扫过常见虚词一眼跳过，遇到关键公式停下来反复默读三遍。",
+    "why_matters": "按需分配计算预算，在同等算力下把算力集中砸在真正难预测的 Token 上。"
+  },
+  {
+    "id": "data-mixing",
+    "term": "Domain Weighting",
+    "zh": "领域数据配比 (Data Mixing / DoReMi)",
+    "aliases": [
+      "数据配比",
+      "DoReMi",
+      "领域权重",
+      "RegMix"
+    ],
+    "category": "数据与课程",
+    "one_liner": "决定网页、代码、书籍、论文、数学、多语言在预训练大锅饭里各自占百分之几的科学配方方法。",
+    "analogy": "运动员营养配餐：碳水、蛋白质、维生素比例不对，练得再苦也出不了好成绩。",
+    "why_matters": "同样算力下，优良的数据配比往往比改模型架构带来的下游能力跃升更显著。"
+  },
+  {
+    "id": "quality-filtering",
+    "term": "Quality Classifier",
+    "zh": "模型质量打分过滤 (FineWeb-Edu / DCLM)",
+    "aliases": [
+      "质量过滤",
+      "FineWeb",
+      "DCLM",
+      "质量分类器"
+    ],
+    "category": "数据清洗",
+    "one_liner": "用轻量分类器（如 fastText 或小模型）给数十亿条网页打“教育/信息含量分”，只保留高营养密度的优质文本。",
+    "analogy": "淘金前先用智能筛子把 90% 的沙土广告筛掉，只把高含金量矿石送进冶炼炉。",
+    "why_matters": "让同样 1T Token 的数据训练出远超原始脏网页的推理与知识水平。"
+  },
+  {
+    "id": "anyres-navit",
+    "term": "NaViT / AnyRes",
+    "zh": "原生分辨率与动态切图 (NaViT / AnyRes)",
+    "aliases": [
+      "AnyRes",
+      "动态切图",
+      "原生分辨率"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "不再把高耸的长截图或超宽风景照硬生生压扁成 224×224 正方形，而是保留原始长宽比动态切块或打包序列处理。",
+    "analogy": "看竖屏手机长截图时保持原比例分段细看，而不是把它压成模糊的矮胖方块导致小字全糊掉。",
+    "why_matters": "让多模态模型（VLM）的 OCR 识字、图表理解与细粒度定位能力实现质的飞跃。"
+  },
+  {
+    "id": "vqgan-fsq",
+    "term": "Discrete Visual Tokenizer",
+    "zh": "离散视觉分词器 (VQGAN / LFQ / FSQ)",
+    "aliases": [
+      "VQGAN",
+      "FSQ",
+      "LFQ",
+      "码本坍缩",
+      "Codebook Collapse"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "把连续图像特征量化成有限字典里的离散整数“图像 Token”，让统一的多模态自回归模型能像预测文字一样预测图像。",
+    "analogy": "把百万种连续色彩归纳成一套精细的潘通标准色卡编号，方便统一记录与生成。",
+    "why_matters": "FSQ/LFQ 等无查找表量化方法彻底根治了传统 VQ 常见的“码本坍缩（大量编号无人问津）”顽疾。"
+  },
+  {
+    "id": "dinov2-v3",
+    "term": "DINOv2 / DINOv3",
+    "zh": "自蒸馏视觉预训练 (DINOv2 / DINOv3)",
+    "aliases": [
+      "DINOv3",
+      "自蒸馏",
+      "Gram Anchoring"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "纯看海量无标注图片，通过“学生看局部裁剪、教师看全局原图”的自蒸馏机制，学出极强空间几何与语义理解能力的通用视觉特征。",
+    "analogy": "看一张局部特写照片猜出整张场景的结构，日积月累练出极强的空间透视直觉。",
+    "why_matters": "无需任何文字配对即可获得顶级的密集视觉特征（分割、深度估计、机器人感知首选）。"
+  },
+  {
+    "id": "early-fusion",
+    "term": "Early Fusion",
+    "zh": "早期原生多模态融合 (Early Fusion / Chameleon)",
+    "aliases": [
+      "早期融合",
+      "晚期融合",
+      "Late Fusion",
+      "Chameleon",
+      "Transfusion"
+    ],
+    "category": "视觉与多模态",
+    "one_liner": "早期融合把文本、图像、音频统统变成 Token 塞进同一个共享 Transformer 从头联合训练；晚期融合则是先各自训好单模态编码器再用连接器拼起来。",
+    "analogy": "早期融合是天生双语母语者，晚期融合是先学好英语再配个同声传译耳机听中文。",
+    "why_matters": "原生早期融合支持任意图文音交错理解与生成，但不同模态梯度幅度和方差差异大，极考验稳定性（需 QK-Norm 等护栏）。"
+  },
+  {
+    "id": "dit-mmdit",
+    "term": "DiT / MMDiT",
+    "zh": "扩散 Transformer (DiT / MMDiT / AdaLN-Zero)",
+    "aliases": [
+      "AdaLN-Zero",
+      "扩散 Transformer"
+    ],
+    "category": "扩散与生成",
+    "one_liner": "用 Transformer 取代传统 U-Net 作为扩散模型的去噪骨干，并通过零初始化自适应归一化（AdaLN-Zero）把时间步和文本条件注入每一层。",
+    "analogy": "给绘画引擎换上可扩展的模块化工业骨架，模型越大画质和构图理解力就越按缩放定律稳步飙升。",
+    "why_matters": "Stable Diffusion 3、Flux、Sora 等现代图像/视频生成模型的绝对主力架构。"
+  },
+  {
+    "id": "cfg-guidance",
+    "term": "Classifier-Free Guidance",
+    "zh": "无分类器引导 (CFG / Autoguidance)",
+    "aliases": [
+      "无分类器引导",
+      "Autoguidance"
+    ],
+    "category": "扩散与生成",
+    "one_liner": "推理时同时算一次“带提示词”和一次“空提示词”的去噪方向，再朝“更贴合提示词”的方向额外外推一步，让生成画面更贴题更精致。",
+    "analogy": "画师先看“随便画”和“按要求画一只红猫”的差别，再把“红猫”的特征刻意强化一档。",
+    "why_matters": "控制扩散模型提示词遵循度与画质清晰度的核心旋钮，训练时需随机丢弃 10% 左右条件配合。"
+  },
+  {
+    "id": "consistency-meanflow",
+    "term": "MeanFlow / Consistency Models",
+    "zh": "少步/一步生成蒸馏 (Consistency / MeanFlow)",
+    "aliases": [
+      "MeanFlow",
+      "Consistency Models",
+      "一步生成"
+    ],
+    "category": "扩散与生成",
+    "one_liner": "跳过传统扩散需要走 30–50 步慢吞吞去噪的过程，直接学习从噪声直达终点的平均速度场，实现 1–4 步极速出图。",
+    "analogy": "把走 50 步折线到达终点，压缩成算准平均方向后 1 步精准跨越直达。",
+    "why_matters": "将扩散/流匹配模型的推理延迟降低一个数量级以上。"
+  },
+  {
+    "id": "diffusion-forcing",
+    "term": "Diffusion Forcing",
+    "zh": "扩散强迫与自回归推演 (Diffusion Forcing)",
+    "aliases": [
+      "Self-Forcing",
+      "因果视频生成"
+    ],
+    "category": "视频与世界模型",
+    "one_liner": "训练视频模型时给每一帧分配各自独立的噪声等级，让模型既能像扩散一样生成高画质帧，又能像语言模型一样逐帧因果往后无限续播。",
+    "analogy": "放电影时允许不同画面处于不同清晰度状态，模型学会了看清历史帧来稳健推演未来新帧。",
+    "why_matters": "解决长视频生成和交互式世界模型在长时间推演（Rollout）时画面迅速模糊崩坏的关键范式。"
+  },
+  {
+    "id": "genomics-protein",
+    "term": "Bio Foundation Models",
+    "zh": "生物序列基础模型 (Evo / ESM)",
+    "aliases": [
+      "Evo 2",
+      "ESM3",
+      "蛋白质预训练",
+      "基因组预训练"
+    ],
+    "category": "科学与机器人",
+    "one_liner": "把 DNA 碱基（A/C/G/T）或蛋白质氨基酸序列当成“生命语言”，用长上下文混合架构或掩码模型进行大规模预训练。",
+    "analogy": "大自然用 4 个碱基字母写了几十亿年的代码，生物基础模型就是在海量生命源码上预训练的“生命 Copilot”。",
+    "why_matters": "在百万级超长基因序列建模（Evo 2）与三维蛋白质结构/功能联合生成（ESM3）上实现重大突破。"
+  },
+  {
+    "id": "overfitting-epoch",
+    "term": "Single-Epoch Pretraining",
+    "zh": "单轮预训练与重复衰减 (Epoch / Dropout)",
+    "aliases": [
+      "单轮预训练",
+      "Epoch",
+      "Dropout",
+      "过拟合"
+    ],
+    "category": "优化与训练稳定性",
+    "one_liner": "大模型预训练通常每个网页只看 1 遍（单轮），因此几乎不开 Dropout；但当优质数据不够看被迫重复 4 遍以上时，边际收益会急剧下滑。",
+    "analogy": "如果书库足够大，每本书认真读一遍最划算；把同一本薄书反复死背 20 遍只会变成书呆子。",
+    "why_matters": "数据受限缩放定律量化了重复轮次的收益上限，也解释了为何现代预训练普遍关闭 Dropout（设为 0）。"
+  },
+  {
+    "id": "val-downstream-gap",
+    "term": "Downstream Coupling",
+    "zh": "验证 Loss 与下游能力背离",
+    "aliases": [
+      "下游耦合",
+      "泛化差距"
+    ],
+    "category": "评测与诊断",
+    "one_liner": "有时两套方案在验证集 Loss 上几乎打平，但在数学推理、代码生成或长上下文检索等真实任务上却拉开明显差距。",
+    "analogy": "两个学生语文默写扣分一样少，但上考场写作文和做阅读理解的水平可能差一大截。",
+    "why_matters": "提醒工程师不能只盯着单一验证集 Loss，必须搭配多维度基准阶梯综合评估架构和配方改动。"
+  },
+  {
+    "id": "precision-islands",
+    "term": "Precision Islands",
+    "zh": "FP32 精度孤岛 (Precision Islands)",
+    "aliases": [
+      "精度孤岛",
+      "WD Mask",
+      "权重衰减掩码"
+    ],
+    "category": "训练稳定性",
+    "one_liner": "即使整网都在跑 BF16/FP8，仍刻意把归一化层、Softmax、RoPE 频率、MoE 路由和残差累加保留在 FP32 高精度中，且不对偏置与归一化参数施加权重衰减。",
+    "analogy": "整栋大楼用轻质钢材减重降本，但地基承重柱和关键接头必须浇筑最高标号钢筋混凝土。",
+    "why_matters": "花不到 2% 的极微算力代价，就能消除绝大多数莫名其妙的数值下溢与训练发散。"
+  },
+  {
+    "id": "hbm-offload",
+    "term": "Optimizer Offloading",
+    "zh": "优化器状态卸载与分层显存",
+    "aliases": [
+      "CPU Offload",
+      "显存卸载"
+    ],
+    "category": "显存优化",
+    "one_liner": "把不参与当前前向计算的优化器状态或非活跃参数临时挪到主机内存（CPU RAM）里，算到参数更新时再异步搬回 GPU。",
+    "analogy": "工作台放不下所有工具，把暂时不用的重工具先放进旁边大工具箱，用完再换回来。",
+    "why_matters": "在 GPU 显存受限的小集群上能强行塞下更大模型，但需警惕 PCIe 带宽成为速度瓶颈。"
+  },
+  {
+    "id": "logit-softcapping",
+    "term": "Logit Softcapping",
+    "zh": "Logit 软截断 (tanh Softcapping)",
+    "aliases": [
+      "软截断",
+      "Soft-Capping"
+    ],
+    "category": "注意力与稳定性",
+    "one_liner": "用平滑的 $c \\cdot \\tanh(x / c)$ 函数把注意力或输出 Logits 温柔地压在 $[-c, +c]$ 区间内，避免数值无限飙升。",
+    "analogy": "给车速装一个温柔的电子限速曲线，快到上限时平缓收油而不是一脚急刹抱死。",
+    "why_matters": "Gemma 2 等模型采用此法防 Logit 爆炸，但在极高速 FlashAttention 算子融合上需特殊内核支持。"
+  },
+  {
+    "id": "embedding-tying",
+    "term": "Weight Tying",
+    "zh": "词嵌入权重绑定与解绑 (Weight Tying)",
+    "aliases": [
+      "权重绑定",
+      "Untied Embeddings",
+      "嵌入梯度缩放"
+    ],
+    "category": "分词与架构",
+    "one_liner": "让输入词嵌入矩阵和最后输出预测词表的 `lm_head` 共用同一份参数（绑定），或各自独立（解绑）。",
+    "analogy": "小模型预算紧时“进门登记表”和“出门点名表”合用一本省参数；大模型参数充裕时分开记更专业。",
+    "why_matters": "通常 3B 以下绑定更划算，3B–7B 以上解绑表现更佳，且对嵌入层适当缩减梯度可防早期不稳定。"
+  },
+  {
+    "id": "gradient-norm",
+    "term": "Update-to-Weight Ratio",
+    "zh": "参数更新幅度比 (Update Norm / Weight Norm)",
+    "aliases": [
+      "更新范数",
+      "Effective LR",
+      "有效学习率"
+    ],
+    "category": "评测与诊断",
+    "one_liner": "每一步参数实际改变量除以参数本身大小的比值（通常健康区间在 $10^{-3}$ 量级），比单看名义学习率更能反映网络各层真实演化速度。",
+    "analogy": "同样加薪 1000 元，对月薪 5000 和月薪 5 万的影响完全不同——看相对比例才知道步子大不大。",
+    "why_matters": "诊断跨规模超参迁移是否成功、各层是否更新失衡的核心遥测指标。"
+  },
+  {
+    "id": "decontamination",
+    "term": "Benchmark Decontamination",
+    "zh": "评测集去污染 (Decontamination)",
+    "aliases": [
+      "去污染",
+      "数据泄漏"
+    ],
+    "category": "数据清洗",
+    "one_liner": "在开训前把预训练语料里不小心混入的公开考试题（如 MMLU、GSM8K、HumanEval 原题）排查剔除。",
+    "analogy": "考前把不小心混进练习册里的正式高考试卷抽出来，免得考出虚高分数自己骗自己。",
+    "why_matters": "确保模型在榜单上的分数反映真实泛化能力而不是死记硬背泄露考题。"
+  },
+  {
+    "id": "rope-theta",
+    "term": "RoPE Base Frequency (θ)",
+    "zh": "RoPE 基础频率 (Base Theta)",
+    "aliases": [
+      "RoPE θ",
+      "ABF",
+      "Adjusted Base Frequency"
+    ],
+    "category": "位置编码",
+    "one_liner": "控制 RoPE 旋转快慢的基数（经典为 10,000；现代长上下文模型常调高到 500,000 甚至 1,000,000+），调大 $\\theta$ 会让旋转变慢从而容纳更长距离。",
+    "analogy": "把普通手表换成刻度更稀疏的慢走时钟，指针转满一圈就能覆盖更长的时间跨度。",
+    "why_matters": "几乎零代码改动就能配合长文本中训把上下文从 4K 拉到 128K–1M。"
+  },
+  {
+    "id": "linear-attention-delta",
+    "term": "Delta Rule / Gated DeltaNet",
+    "zh": "Delta 增量记忆规则 (DeltaNet / Gated DeltaNet)",
+    "aliases": [
+      "Delta Rule",
+      "Gated DeltaNet",
+      "Gated Linear Attention",
+      "GLA"
+    ],
+    "category": "亚二次方混合架构",
+    "one_liner": "老式线性注意力只会往固定状态里不断叠加新记忆导致越叠越糊；Delta 规则学会先擦除旧键值再写入新值，并配合遗忘门清理过期信息。",
+    "analogy": "白板空间有限时，不再把新字直接叠写在旧字上面，而是先用板擦擦掉对应旧条目再写新内容。",
+    "why_matters": "大幅提升线性注意力在精确键值检索和长文记忆上的表现，成为 Qwen3-Next 等混合架构的关键模块。"
+  },
+  {
+    "id": "ttt-titans",
+    "term": "Test-Time Training (TTT)",
+    "zh": "测试时训练与神经记忆 (TTT / Titans)",
+    "aliases": [
+      "TTT",
+      "Titans",
+      "神经记忆"
+    ],
+    "category": "亚二次方混合架构",
+    "one_liner": "把循环隐藏状态本身升级成一个微型神经网络权重，在阅读长上下文的过程中实时做一步梯度更新来“记住”当前文章内容。",
+    "analogy": "读长篇专业合同时不是只靠脑记，而是边读边实时在随身小笔记本里提炼更新动态索引模型。",
+    "why_matters": "用线性复杂度逼近甚至拓展超长上下文的表达上限。"
+  },
+  {
+    "id": "elastic-training",
+    "term": "Elastic Training",
+    "zh": "弹性容错训练 (Elastic Training)",
+    "aliases": [
+      "弹性训练",
+      "故障恢复",
+      "TorchElastic"
+    ],
+    "category": "集群容错",
+    "one_liner": "当集群里某几台 GPU 节点突然掉线宕机时，训练作业无需人工干预就能自动剔除坏节点、用剩余健康节点或热备节点无缝接续。",
+    "analogy": "编队飞行时若有一架无人机故障返航，其余机群自动重排阵型继续执行任务不中断。",
+    "why_matters": "在数千至数万卡规模下将有效训练运行时间（Goodput）保持在 95% 以上的关键运维能力。"
+  },
+  {
+    "id": "goodput",
+    "term": "Goodput",
+    "zh": "有效训练吞吐 (Goodput)",
+    "aliases": [
+      "有效吞吐",
+      "有效运行率"
+    ],
+    "category": "集群容错",
+    "one_liner": "扣除宕机重启、检查点保存、回滚重算等所有浪费时间后，集群真正推进有效训练步数的时间占比。",
+    "analogy": "算加班效率不看你在工位坐了多久，只看扣掉电脑死机重启和重做废稿后真正有效产出的时间。",
+    "why_matters": "单看瞬时 MFU 很高但每天宕机 3 小时，整体 Goodput 依然惨不忍睹；前沿集群同时优化 MFU 与 Goodput。"
+  },
+  {
+    "id": "speculative-mtp",
+    "term": "Speculative Decoding",
+    "zh": "投机解码与训练-推理耦合",
+    "aliases": [
+      "投机解码",
+      "推理耦合"
+    ],
+    "category": "下游与推理耦合",
+    "one_liner": "用一个小草稿模型或预训练阶段练好的 MTP 预测头一次猜出好几个词，再让主模型一次并行校验，无损提速文本生成。",
+    "analogy": "助手先把整句话草稿写好，老板一眼扫过全对就直接盖章通过，比老板逐字口述快得多。",
+    "why_matters": "体现“预训练架构决定推理成本”的理念：MTP、GQA、MLA、MoE 都在预训练阶段为推理加速埋下伏笔。"
+  }
+]

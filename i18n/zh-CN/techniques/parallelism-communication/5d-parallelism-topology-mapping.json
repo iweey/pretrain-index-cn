@@ -1,0 +1,31 @@
+{
+  "source_sha": "722d8aa07a6fe5d8",
+  "name": "多维（4D/5D）并行的硬件互联拓扑映射",
+  "summary": "将按通信强度排序的五大并行轴（TP/SP、CP、EP、PP、DP/FSDP）精准映射到物理集群互联层级：把高频集合通信锁在单机 NVLink/NVSwitch 域内，把点对点 PP 放在相邻骨干跳数，让 DP/FSDP 沿轨道优化（Rail-Optimized）的 InfiniBand/RoCEv2 网络高效重叠传输。",
+  "ai_guide": {
+    "tldr": "多卡训练不仅要选对 TP/CP/EP/PP/DP 的切分数字，更要把“最爱频繁聊天的并行维度”塞进最快的机内 NVLink，把“偶尔同步一次的维度”放到跨机网络上。",
+    "pain_point": "同样是 `TP=8, DP=16`，如果不小心把 `TP=8` 拆到了两台机器之间，代码完全不会报错，但训练速度会直接暴跌 2–5 倍！就像把天天实时讨论的同组同事安排在两栋楼，而把一周见一次面的人安排在邻座。",
+    "when_to_care": "当你扩展到多机（>8 卡）甚至千卡、万卡集群训练时必须掌握的核心系统布局法则；单机 8 卡以内直接先用 FSDP2 即可。"
+  },
+  "observations": [
+    {
+      "source_label": "Llama 3 模型家族技术报告（Meta，2024）",
+      "metric": "MFU 与集群算力利用率",
+      "delta": "在 16,384 张 H100 上训练 405B 稠密模型，将 4D 并行（机内 NVLink 跑 TP=8、长上下文期 CP=1..16、PP=16、最外层 DP/FSDP）映射到轨道优化 RoCE/IB 网络，持续维持 ~38%–43% MFU",
+      "notes": "Llama 3 显式精调微批次大小、虚拟流水线阶段与非均匀 PP 切分，以在 RoCEv2 与 InfiniBand 集群上平衡显存与气泡开销。"
+    },
+    {
+      "source_label": "MegaScale（Jiang 等，字节跳动，NSDI 2024）",
+      "metric": "MFU（模型算力利用率）",
+      "delta": "在 12,288 张 GPU 上训练 175B 稠密模型，通过 3D 并行放置与物理网络拓扑协同设计及通信-计算重叠，达到 55.2% MFU",
+      "notes": "证明在万卡规模下，把高频集合通信误放到跨骨干交换机链路上会直接主导尾延迟。"
+    },
+    {
+      "source_label": "Hugging Face 超大规模训练手册（Ultra-Scale Playbook，2025）",
+      "metric": "工程放置与配比规范",
+      "delta": "系统固化了从内到外的标准 DeviceMesh 排序（TP -> CP -> EP -> PP -> DP/FSDP），最大限度降低跨交换机拥塞",
+      "notes": "详细梳理了稠密与稀疏 MoE 拓扑下的通信字节带宽比与显存权衡。"
+    }
+  ],
+  "body": "## 问题与动机\n\n每个前沿预训练框架都会组合多达五个正交并行维度：**张量/序列并行（`TP/SP`）**、**上下文并行（`CP`）**、**专家并行（`EP`）**、**流水线并行（`PP`）**与**数据/分片数据并行（`DP/FSDP/ZeRO`）**。但选对各轴的*大小*只解决了一半问题：**逻辑 Rank 到物理 GPU 的排列顺序**同等生死攸关。若把 `TP=8` 跨两台机器放置而非锁在单机 NVLink 岛内，或把 `EP` 的 `All-to-All` 散落到超售的核心交换机上，程序虽然零报错运行，但 MFU 可能直接腰斩甚至暴跌 **2×–5×**。\n\n## 机制与从零架构\n\n将并行轴按照**通信频率最高、延迟最敏感（最内层，连续的高速本地链路）**到**最耐重叠、通信频率最低（最外层，较慢的跨机网络）**依次嵌套排列：\n\n```text\nInnermost (NVLink / NVSwitch, 900–1,800 GB/s/GPU, ~1 µs)\n  1. TP / SP     — 2 blocking All-Reduce / (AG+RS) per Transformer layer\n  2. CP (Ulysses) — All-to-All QKV/O across heads (intra-node) or Ring KV (inter-node)\n  3. EP          — MoE token dispatch/combine All-to-All (intra-node NVLink or IB with DeepEP)\n  4. PP          — Small point-to-point activation transfers between adjacent racks/stages\n  5. DP / FSDP   — Largest total bytes, but once per step & heavily overlapped across rails\nOutermost (Rail-optimized InfiniBand / RoCEv2, 50–100 GB/s/GPU/rail)\n```\n\n这里有一个针对**轨道优化网络（Rail-Optimized Fabrics）**的关键细节：每台节点的第 `k` 号 GPU（`0..7`）直接连向第 `k` 号轨道叶交换机。因此，由不同节点上*相同本地 GPU 编号 `k`* 组成的 `FSDP`/`DP` 组，可以享受单跳、无拥塞的直连通信——而 PyTorch `DeviceMesh` 把 `dp` 放在最外层维度时会自动产生这种跨机同轨步长！\n\n```python\nfrom torch.distributed.device_mesh import init_device_mesh\n\ndef build_5d_mesh(world_size: int, dp: int, pp: int, ep: int, cp: int, tp: int):\n    \"\"\"Canonical outer-to-inner 5D DeviceMesh ordering so TP/CP/EP stay on fast local fabrics.\"\"\"\n    assert dp * pp * ep * cp * tp == world_size, \"World size mismatch\"\n    # Outer dimension (dp) strides across nodes on the SAME local GPU rail!\n    # Inner dimensions (ep, cp, tp) pack contiguously inside NVLink/NVSwitch hosts (or tight IB EP islands).\n    mesh = init_device_mesh(\n        \"cuda\",\n        (dp, pp, ep, cp, tp),\n        mesh_dim_names=(\"dp\", \"pp\", \"ep\", \"cp\", \"tp\"),\n    )\n    # Example sanity check: verify TP fits strictly within a single host\n    assert tp <= 8, f\"TP={tp} crosses single-node 8-GPU NVLink domain (check GB200 NVL72 if intentional)\"\n    return mesh\n```\n\n对于 **MoE 模型**，`EP` 常在路由 FFN 层*取代* `TP`（注意力层用 `TP` 或配合 MLA 走 `DP` 复制，而专家权重沿 `EP` 切分在 NVLink 域或专用 IB/NVLink 桥接域内，如 DeepSeek-V3 跨 8 节点运行 `EP=64`）。\n\n## 工程实践陷阱与代码-论文差异\n\n- **调度器无视物理拓扑：** Kubernetes/Slurm 作业调度器若随机分配节点，会把相邻 `PP` 阶段打散到核心骨干交换机两端，同时破坏 `DP` 轨道对齐。务必显式申请拓扑亲和提示（如 Slurm `--switches=1` 或 NVSwitch 域标签）。\n- **不当叠加 `TP` 与 `EP`：** 在 8 卡节点上同时设 `TP=8` 和 `EP=8` 且未折叠复用同一组 Rank，会把 `EP` 的 `All-to-All` 逼上跨机慢链路。现代 MoE 栈通常采用 `TP=1`（配 MLA 或 GQA+SP）+ `EP=8..64`，或让 `EP` 与注意力 `TP` 共享同一 NVLink 域。\n- **小全局 Batch 下 `PP` 设得过大：** 调大 `PP` 虽能省单卡权重显存，但会压缩每条 DP 链路上的微批次数量 `global_batch_tokens / (dp * seq_len)`，把流水线气泡推高到 30% 以上。\n- **长上下文中训切换：** 在 `S=4K`（`CP=1`）下的最优拓扑切到 `S=128K` 往往立刻 OOM。应提前规划无缝重切分方案（`CP=1 -> CP=8/16`，同时等比缩小 `DP` 以保持 `DP * CP` 恒定，参见 `in-memory-p2p-and-unified-checkpointing`）。\n- **Blackwell GB200 的 NVL72 域变化：** 在 72 卡整机柜 Scale-up 架构上，“单机 NVLink 域”从 `8` 卡骤增至 `72` 卡——允许在不触碰 IB/RoCEv2 的前提下采用大得多的 `EP` 或 `TP`！\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 典型范围（8 卡 H100 节点） | 作用与调优法则 |\n|---|---|---|\n| `tp_size` | `1, 2, 4, 8` | 绝不超过 NVLink 域（HGX H100/B200 为 `8`，GB200 NVL72 最高 `72`）；取能装下权重/激活的最小 `TP`。 |\n| `cp_size` | `1`（`<=8K`），`2 – 16`（`32K–1M`） | 仅当单卡注意力激活 OOM 或单步延迟过高时启用。 |\n| `ep_size` | `8 – 64`（仅 MoE） | 标准 IB 建议 `<= 8`；仅在具备融合重叠（`DualPipe` + `DeepEP`）时扩至 `64`。 |\n| `pp_size` | `1`（`<=30B`），`4 – 16`（`70B–671B`） | 仅当 `TP * FSDP` 导致单卡 Batch 过小或跨机 `All-Gather` 阻塞时引入。 |\n| `dp_hsdp_shard` | `dp_size`（全 ZeRO-3）或 `dp/8..dp/64` | 混合分片数据并行（HSDP）把 FSDP `All-Gather` 限制在高速本地 Pod 内，跨 Pod 做复制。 |\n\n## 100 步冒烟测试\n\n1. 打印前 32 个 Rank 的 `(global_rank, hostname, local_gpu_id, tp_rank, cp_rank, pp_rank, dp_rank)`：确认相同 `(dp, pp, cp)` 的 Rank 全部落在**同一 `hostname`** 上，而相同 `(pp, cp, tp)` 的 Rank 共享**同一 `local_gpu_id`**（严格轨道对齐）。\n2. 运行 20 步独立通信带宽探测，验证 `TP` `All-Reduce` 达到 NVLink 峰值 >70%，`DP` `All-Reduce`/`Reduce-Scatter` 达到网卡峰值 >60%。\n3. 在相同全局 Batch Token 数下，对 3–4 组候选 `(tp, cp, pp, dp)` 各跑 20 步，择优锁定最高持续 `tokens/s/GPU`。\n\n## 何时不该使用\n\n- **切勿**把 16K 卡的 5D 配置（`TP=8, PP=16`）照搬到 16 卡或 64 卡作业上——应从纯 `FSDP2`（`TP=1, PP=1, CP=1`）起步，仅在显存或实测通信天花板逼迫时才逐个增加并行维度。\n- 短序列（`<= 4K–8K`）切勿开 `CP > 1`，此时 Ring/Ulysses 通信延迟会远大于注意力计算本身。"
+}

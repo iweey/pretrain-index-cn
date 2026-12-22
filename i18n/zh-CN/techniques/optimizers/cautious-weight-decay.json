@@ -1,0 +1,25 @@
+{
+  "source_sha": "0ab32747f374fc63",
+  "name": "谨慎权重衰减（Cautious Weight Decay, CWD）",
+  "summary": "对 AdamW、Muon 和 Lion 只需一行代码即可即插即用的改进：仅对符号与优化器更新方向一致的参数坐标施加解耦权重衰减，避免衰减与梯度做破坏性拔河，在不同模型规模下稳定改善最终 Loss。",
+  "ai_guide": {
+    "tldr": "只有当优化器本来就打算把某个权重往零拉时，才顺水推舟施加权重衰减；如果优化器正努力把权重往大调，就别在背后拖后腿。",
+    "pain_point": "传统 AdamW 的权重衰减是“一刀切”的：不管梯度正拼命想把某个有用权重调大，权重衰减每一步都硬生生把它往零拽，结果在最优点附近梯度和衰减互相内耗拔河。这就像你在整理房间时，一边有人拼命把需要的书摆上书架，另一边保洁员每隔五分钟就硬把书往外抽一点；CWD 让保洁员只在“你已经决定收起这本书”的方向上帮忙推进，既控制了权重别膨胀失控，又不和有效信号对着干。",
+    "when_to_care": "几乎是 AdamW、Muon、NorMuon 和 Lion 的“免费午餐”——零额外显存、零新超参数，在 124M 速通到 7B+ 预训练中均有正向收益；唯一需要注意的是需在自定义/编译优化器内核里实现，且长程训练时可能因有效衰减减半而需把 `wd` 适度调高 1.5×–2×。"
+  },
+  "observations": [
+    {
+      "source_label": "Cautious Weight Decay（Chen et al., ICLR 2026）",
+      "metric": "val_loss_and_downstream_accuracy",
+      "delta": "在 AdamW、Lion 和 Muon 上均取得一致的验证困惑度与下游任务收益，且零额外显存、零新增超参数",
+      "notes": "在理论上可证明保持原始无正则化损失的驻点不变，同时诱导选择性的帕累托最优范数控制。"
+    },
+    {
+      "source_label": "modded-nanogpt 速通（Cautious WD + ANVIL）",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "被 Muon/NorMuon 与 ANVIL 速通纪录共同采用，并将谨慎衰减与学习率调度绑定",
+      "notes": "确认零额外开销，且与正交化更新完美兼容。"
+    }
+  ],
+  "body": "## 机制\n\n标准解耦权重衰减会无条件地收缩每一个坐标（`w <- w - lr * wd * w - lr * u`），哪怕在该坐标上优化器更新 `u` 正积极尝试*增大* `|w|`（`u * w < 0`）。**谨慎权重衰减（Cautious Weight Decay）**施加一个二值对齐掩码 `I(u * w >= 0)`，使得权重衰减**仅在**更新方向与权重同号时（即优化过程本身就在把权重往零拉时）才起作用：\n\n```\nmask = (update * weight >= 0).to(weight.dtype)\nweight = weight - lr * (update + wd * mask * weight)\n```\n\n因为只要 `u` 与衰减方向相反，`mask` 就为 `0`，CWD 绝不会在驻点处制造人为的“梯度 vs 衰减”拔河，而一旦更新在零附近震荡，它依然能有效约束权重范数。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef cautious_weight_decay_step(param: torch.Tensor, update: torch.Tensor, lr: float, wd: float):\n    # update is the preconditioned step direction (e.g. Adam m_hat/(sqrt(v_hat)+eps) or Muon orthogonalized G)\n    if wd != 0.0:\n        mask = (update * param >= 0).to(param.dtype)\n        param.add_(param * mask, alpha=-lr * wd)\n    param.add_(update, alpha=-lr)\n```\n\n## 超参数旋钮与安全默认值\n\n- 可直接复用现有的 `wd`（AdamW/Muon 为 `0.1`），或者由于任意一步中大约有一半坐标被掩蔽，也可以选择将 `wd` 提高 `1.5×–2×`。\n- 在 `adamw-decoupled`、`muon-optimizer` 和 `polar-express-and-normuon` 之上完全通用。\n\n## 100 步冒烟测试\n\n- 记录隐藏二维层的 `mean((update * param >= 0).float())`：预期在 `~0.48–0.55` 左右（约一半坐标对齐）。确认最终参数的 Frobenius 范数保持有界而不会持续向上漂移（如果范数增长过快，稍微调高 `wd` 以补偿约 50% 的占空比）。\n\n## 权衡、失效模式与规模表现\n\n- 需要将掩码融合进自定义/编译优化器内核（`@torch.compile` 或 Triton），而不能直接调用原版 `torch.optim.AdamW(fused=True)`（后者尚未原生暴露符号掩码开关）。\n- 由于沿用完全相同的标量 `wd` 时平均有效衰减大致减半，在数万亿 Token 长程训练中需核查权重范数轨迹，如出现缓步上漂则适当调高 `wd`。"
+}

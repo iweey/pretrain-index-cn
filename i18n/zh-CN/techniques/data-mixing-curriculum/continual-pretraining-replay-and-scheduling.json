@@ -1,0 +1,43 @@
+{
+  "source_sha": "cc4f5c5dc351ed95",
+  "name": "持续预训练回放缓冲区与学习率重热/重衰减（Continual Pre-Training Replay Buffers & LR Re-Warm / Re-Decay）",
+  "summary": "在将已预训练模型适配到新领域、新语言或新时间切片时，通过混入小比例原始预训练回放数据并配合显式的学习率重新预热与重新衰减，避免灾难性遗忘——在 405M–10B 规模下以零星算力追平从零完整重训的效果。",
+  "ai_guide": {
+    "tldr": "想让老模型学会新行业、新语种或最新年份知识，既别从头重训，也别纯喂新数据：在每个批次里掺 5%–20% 旧数据当“复习题”（Replay），同时把学习率先温和升上去再平滑降下来（Re-Warm & Re-Decay），就能既学进新知识又不忘老本。",
+    "pain_point": "直接拿已经冷却到极低学习率的成品模型去猛刷 100% 新领域数据，容易掉进两个坑：要么学习率太低“脑子僵化”死活学不进新东西，要么把学习率猛地拉高又没预热，结果瞬间把原来会写代码、会推理的权重全冲散了（灾难性遗忘）。回放缓冲区就像备考新专业时每天花 10% 时间复习旧功课，而学习率重热+重衰减则像先做热身操再加训练强度最后拉伸放松，把可塑性和稳定性拿捏得刚刚好。",
+    "when_to_care": "当你需要对已有基座模型进行行业持续预训练（医疗、法律、金融、代码）、小语种扩展或年度最新世界知识更新（预算在数亿到数千亿 Token 级）时，这是性价比最高、最稳健的标准配方。"
+  },
+  "observations": [
+    {
+      "source_label": "持续预训练 LLM 的简洁可扩展策略（Ibrahim 等，2024）",
+      "metric": "domain_adaptation_vs_full_retraining",
+      "delta": "将小型回放缓冲区（通常占原始预训练数据的约 5%）与显式的学习率重热和重衰减相结合，在 405M–10B 规模上以远低于从零重训的算力追平了完整从零重训的表现",
+      "notes": "表明跳过重新预热会依据学习率过高或过低，分别引发严重遗忘或适配不足。"
+    },
+    {
+      "source_label": "重新审视持续预训练中的回放与梯度对齐（2025）",
+      "metric": "forgetting_vs_plasticity_tradeoff",
+      "delta": "在 Llama 规模上重新评估了回放比例与梯度对齐，确认回放缓冲区依然是对抗严重分布偏移最可靠的防线，同时最优回放比例取决于分布偏移的剧烈程度",
+      "notes": "进一步印证当领域鸿沟较大时，单靠学习率调节无法完全替代数据回放。"
+    },
+    {
+      "source_label": "LLM 的时间增量持续预训练（2026）",
+      "metric": "knowledge_update_and_forgetting_macro_avg",
+      "delta": "横跨 6 个开源权重模型，13 项任务宏平均分与基座差距维持在 0.01 以内；6 个模型中有 5 个连截止日期前的旧知识召回也有所提升；精选 6B 语料追平宽泛 40B；知识获取与通用能力的最优学习率相差约 10 倍；足够秩的 LoRA 追平全参数持续预训练",
+      "notes": "将网页快照的时间更新重构为重叠 URL 流而非互不相交的持续学习分布；持续预训练收益可顺利穿透至 SFT，而 DPO 效果则因模型家族而异。"
+    },
+    {
+      "source_label": "技能图式迁移 / SST（2026）",
+      "metric": "continual_domain_adaptation_forgetting",
+      "delta": "将新领域样本重构为与模型既有技能空间对齐的可复用程序化技能图式，无需单靠漂移惩罚或回放即可缓解灾难性遗忘",
+      "notes": "为后训练与领域适配提供了互补的数据表征视角。"
+    },
+    {
+      "source_label": "CPR：关键点路由（2026）",
+      "metric": "domain_gain_and_general_recovery",
+      "delta": "在关键 Token 处通过轻量级 Token 级路由器将基座模型与 SFT 专家解耦，在领域表现上超越 SFT 专家 1.4–5.5%，同时完整恢复基座通用能力",
+      "notes": "在领域适配中提供了替代纯损失/回放正则化的模型级方案。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n每当出现一个新领域（生物医药、法律、金融、代码）、一门新语言或一份最新时间切片数据时，都把基础模型从零重新训练一遍在财务上是巨大的浪费。然而，直接从一个已完成冷却（cooled-down）的检查点出发、在 100% 新领域 Token 上朴素地续训，又会立刻触发两大经典失效模式：\n\n1. **灾难性遗忘（Catastrophic forgetting）：** 在剧烈的分布偏移下，通用语言流畅度、推理能力与事实回忆会迅速崩塌。\n2. **冷优化器 / 调度失配（Cold optimizer / schedule mismatch）：** 继续沿用最终衰减后的极低学习率（`~0.1 * peak` 或 `0`）会饿死模型可塑性，使其根本吸收不了新领域知识；而不加预热直接猛跳回满峰值学习率，又会剧烈冲击权重并抹杀精巧的后期表征。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\nIbrahim 等人（2024）将持续预训练（CPT）提炼为一套极其简洁且可扩展的配方：\n\n1. **回放缓冲区混合（Replay Buffer Mixing）：** 在每一个训练批次中，将比例为 `r`（通常为 `5–20%`，分布偏移越大则相应调高）的代表性*原始*预训练 Token 与 `(1 - r)` 的新领域 Token 混合训练。\n2. **学习率重热与重衰减（LR Re-Warm & Re-Decay）：** 在约 `1–5%` 的 CPT 步数内，将学习率从 `0` 线性预热回经过标定的 `lr_cpt_max`（通常为原始峰值学习率的 `0.3×` 至 `1.0×`，视 CPT 预算与分布偏移剧烈度而定），随后在整个新 CPT 预算内平滑衰减（余弦或线性/WSD 冷却）至低谷。\n3. **检查点起点选择（WSD 优势）：** 只要条件允许，应从**冷却前**的恒定学习率 WSD 检查点（`wsd-schedule`）分叉启动 CPT，而非已经深度冷却的最终检查点——这样既能保留更佳可塑性，又能匹配优化器一二阶矩尺度，无需过于激进的重新预热！\n\n```python\nimport math\n\ndef cpt_rewarm_redecay_lr(\n    step: int,\n    total_steps: int,\n    warmup_steps: int,\n    lr_max: float,\n    lr_min: float,\n) -> float:\n    if step < warmup_steps:\n        return lr_max * ((step + 1) / max(1, warmup_steps))\n    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)\n    progress = min(1.0, max(0.0, progress))\n    # Cosine re-decay to lr_min\n    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))\n\ndef sample_cpt_batch_indices(n_total: int, replay_frac: float, rng) -> tuple[int, int]:\n    # Mix exact replay fraction per global batch so every gradient update balances stability & plasticity\n    n_replay = max(0, min(n_total, round(n_total * replay_frac)))\n    return n_total - n_replay, n_replay\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **拿不到原始训练数据怎么办？用强力替代回放池：** 开源权重模型的二次适配者往往拿不到确切的原始预训练语料（例如闭源网页配比）。此时可用宽泛、干净、多样化的公开语料（例如 FineWeb-Edu + StarCoder + 多语种混合）作为替代，不过通常需要稍高的回放比例（`10–30%`）才能彻底抑制遗忘。\n- **隐形的优化器状态重置：** 从纯权重检查点（不含 Adam `m, v` 缓冲状态）恢复训练时，优化器必须重新估计梯度矩；即便 `lr_cpt_max` 本身很温和，也**务必**保留线性学习率预热（`warmup_steps >= 1–2%` 的 CPT 步数，或约 `500–2000` 步）——否则早期带噪梯度会粗暴地扭转预训练好的权重方向！\n- **分布偏移剧烈程度决定回放比例：** 轻度时间刷新（同分布、晚 6 个月）用约 `5%` 回放往往就足够顺滑——且 `arXiv:2609.23916` 指出，存在大量 URL 重叠的时间增量网页快照通常能让 13 项任务宏平均分保持在 `0.01` 以内，精选 `6B` 数据即可追平 `40B`（注意：*知识获取*与*通用能力*的最优学习率相差约 `10×`）——而若把一个英文模型特化到远缘语种/文字或高密度临床医学文本，则往往需要 `15–30%+` 回放（并可能配合 `cross-tokenizer-embedding-transfer`）。\n- **连续多轮 CPT 下的可塑性天花板：** 接连串联太多阶段的持续预训练会带来渐进式可塑性丧失（`plasticity-loss-in-extended-pretraining`）。跨阶段务必持续监控梯度范数与有效特征秩。\n- **评测盲区：** 只盯着*新*领域的验证损失永远会偏爱 `0%` 回放和高学习率——这会让灾难性遗忘直到上线才暴露！务必全程同时记录双路验证曲线（**旧/通用 BPB** + **新领域 BPB**）。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| `replay_frac`（`r`） | `0.05`（轻度偏移）至 `0.20 - 0.30`（剧烈偏移） | 高 | 对抗灾难性遗忘的最大单一杠杆 |\n| `lr_cpt_max` | 原始峰值学习率的 `0.3× - 1.0×`（仅权重恢复或轻度偏移时取偏低值） | 高 | 依据旧+新双路验证曲线联合调优 |\n| `warmup_steps` | CPT 总步数的 `1 - 5%`（Adam 状态重置时需更长） | 高 | 缓冲初期分布偏移带来的梯度尖峰 |\n| 起始检查点 | 若可用，优先选冷却前 WSD 检查点 | 中 | 比最终衰减权重保留更好的可塑性 |\n| 退火收尾 | 平滑衰减至 `0` 或 `0.1 × lr_cpt_max` | 中 | 实现干净收敛，避免后期震荡 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 从第 0 步起同时追踪**两条**独立验证损失：`val_loss_general`（原始/替代通用分布）与 `val_loss_target`（新领域）。\n- 在第 `10, 50, 100` 步（重热期间）确认 `val_loss_general` 仅轻微上扬随后企稳回落，同时 `val_loss_target` 单调下降；如果 `val_loss_general` 出现剧烈飙升，说明 `lr_cpt_max` 过高、`warmup_steps` 过短或 `replay_frac` 过低。\n- 在实际拼装好的 dataloader 输出中核验精确的单批次实际回放比例（`n_replay / n_total`）。\n\n## 何时不要使用（When NOT to Use）\n\n- 预算极小（`< 100M` Token）的纯指令/对话格式适配——请使用标准 SFT/LoRA，而非全套持续预训练重热/重衰减。\n- 全新架构或完全不兼容的分词器，在未先执行嵌入迁移（`cross-tokenizer-embedding-transfer`）或评估从零重训成本之前不宜直接套用。\n"
+}

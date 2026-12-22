@@ -1,0 +1,25 @@
+{
+  "source_sha": "964dd8ea88615d6e",
+  "name": "训练中期检查点分支与冷却退火 A/B 评测协议（Mid-Run Checkpoint Branching & Cooldown A/B Eval）",
+  "summary": "从运行中的前沿预训练任务共享的中期或退火前检查点分叉出多条并行的短冷却分支（在 50B–200B token 内衰减学习率，如 OLMo 2 Dolmino 与 Llama 3），从而无需从第 0 步重训即可在真实目标规模上对后期数据策展、重采样配比或优化微调进行 A/B 测试。",
+  "ai_guide": {
+    "tldr": "不用每次换数据配比都从零重训万亿 token，而是从正在跑的主干模型（尤其是 WSD 恒定学习率平台期）分出几条“短冲刺冷却支线”，只花 1%–3% 的算力就能在真实大模型尺寸上赛马选出最佳配方。",
+    "pain_point": "用 500M 小代理模型测数学和代码配方时，小模型基本在瞎蒙；可如果为了测 5 种新数据配比就把 70B 或 405B 模型从头重训 5 遍，动辄烧掉几千万美元。中期分支退火就像炖好一大锅通用高汤后，舀出几小碗分别加不同秘制调料收汁试味，既在真实大锅底料上测试，又省下 97% 的成本。",
+    "when_to_care": "当你运行 7B–405B+ 级别预训练并采用 WSD 调度，需要科学筛选后期高质量退火数据（如数学/代码合成数据比例、清洗阈值或学习率衰减曲线）时，这是 OLMo 2 和 Llama 3 验证过的工业级标准工作流。"
+  },
+  "observations": [
+    {
+      "source_label": "2 OLMo 2 Furious (AI2, 2025)",
+      "metric": "downstream_eval_signal_and_ablation_cost",
+      "delta": "利用从共享主干检查点分叉出的 50B-token 短微退火（microannealing）分支，直接在 7B–13B 目标规模上快速筛选 Dolmino 高质量数据配比、数学/代码比例及优化器微调，再投入完整的多万亿 token 冷却阶段",
+      "notes": "同时支持对胜出的多个冷却检查点执行权重融合（Model Soup / checkpoint-averaging-wsm），以获取额外收益。"
+    },
+    {
+      "source_label": "The Llama 3 Herd of Models (Meta, 2024)",
+      "metric": "annealing_data_mix_selection",
+      "delta": "通过从在线预训练检查点分叉出小规模高质量混合退火分支来评估候选数据源与上采样比例，可靠地预测了 405B 规模下的下游收益",
+      "notes": "在小型代理模型（<1B）于推理/数学/代码基准上仍停滞在随机猜测水平的场景下尤为关键。"
+    }
+  ],
+  "body": "## 问题与动机\n\n缩放阶梯中的小型代理模型（`<1B` 参数，`bpb-and-scaling-ladder-evals`）对**后期涌现能力**——如多步数学、代码合成、长上下文检索以及微妙的格式变化——臭名昭著地“失明”，因为代理模型在这些任务上几乎停留在随机猜测水平！然而，为了测试每一种新数据配比、过滤阈值或退火调度而把 7B–405B 模型从第 `0` 步重跑一遍，动辄耗费数百万美元。\n\n**训练中期检查点分支（微退火 / Microanneals）**仅需完整训练 **1%–3% 的成本**，即可解锁*真实目标规模、状态严格对齐的 A/B 实验*。\n\n## 机制与洁净室架构\n\n1. **维护一条活着的 WSD 主干（`wsd-schedule`）：** 让主模型在平坦恒定的峰值学习率平台上持续训练（或对健康的余弦中期检查点做快照）。\n2. **分叉出 `K` 条完全一致的状态对齐分支：** 在 token 计数 `T_0` 处，从完全相同的共享主干检查点 `(model, optimizer, ema, rng_seed)` 启动 `K` 个短并行任务，每条分支**只改变恰好一个假设变量**（例如：对照组配比 vs `+20%` 数学合成数据 vs 新网页质量过滤器 vs `eps` 调整 vs 学习率衰减形状）。\n3. **快速冷却（退火）：** 在较短的视界 `ΔT` 内急剧衰减学习率（线性衰减或余弦衰减至零；7B–13B 规模通常取 `10B–100B` token，70B–405B+ 规模取 `40B–200B` token）。衰减学习率会立刻压低梯度噪声，让下游基准清晰拉开各分支胜负！\n4. **必须包含精确的对照组分支（Control Branch）：** 绝不要拿分支 A 去和*未衰减*的主干检查点对比——必须**严格**与使用基线数据配比、跑过相同 `ΔT` token 预算的衰减对照组分支进行对比！\n5. **双重检验决策闸门：** 对每条分支**同时**在目标下游套件（OLMES/CORE/数学/代码）*以及*留出集 `domain-stratified-perplexity-paloma` 上打分，确保在数学上胜出的数据配比没有暗中破坏通用网页/多语言拟合。（额外福利：排名前列的分支还可以通过 `checkpoint-averaging-wsm` 做权重平均融合！）\n\n```python\nfrom dataclasses import dataclass\n\n@dataclass\nclass BranchSpec:\n    name: str\n    data_mix: dict\n    decay_tokens: int = 50_000_000_000\n    lr_decay_shape: str = \"linear\"  # \"linear\", \"cosine\", \"sqrt\"\n\ndef make_branch_lr_fn(peak_lr: float, branch_steps: int, shape: str = \"linear\"):\n    \"\"\"Cooldown LR schedule starting from shared WSD trunk peak_lr.\"\"\"\n    def lr_at(branch_step: int) -> float:\n        p = min(1.0, max(0.0, branch_step / max(1, branch_steps)))\n        if shape == \"linear\":\n            return peak_lr * (1.0 - p)\n        elif shape == \"cosine\":\n            import math\n            return peak_lr * 0.5 * (1.0 + math.cos(math.pi * p))\n        elif shape == \"sqrt\":\n            return peak_lr * (1.0 - p ** 0.5)\n        raise ValueError(f\"Unknown shape: {shape}\")\n    return lr_at\n\n# Always launch Control first with identical RNG, trunk step T_0, and decay_tokens!\n```\n\n## 实战踩坑与代码/论文差异\n\n- **余弦主干耦合问题：** 从正在做*余弦*衰减的主干分叉虽然也能跑，*但*在 30% 进度和 80% 进度分叉的分支起点学习率和优化器状态截然不同——导致跨周实验对比噪声极大。**WSD 恒定峰值学习率平台**能提供跨时间干净得多的对等可比性！\n- **分支泛化回主干的谬误：** 在 50B-token *冷却*分支中胜出的策略（例如大幅上采样教科书/问答数据）如果直接混进从第 0 步开始的整个 10T-token *主干预训练*语料中，往往会**损害泛化或导致过拟合**！从第 0 步生效的改动仍需在小规模缩放阶梯上单独验证。\n- **多重检验评测过拟合：** 一口气扫 30 条数据配比分支并挑出在 MMLU/GSM8K/HumanEval 上得分最高的那条，会悄无声息地过拟合基准噪声（1K 题评测的标准误就高达约 `1%–1.5%`！）。务必保留一套**不可见的留出基准套件**（选分支过程中绝不偷看）来复核最终胜出者。\n- **分叉时漏掉优化器状态：** 仅加载 `model.pt` 而丢掉 AdamW 的 `m, v` 动量矩，会在冷却前 2B–5B token 内立刻引发瞬态损失尖峰，彻底搅乱短分支对比！务必干净地克隆完整优化器状态（`load_state_dict`），*只*重置学习率调度器与数据加载器混合游标。\n- **共享随机批次顺序 vs 独立打乱：** 在各分支间使用完全相同的数据顺序 RNG 种子，可以在小 `ΔT` 运行中大幅压缩方差，使细微的 `0.005 BPB` 差异在统计上清晰可分！\n\n## 旋钮与超参数\n\n| 旋钮 | 典型范围 | 效果与调参规则 |\n|---|---|---|\n| `cooldown_tokens`（`ΔT`） | `50B – 200B`（前沿）/ `2B – 10B`（1B–3B） | 经验法则：约占总预训练 token 的 `2%–10%` 即可获得清晰的排序相关性。 |\n| `decay_shape` | `linear` / `sqrt` / `cosine` | 在急剧冷却的最终损失上，`linear` 或 `1 - sqrt(p)`（WSD）往往胜过 cosine。 |\n| `fork_point`（`T_0`） | 主训练进度的 `>= 50%` | 较晚分叉能捕捉更丰富的涌现推理；较早分叉适合捕捉基础表征效应。 |\n| `eval_seeds` / `n_items` | 高信号连续 BPB + OLMES | 优先结合低方差的对数似然/BPB 指标与高噪声的生成式 pass@1 分数。 |\n| `max_branches_before_holdout` | 每轮 `<= 10` 条 | 限制对公开基准的贪心选择偏差。 |\n\n## 100 步冒烟测试\n\n1. 在第 `T_0` 步从同一检查点分叉两条配置和 RNG 种子完全相同的分支（`control` 与 `clone_check`）。\n2. 跑 100 步冷却，断言两条分支的**损失、梯度范数、学习率轨迹与评测 BPB 严格逐位一致**（证明优化器克隆干净、无主干状态泄漏且学习率重置准确！）。\n3. 确认数据加载器混合器干净地从*新*分支配比的偏移量 `0` 启动，且不与主干分片游标发生冲突（`stateful-dataloader-resumption-bugs`）。\n\n## 何时不要使用\n\n- 绝**不要**用短冷却分支去评判需要从第 `0` 步适应的**架构**改动（不同归一化层、注意力变体或分词器替换）。\n- 绝**不要**轻信单条 5B-token 分支在高噪声生成评测上的胜出（`GSM8K` 0-shot 准确率 `< 1.5%` 的差异往往纯属噪声）——务必搭配低方差的 BPB/Paloma 指标综合研判。"
+}

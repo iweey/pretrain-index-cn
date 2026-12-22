@@ -1,0 +1,25 @@
+{
+  "source_sha": "8a7e5b96043b4ede",
+  "name": "混合精度训练演进谱系（FP16 动态 Loss 缩放 → BF16 + FP32 主权重 → BF16 随机舍入）",
+  "summary": "梳理混合精度预训练如何从 FP16 动态 Loss 缩放（2017）演进到 BF16 Tensor Core 计算搭配 FP32 主权重（2019–2024 默认方案），并阐明随机舍入如何彻底免除 FP32 主权重的显存开销。",
+  "ai_guide": {
+    "tldr": "BF16 虽然像 FP32 一样不容易溢出，但刻度太粗、训练后期微小的权重更新会被四舍五入吞掉；要么留一份 FP32“底稿”（主权重），要么在写回 BF16 时用“随机舍入”掷骰子进位，防止模型悄悄学不动。",
+    "pain_point": "BF16 只有 7 位小数尾数，相邻两个可表示数字之间隔了约 0.78%！到了训练中后期学习率降下来后，每次优化器更新只把权重挪动万分之一，如果直接用普通的“四舍五入”存回 BF16，99% 的更新都会被直接抹回原值，导致 Loss 莫名其妙卡死不动。就像一把最小刻度只有 1 厘米的尺子，你每次把木块往前推 1 毫米，读数永远还是原地不动。解决办法只有两个：要么在优化器里额外保存一把高精度毫米尺（FP32 主权重，多占 4 字节/参数），要么每次推 1 毫米时有 10% 的概率直接进位 1 厘米、90% 留原地（随机舍入），长期期望完全精准，还省掉一整份主权重显存！",
+    "when_to_care": "这是所有现代 GPU 混合精度训练的必修底层知识：常规 1B–1T 预训练默认使用“BF16 计算 + FP32 主权重”；而在极度吃显存的单卡或刷榜（如 modded-nanogpt）场景想省掉 FP32 主权重时，必须加上随机舍入（stochastic rounding），千万别用普通纯 BF16 硬训。"
+  },
+  "observations": [
+    {
+      "source_label": "Mixed Precision Training（Micikevicius 等，NVIDIA/百度，ICLR 2018）",
+      "metric": "吞吐量与收敛性（throughput_and_convergence）",
+      "delta": "通过保留 FP32 主权重并按 2^k 动态缩放 Loss 使微小梯度留在 FP16 狭窄的 5 位指数范围内，在零精度损失下释放了 2×–3× 的 Volta Tensor Core 加速",
+      "notes": "FP16 最大值仅为 65,504，次正规数下限约 6e-8，导致大型 LLM 训练长期极易遭遇溢出/下溢尖峰。"
+    },
+    {
+      "source_label": "Revisiting BFloat16 Training（Zamirai 等，Microsoft）",
+      "metric": "无 FP32 主权重时的精度（accuracy_without_fp32_master）",
+      "delta": "证明朴素纯 BF16 就近舍入在 lr * update < 0.5 * BF16_ULP（~3.9e-3 * |w|）时会彻底停滞，而对 BF16 权重更新引入无偏随机舍入可恢复完整的 FP32 主权重精度并节省 4 字节/参数",
+      "notes": "解释了为什么既无 FP32 主权重又无随机舍入的纯 BF16 训练会在学习率衰减后悄然陷入中期停滞！"
+    }
+  ],
+  "body": "## 机制\n\nBF16（`1 位符号，8 位指数，7 位尾数`）拥有与 FP32 完全相同的 `1e-38` 至 `3e+38` 动态范围，彻底终结了 FP16 脆弱的 Loss 缩放防溢出拉锯战——**但它的 7 位尾数分辨率非常粗糙（`1 ULP ≈ |w|` 的 `0.78%`）！**\n\n因为单步优化器通常仅将权重移动 `||Δw|| / ||w|| ≈ 1e-4` 至 `1e-3`（**小于半个 BF16 ULP，即 `~3.9e-3`**！），使用标准就近舍入（round-to-nearest）执行 `w_bf16 = bf16(w_bf16 - lr * update)` 会把**后期几乎 100% 的更新全部直接舍入回原来的 `w_bf16`**，引发静默的**后期训练冻结**！\n\n恰有且仅有两条有效解法：\n1. **FP32 主权重（通用安全默认方案）：** 在优化器中维护一份 FP32 权重副本（`4 字节/参数`），在 FP32 中应用更新，再向下转型为 BF16 执行前向/反向 GEMM。\n2. **纯 BF16 + 随机舍入（省显存替代方案）：** *仅*以 BF16 存储权重（省下 4 字节/参数），先算 `w_new_fp32 = w.float() - lr * update.float()`，再将 `w_new_fp32` **随机舍入（stochastic rounding）**回 BF16（截断前向被丢弃的低 16 位尾数加上 16 位均匀随机比特！）。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef fp32_to_bf16_stochastic(x_fp32: torch.Tensor) -> torch.Tensor:\n    # Fast bitwise unbiased stochastic rounding from IEEE-754 FP32 -> BF16\n    bits = x_fp32.view(torch.int32)\n    rand_16 = torch.randint(0, 1 << 16, bits.shape, device=bits.device, dtype=torch.int32)\n    # Add random 16-bit noise to the lower 16 mantissa bits, then truncate to upper 16 bits (BF16)\n    rounded = (bits + rand_16) & ~0xFFFF\n    return rounded.view(torch.float32).to(torch.bfloat16)\n```\n\n## 超参数旋钮与安全默认值\n\n- **`1B–1T` 训练默认配置：** 除非 HBM 严重捉襟见肘，否则请使用 **BF16 计算 + FP32 主权重 + FP32 梯度归约**（`zero-fsdp-sharding` 设 `reduce_dtype=fp32`）。\n- **使用纯 BF16 权重时**（例如 `modded-nanogpt` 或显存极紧的单卡任务）：**绝不要**使用普通就近舍入——务必在优化器步中调用 `fp32_to_bf16_stochastic`！\n\n## 100 步冒烟测试\n\n- 在 `lr = 1e-5`（模拟后期冷却阶段）下记录单次优化器更新后数值真正发生变化的权重比例：采用 FP32 主权重或 BF16 随机舍入时，更新持续平滑拉低 Loss；而有缺陷的纯 BF16 就近舍入则会有 `>95%` 的权重冻结在 `Δw == 0`！\n\n## 权衡、失效模式与规模行为\n\n- 历史注记：FP16 + 动态 Loss 缩放（`GradScaler`）在 Ampere/Hopper/Blackwell（BF16/FP8/FP4）架构上已基本退出历史舞台，仅在缺乏原生 BF16 Tensor Core 的老旧 Turing/Volta（`V100`、`T4`）GPU 上仍有意义。\n"
+}

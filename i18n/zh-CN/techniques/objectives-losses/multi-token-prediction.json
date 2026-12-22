@@ -1,0 +1,25 @@
+{
+  "source_sha": "6b3bdac407b70d21",
+  "name": "多 Token 预测预训练目标（Multi-Token Prediction, MTP）",
+  "summary": "将下一 Token 交叉熵拓展为联合预测未来多个 Token（通过并行预测头或 DeepSeek-V3 的顺序因果 MTP 模块），加密训练监督信号、显著提升大规模代码与推理基准表现，并在推理期顺带收获内置的投机采样草稿头。",
+  "ai_guide": {
+    "tldr": "不再每次只让模型猜“下一个词”，而是逼它“看一步、想两到四步”，既能让大模型提前学会长远规划，还能在推理时当免费的“草稿头”给吐字提速。",
+    "pain_point": "传统预训练就像下象棋只看下一步，模型容易过度沉迷局部词组衔接而缺乏整体规划；推理时又只能一个字一个字慢吞吞往外蹦。MTP（尤其是 DeepSeek-V3 的顺序因果链设计）让主干网络在预测第 `t+1` 个词的同时，顺手串行预测 `t+2`（甚至 `t+3, t+4`）。训练时多出来的梯度能倒逼隐状态提前规划后续逻辑，推理时还能把 MTP 模块直接当成命中率高达 85%~90% 的自投机解码草稿头，一鱼两吃！",
+    "when_to_care": "在 **7B+（或 15B+ MoE）中大规模预训练**中强烈推荐，几乎已是 2025–2026 前沿大模型的标配；但要注意经典的“尺度反转”陷阱——在 300M–1.3B 极小代理模型上测试 4-token MTP 可能持平甚至掉点，千万别因此误杀它。"
+  },
+  "observations": [
+    {
+      "source_label": "Better & Faster LLMs via Multi-token Prediction (Gloeckle et al., Meta)",
+      "metric": "代码与下游扩展表现（coding_and_downstream_scaling）",
+      "delta": "在 300M–1.3B 规模持平或略负，在 7B–13B 强力反转为正收益（4-token 预测在 HumanEval/MBPP 上提升 +12–17%），并附带最高 3x 的自投机解码加速",
+      "notes": "经典的尺度反转（scale-inversion）案例：小规模代理实验可能会错误地否决 MTP，尽管它在 >=7B 时取得决定性胜利。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告（Sequential MTP）",
+      "metric": "下游基准与投机采纳率（downstream_benchmarks_and_speculative_acceptance）",
+      "delta": "深度为 1 的顺序 MTP 在 15.7B 和 228.7B 对照消融中全面提升了 MMLU、GSM8K、MATH 和 HumanEval；推理期第 2 个 Token 的投机采纳率高达约 85%–90%",
+      "notes": "用共享主嵌入层与 lm_head 的顺序因果链取代 Gloeckle 的独立并行头，将显存开销保持在很低水平。"
+    }
+  ],
+  "body": "## 机制\n\n标准自回归预训练仅针对 `t + 1` 提供监督信号，容易让模型过度聚焦于局部的词到词衔接。**多 Token 预测（Multi-Token Prediction, MTP）** 训练共享主干网络同时预测 `t + 1, ..., t + D`：\n- **并行 MTP（Gloeckle et al. 2024）：** 在最终隐藏状态 `h_t` 后挂载 `D` 个独立投影头，并按头依次顺序执行前向与反向以节省显存，避免同时物化 `D` 份词表级 logits 张量。\n- **顺序因果 MTP（DeepSeek-V3）：** 在每个深度 `k` 保留严格的因果链——通过 `RMSNorm -> Linear(2d -> d) -> 1 Transformer Block -> shared lm_head` 将上一深度的隐藏状态 `h_t^(k-1)` 与真实偏移 Token 的嵌入 `Emb(t + k)` 融合。训练时总损失为 `L_total = L_main + (lambda / D) * sum_k L_MTP^k`。推理时 MTP 模块既可直接丢弃（零开销），也可保留作为超高采纳率的投机采样草稿头！\n\n## 极简干净参考伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass SequentialMTPModule(nn.Module):\n    def __init__(self, d_model: int, transformer_block: nn.Module):\n        super().__init__()\n        self.norm_h = nn.RMSNorm(d_model)\n        self.norm_e = nn.RMSNorm(d_model)\n        self.proj = nn.Linear(2 * d_model, d_model, bias=False)\n        self.block = transformer_block\n\n    def forward(self, h_prev: torch.Tensor, next_token_emb: torch.Tensor, shared_lm_head: nn.Module):\n        # h_prev: [B, S-1, d], next_token_emb: Emb(tokens[:, 1:]) [B, S-1, d]\n        fused = self.proj(torch.cat([self.norm_h(h_prev), self.norm_e(next_token_emb)], dim=-1))\n        h_mtp = self.block(fused)\n        return shared_lm_head(h_mtp), h_mtp\n```\n\n## 超参数旋钮与安全默认值\n\n- **预测深度 `D`：** `D = 1` 个额外未来 Token（同时预测 `t+1` 和 `t+2`）就能以极小的额外 FLOPs 吃下 DeepSeek-V3 大部分的训练与投机解码红利；`D = 4`（Gloeckle）则在代码生成任务上表现尤为突出。\n- **损失权重 `lambda`（DeepSeek-V3 调度策略）：** 前约 10T Token 设为 `lambda = 0.3`，最后约 4.8T Token 降至 `lambda = 0.1`，让最终阶段的优化优先收敛到精确的下一 Token 似然。\n\n## 100 步冒烟测试\n\n- 严格核查**目标对齐精度**（`h_prev[:, :-1]` + `Emb(x[:, 1:-1])` 预测 `x[:, 2:]`——哪怕错位 1 步发生泄漏，都会让 MTP Loss 瞬间坍缩到 `< 0.1`！）。健康的深度 1 MTP Loss 初始值略高于主 CE Loss，并随之平稳下降。\n\n## 权衡、失效模式与规模行为\n\n- **教科书级尺度反转警示：** 在 Gloeckle 等人的实验中，`300M–1.3B` 模型使用 4-token MTP 时表现*更差*或持平，因为小主干缺乏同时编码多步未来的容量；收益通常在 `>= 7B`（或 `>= 15B` MoE）左右才会稳定涌现。\n- 训练时每增加 1 层 MTP 深度，大约额外增加 `~1` 个 Transformer Block 加 `1` 次词表交叉熵计算（`D = 1` 通常带来约 `3–8%` 的训练 FLOPs 开销）。"
+}

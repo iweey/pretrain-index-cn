@@ -1,0 +1,25 @@
+{
+  "source_sha": "e09a98c34c569c45",
+  "name": "零气泡流水线并行与双向 DualPipe / DualPipeV（Zero-Bubble PP & DualPipe）",
+  "summary": "将反向传播拆分为输入梯度（B）与权重梯度（W）两个独立阶段（Zero-Bubble），并从流水线两端双向送入微批次（DualPipe / DualPipeV），从而彻底消除流水线空闲气泡并实现 MoE All-to-All 通信的完全重叠。",
+  "ai_guide": {
+    "tldr": "把反向传播拆成“急着给上游传的输入梯度 B”和“不着急算的权重梯度 W”，把 W 见缝插针填进显卡发呆的空档，再从流水线两头对开双向发车（DualPipe），把 MoE 跨卡通信也彻底藏起来。",
+    "pain_point": "传统 1F1B 流水线把反向传播当成一块不可分割的大砖头，开头和结尾总有大段空闲“气泡”浪费算力，而且在 MoE 训练中还要停下来等 All-to-All 通信。Zero-Bubble 就像聪明的大厨：反向算到激活梯度 B 时立刻传给上一道工序（不耽误别人），而算自己锅里的权重梯度 W 可以先攒着，等流水线空档时再插空干完；DeepSeek-V3 的 DualPipe 更是从流水线两头同时双向送菜，每张卡在同一个时间格里一边做 A 批的计算、一边传 B 批的通信，几乎把气泡和通信延迟同时清零。",
+    "when_to_care": "当你训练 30B–100B+ 甚至类似 DeepSeek-V3（671B）的多节点超大模型（尤其是重度依赖跨节点 All-to-All 通信的稀疏 MoE 模型）时，Zero-Bubble 与 DualPipeV 是把流水线效率榨干到极限的顶级方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Zero Bubble Pipeline Parallelism（Qi et al., Sea AI Lab, ICLR 2024）",
+      "metric": "吞吐量与气泡占比（throughput_and_bubble_ratio）",
+      "delta": "在同步训练语义下将流水线气泡占比压至接近 0%（在相同激活显存下，1.5B–28.3B 模型在多达 32 张 A100 上吞吐量比 1F1B 提升 23%–31%）",
+      "notes": "将反向传播解耦为 B（dL/dx，位于关键路径）与 W（dL/dW，可调度进空闲气泡槽），并将全局梯度范数/NaN 同步屏障后置为带回滚机制的步后校验。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告（DualPipe）",
+      "metric": "流水线气泡与通信重叠（pipeline_bubble_and_comm_overlap）",
+      "delta": "在 2,048 张 H800 上以 PP=16、EP=64 训练 671B MoE（14.8T tokens）时，将流水线气泡降至 (PP/2 - 1)(F&B + B - 3W)，同时在双向 F+B 块内隐藏了近 100% 的跨节点 64 路 MoE All-to-All 分发/聚合延迟",
+      "notes": "DualPipe 会在每个 PP rank 上存储 2× 模型参数；Sea AI Lab 后续提出的对折 V 型调度（DualPipeV，已合入 deepseek-ai/DualPipe）以仅 1× 参数存储恢复了同等重叠效果。"
+    }
+  ],
+  "body": "## 核心机制\n\n经典的 1F1B 流水线并行将整个反向传播 `B+W` 视为不可分割的原子块，导致每一步的开头和末尾必然残留 `(PP - 1)` 个空闲气泡槽。\n\n1. **零气泡（Zero-Bubble，B/W 拆分）：** 计算输入梯度 `B = dL/dX` 必须立刻完成以解除上游阶段的阻塞，而权重梯度 `W = dL/dW` 只需要在本地优化器更新前算完即可。将 `B` 与 `W` 拆开，调度器就能把 `W` 见缝插针地塞进每一个空闲的流水线气泡里！\n2. **DualPipe（双向 MoE 重叠）：** 同时从阶段 `0 -> PP-1` 和 `PP-1 -> 0` 两个方向馈入两路镜像微批次流。在每一个稳态单元中，每张 GPU 执行一对配对的 `(Forward_chunk, Backward_chunk)`，其中一个微批次的注意力/MLP 计算正好与另一个微批次的 `All-to-All` MoE 分发/聚合及 P2P 传输完全重叠！\n3. **DualPipeV（“对折” V 型调度，Cut-in-Half）：** 将 DualPipe 的对称两半折叠成 V 形虚拟阶段映射，在保留双向重叠能力的同时，彻底消除了 DualPipe 的 `2×` 参数显存开销。\n\n## 极简洁净室伪代码\n\n```python\n# Key primitive enabling Zero-Bubble / DualPipe: deferring Wgrad (dL/dW) execution\nclass DeferredWGradLinear(torch.autograd.Function):\n    @staticmethod\n    def backward(ctx, grad_out):\n        x, w = ctx.saved_tensors\n        grad_x = grad_out @ w  # B: run immediately to unblock upstream PP stage\n        # Queue W = grad_out.T @ x into a FIFO queue executed later inside pipeline bubbles\n        ctx.wgrad_queue.append(lambda: w.main_grad.add_(grad_out.reshape(-1, grad_out.size(-1)).T @ x.reshape(-1, x.size(-1))))\n        return grad_x, None\n```\n\n## 超参数旋钮与安全默认值\n\n- **微批次数 `M`：** 必须满足 `M >= 2 * PP`（DualPipe 要求 `M >= 2 * PP` 且为偶数），才能使稳态流水线保持满载。\n- **激活显存预算：** 由于 `W` 被推迟执行，输入激活 `x` 需要在显存中多存活一小段时间直至队列里的 `W` 执行完毕；应配合 `selective-activation-checkpointing` 来封顶峰值 HBM。\n\n## 100 步冒烟测试\n\n- 在启动多节点训练前，先在一个 4 层玩具模型上验证 `PP=1` 与 `PP=4` DualPipe/ZB 之间严格按位一致（或 FP32 下 `<1e-4`）的梯度等价性，并检查 Chrome 追踪图（`torch.profiler`），确认 NCCL `All-to-All` 流与计算 GEMM 的重叠率超过 `>85%`。\n\n## 权衡、失效模式与规模表现\n\n- **仅在 `~30B–100B+` 以上或多节点 MoE 才值得引入其复杂度：** 对于 `~16B` 以下的稠密模型，在 1–8 个节点内使用 FSDP2 + TP 要简单得多且速度相当。\n- **架构耦合限制：** 跨层长距离跳跃连接（如跨阶段的朴素 `value-residual-learning` `V_1 -> V_L` 或 U-Net skip connection）会破坏 PP 阶段局部性并增加额外 P2P 流量，除非将其约束在单个阶段内部。"
+}

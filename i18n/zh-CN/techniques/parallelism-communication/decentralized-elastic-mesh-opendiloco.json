@@ -1,0 +1,31 @@
+{
+  "source_sha": "351722339a63b78c",
+  "name": "去中心化弹性网格与无许可异构训练（OpenDiLoCo / INTELLECT-1 & 2）",
+  "summary": "通过动态 ElasticDeviceMesh 进程组重建、岛内 FSDP2 加跨岛 DiLoCo 的混合编排（OpenDiLoCo、INTELLECT-1），以及面向不可信异步节点的树状权重广播（SHARDCAST）与计算验证（TOPLOC，INTELLECT-2），将低通信训练落地到跨大洲、异构且节点频繁上下线的 GPU 孤岛环境中。",
+  "ai_guide": {
+    "tldr": "一套让分布在世界各地、随时可能掉线甚至互不信任的零散显卡群，也能通过普通公网联手训出百亿级大模型的分布式容错系统。",
+    "pain_point": "传统分布式训练（NCCL）非常脆弱：哪怕跨越不同机房的一张卡断网，整个任务就立刻崩溃，而且机器快慢不一或藏在防火墙后面根本连不上。OpenDiLoCo/INTELLECT 就像全球开源软件协作——各个城市的小团队（算力岛）先在本地高速闭门开发几百步，每隔一段时间把改动的补丁（伪梯度）压缩发到公网合并；中途有人掉线就自动剔除继续推进，发给不信任的志愿者时还要附上“防作弊指纹”（TOPLOC）验明真身。",
+    "when_to_care": "当你没有单一的巨型 InfiniBand 数据中心，而是想把分布在不同云厂商、不同大洲、甚至社区贡献的零散显卡（且容许机器随时抢占或离线）聚合起来预训练或做强化学习时，这套架构是关键参考。"
+  },
+  "observations": [
+    {
+      "source_label": "OpenDiLoCo（Jaghouar et al., Prime Intellect, 2024）",
+      "metric": "广域网带宽利用率（wan_bandwidth_utilization）",
+      "delta": "使用开源 Hivemind/PyTorch FSDP 编排与周期性外层 Nesterov 动量同步，在全球分布式节点上复现了 DiLoCo 的收敛效果",
+      "notes": "展示了相比同步 DDP 跨数据中心带宽需求大幅降低，同时能够容忍工作节点的动态上下线（churn）。"
+    },
+    {
+      "source_label": "INTELLECT-1 技术报告（Prime Intellect, 2024）",
+      "metric": "跨广域网算力利用率（compute_utilization_across_wan）",
+      "delta": "首个在公共互联网链路上预训练完成的 10B 级去中心化大模型（横跨 3 大洲 / 30 个国家，训练 1T tokens），借助 ElasticDeviceMesh 和 INT8/FP16 压缩外层伪梯度实现了 >83%–96% 的算力利用率（视算力岛连接质量而定）",
+      "notes": "将岛内高速 FSDP2 与具备容错能力的跨岛 DiLoCo 外层同步轮次相结合。"
+    },
+    {
+      "source_label": "INTELLECT-2（Prime Intellect, 2025）",
+      "metric": "去中心化异步弹性（decentralized_async_resilience）",
+      "delta": "引入 SHARDCAST HTTP 树状广播与 TOPLOC 局部敏感哈希（LSH）激活证明验证，支持在不可信的无许可贡献者之上运行异步更新",
+      "notes": "展示了无需全量重算即可验证远程计算的实用系统级基础设施。"
+    }
+  ],
+  "body": "## 问题与动机\n\n尽管算法层面的 `diloco-and-low-comm-training` 证明了在外层 Nesterov 动量同步之间执行 `H = 100–500` 步本地内层更新可将通信量降低两个数量级，但真实的多区域或无许可（permissionless）训练环境会立刻击穿标准 `torch.distributed` 的所有假设：\n- 只要丢一个包或有一个贡献者节点被抢占，整个 NCCL `ProcessGroup` 就会直接崩掉。\n- 异构算力岛（例如欧洲的 8×H100 与美国的 64×A100）跑完 `H` 步的耗时天差地别。\n- 位于 NAT/防火墙后的无许可贡献者无法加入扁平的 RDMA 集合通信——而且可能发回损坏或伪造的更新。\n\n**OpenDiLoCo / INTELLECT-1 & 2** 正是补齐了弹性分布式系统层，使低通信训练能够在真实的广域网（WAN）抖动与节点流失中稳定存活。\n\n## 核心机制与洁净室架构\n\n整个系统栈将训练划分为**两个层级域**：\n\n1. **岛内（Intra-Island，高速同步）：** 每个物理连续的集群或云区域组成一个标准高带宽算力岛，通过 NCCL/NVLink 运行 `FSDP2` 或 `DDP`。\n2. **跨岛（Inter-Island，弹性且容忍 WAN）：**\n   - **动态 `ElasticDeviceMesh`：** 通过容错协调器或 DHT 追踪存活的算力岛成员。在每次外层同步轮次之前，剔除失效岛，存活岛在不重启内层进程的前提下干净地重建外层 Gloo/TCP/自定义环形通信组。\n   - **伪梯度压缩与外层同步：** 每个算力岛计算 `Δ_k = θ_sync - θ_local`，对 `Δ_k` 进行量化/压缩（例如 INT8/FP16 或 top-k/DCT），在存活岛之间执行外层 `All-Reduce`（可选排除超时的掉队者），然后执行一步外层 Nesterov SGD 优化器更新。\n   - **树状权重广播（`SHARDCAST`）：** 面向大规模异步或 RL 训练（`INTELLECT-2`），将权重切分为分片并通过 HTTP 中继树分发，避免单个主节点在广播 32B–100B+ checkpoint 时被打满出站带宽。\n   - **不可信推理/采样验证（`TOPLOC`）：** 为采样 token 附加轻量级的局部敏感哈希（LSH）激活指纹，让验证节点无需完整重跑任务就能低成本抓出被静默篡改或偷降精度的作弊更新。\n\n```python\nclass ElasticDiLoCoCoordinator:\n    \"\"\"Conceptual outer-round loop with dynamic island eviction & outer Nesterov sync.\"\"\"\n    def __init__(self, inner_steps: int, outer_lr: float, outer_momentum: float, timeout_s: float):\n        self.inner_steps = inner_steps\n        self.outer_lr = outer_lr\n        self.outer_momentum = outer_momentum\n        self.timeout_s = timeout_s\n\n    def outer_sync_round(self, local_model, sync_weights, outer_buf, mesh):\n        # 1. Compute pseudo-gradient delta on each healthy island\n        deltas = {n: (sync_weights[n] - p.detach()).to(torch.float16) for n, p in local_model.named_parameters()}\n\n        # 2. Rebuild elastic outer group dropping dead/timed-out islands\n        alive_group = mesh.evict_dead_and_rebuild(timeout=self.timeout_s)\n        if alive_group.size() < mesh.min_quorum:\n            raise RuntimeError(\"Quorum lost; hold checkpoint and wait for rejoin\")\n\n        # 3. Reduce pseudo-gradients across surviving islands & apply outer Nesterov SGD\n        for name, p in local_model.named_parameters():\n            avg_delta = mesh.all_reduce_mean(deltas[name], group=alive_group).float()\n            # Outer Nesterov update\n            outer_buf[name].mul_(self.outer_momentum).add_(avg_delta)\n            step = avg_delta + self.outer_momentum * outer_buf[name]\n            sync_weights[name].sub_(self.outer_lr * step)\n            p.data.copy_(sync_weights[name].to(p.dtype))\n```\n\n## 工程踩坑与代码/论文差异\n\n- **节点抖动时的数据分片归属：** 当某个算力岛在一轮中途消费了 200M tokens 后宕机时，朴素的协调器要么直接丢弃这些数据，要么在节点重连时重复分配。必须给确定性分片 ID 绑定显式的租约 TTL，并仅在算力岛实际参与外层归约时才提交哈希确认。\n- **NAT / 防火墙不对称性：** 在公网 IP 上裸跑 NCCL 遇到企业或云 NAT 会静默失败。真实的 WAN 部署通常依赖 TCP/QUIC/HTTP 中继、WireGuard 覆盖网络或基于拉取的分块 HTTP 服务（`SHARDCAST`）。\n- **陈旧新加入节点（Stale Joining Peers）：** 如果刚加入的算力岛加载了一个落后 `k` 轮外层同步的 checkpoint 并混入外层 `All-Reduce`，其巨大的 `θ_old - θ_new` 差值会瞬间污染全局权重！在接收任何岛的伪梯度前，必须强制校验严格的 `round_id` 一致性。\n- **外层动量状态漂移：** 从磁盘恢复训练时，外层 Nesterov 动量缓冲（`outer_buf`）必须在*每一个*外层步与 `sync_weights` 一并持久化；丢掉它会导致恢复后立刻出现步长剧烈震荡。\n- **异步模式下的掉队者偏差（Straggler Bias）：** 机械地丢弃最慢的 10% 算力岛，若慢节点恰好持有特定数据切片（例如更长的文档或特定地区硬件），会系统性地扭曲训练数据分布。\n\n## 关键旋钮与超参数\n\n| 旋钮（Knob） | 典型范围 | 作用与调优法则 |\n|---|---|---|\n| `inner_steps` (`H`) | `100 – 500` | 更大的 `H` 成比例削减 WAN 流量，但会增加各算力岛之间的参数发散漂移。 |\n| `outer_sync_timeout` | `60s – 600s` | 超时即驱逐无响应的算力岛，避免所有健康 GPU 被无限期卡死。 |\n| `min_quorum_ratio` | `0.5 – 0.8` | 当过多算力岛同时失效时暂停外层更新（防止噪声过大的高方差更新步）。 |\n| `pseudo_grad_dtype` | `int8` / `fp16` / `bf16` | 将外层增量压缩 2×–4× 可大幅缩短 WAN 传输耗时，且对 loss 影响极小。 |\n| `max_staleness` | `0`（同步）或 `1 – 2`（异步） | 限制对等节点梯度最多允许落后几轮外层同步，超出即直接拒收。 |\n\n## 100 步冒烟测试\n\n1. 启动 3 个本地算力岛（例如每岛 1 张 GPU，并用 `tc netem` 模拟网络延迟与带宽限速），设置内层步数 `H=20`。\n2. 在内层第 35 步（外层第 2 轮同步前）主动杀掉 Island 2。确认 Island 0 和 Island 1 能在 `outer_sync_timeout` 内驱逐 Island 2、顺利完成第 2 轮外层同步，并与未杀节点的 2 岛基线收敛曲线一致。\n3. 在外层第 3 轮重新拉起一个全新的 Island 2；验证它在计算内层步之前原子性地拉取了最新的 `sync_weights` 与 `round_id`。\n\n## 何时不要使用\n\n- **不要**在单个高速 IB/RoCEv2 数据中心集群内部引入 OpenDiLoCo/DHT/ElasticMesh 的复杂性——标准同步 `5D` 并行配合 `FSDP2`/`DualPipe` 在样本效率和 MFU 上都远胜前者。\n- 如果严格的实验可复现性或合规审计要求禁止非确定性的节点动态退出，应避免采用无许可异步架构。"
+}

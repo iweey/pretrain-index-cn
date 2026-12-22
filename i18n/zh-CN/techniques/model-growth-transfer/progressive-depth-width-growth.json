@@ -1,0 +1,25 @@
+{
+  "source_sha": "7cd0273bf2789615",
+  "name": "渐进式深度堆叠（Gstack）与宽度扩展",
+  "summary": "在预训练早期高 FLOP 浪费阶段先训练较浅（或较窄）的模型，随后通过模块直接堆叠（Gstack）扩展深度再继续训练，将总预训练算力削减 15%–50%，同时追平从零训练完整深度的模型质量。",
+  "ai_guide": {
+    "tldr": "前期先用“半高”的浅模型飞快学完基础词汇和语法，练到大约三分之一进度时把整个层栈复制一份直接叠在头顶变高一倍，再继续练，能省掉 15%–50% 的总算力。",
+    "pain_point": "大模型刚起步的前 20%–40% 进度里，其实只在学词频和浅层语法，动用 32 层或 64 层深网从头算纯属杀鸡用牛刀。Gstack 就像盖高楼先快速修好 16 层并跑通水电（速度快一倍），随后直接把整套 1–16 层原样复制成 17–32 层叠上去（比交错插层 `[1,1,2,2]` 效果更好，因为保住了底层到高层的完整抽象阶梯），再稍微预热一下学习率接着练，最终效果和从头练 32 层一样好。",
+    "when_to_care": "当你计划开展中等至大规模预训练（尤其搭配 WSD 恒定学习率阶段），希望用非常简单且经过系统消融验证的方法省下 25%–50% 的算力时，Gstack 是性价比极高的深度生长方案。"
+  },
+  "observations": [
+    {
+      "source_label": "StackBERT: Efficient Training of BERT by Progressively Stacking (Gong et al., ICML 2019)",
+      "metric": "training_time_reduction",
+      "delta": "将训练好的较浅层渐进式堆叠至目标深度，大幅缩短了 BERT 预训练时间，同时追平了从零训练的 GLUE 性能",
+      "notes": "动机源于早期自注意力图在不同层之间高度局部化且共享的观察；是 LLM Gstack 的奠基性先驱工作。"
+    },
+    {
+      "source_label": "Stacking Your Transformers: Gstack (Du et al., NeurIPS 2024)",
+      "metric": "compute_savings_and_val_loss",
+      "delta": "在 400M–7B 规模（高达 750B tokens）上，深度方向块堆叠（Gstack）击败了宽度扩展、插值以及随机初始化堆叠，以减少约 54% 的早期算力（总提速约 25%–50%）达到同等 loss",
+      "notes": "证明将整个 L 层模块栈直接拼接 [1..L, 1..L]（循环堆叠）优于交错插入 [1,1,2,2..L,L]，因为跨层的表征层级结构得以完整保留！"
+    }
+  ],
+  "body": "## 机制\n\n在预训练的前 20%–40% 阶段，深层模型花费了海量 FLOPs 去学习基础词频和局部句法，而一个半深度的浅层模型可以以 2 倍的速度学到一模一样的东西。**渐进式深度堆叠（`Gstack`）**正是利用了这一规律：\n1. 先用总算力的前 `~20%–35%` 训练一个 `L/2` 层的浅模型（例如 `16` 层 → `32` 层）。\n2. 通过**直接块堆叠（direct block stacking）** `[block_0, ..., block_{L/2-1}, copy(block_0), ..., copy(block_{L/2-1})]` 扩展深度（完整保留已学到的底层→高层表征层次，而不是把相邻层重复展开成 `[0, 0, 1, 1]`）。\n3. 为新增层重置（或热拷贝）优化器状态，执行一次短暂的学习率重新预热（`500–1,000` 步），然后继续训练直至目标步数。\n\n## 精简伪代码实现\n\n```python\nimport copy\n\ndef gstack_expand_depth(small_blocks: list, target_layers: int) -> list:\n    # Cyclic/direct stacking preserves learned low->high representation transitions!\n    expanded = []\n    for i in range(target_layers):\n        src = small_blocks[i % len(small_blocks)]\n        expanded.append(src if i < len(small_blocks) else copy.deepcopy(src))\n    return expanded\n```\n\n## 超参数旋钮与安全默认值\n\n- **生长时机：**选择在总训练算力的 **`25%–40%`** 附近执行扩容（太早省不了多少算力；太晚则剩余 token 不足以让加深后的层栈充分分化并在退火前追平进度）。\n- **直接堆叠优于插值：**Du et al.（2024）系统消融了 4 种生长算子（直接堆叠、层插值、零初始化插入、宽度切分），发现在直至 `7B` 的各个规模上**直接循环堆叠**始终胜出。\n- **扩容后重新预热 LR：**深度翻倍后务必跑一段 `500–1,000` 步的短程学习率预热，防止拼接缝处（`layer L/2 - 1 -> layer L/2`）的瞬时分布偏移触发 loss spike。\n\n## 100 步冒烟测试\n\n- 扩展深度后，验证 loss 在剩余步数的 `~1%–3%` 内迅速跌回并低于扩容前的水平；如果 loss 连续数千步居高不下，请检查词嵌入与 `lm_head` 是否完好保留，以及学习率是否进行了短程重新预热。\n\n## 权衡、失效模式与规模行为\n\n- 会给分布式训练带来额外的运维复杂度（中途改变流水线并行 `PP` 阶段数或 FSDP 分片拓扑需要对 checkpoint 进行重分片）。\n- **组合红利：**与 `wsd-schedule` 天作之合——在恒定学习率稳定期先练浅层模型，扩容深度后继续跑稳定期，最后在完整深度上一次性退火衰减！\n"
+}

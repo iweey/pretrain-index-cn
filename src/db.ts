@@ -1,6 +1,19 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { DB_PATH } from "./build.ts";
+import {
+  applyLabDocOverlay,
+  applyLabOverlay,
+  applyOpenProblemOverlay,
+  applyPlaybookOverlay,
+  applyRecipeOverlay,
+  applyTechniqueOverlay,
+  type ContentOverlay,
+  containsCjk,
+  type Lang,
+  normalizeLang,
+  tokenizeSearchQuery,
+} from "./i18n.ts";
 import type {
   LabDocFrontmatter,
   LabFrontmatter,
@@ -30,24 +43,28 @@ function sanitizeFtsQuery(raw: string): string {
   return tokens.map((t) => `"${t}"*`).join(" ");
 }
 
-function rowToCard(row: { metadata: string }): TechniqueCard {
+function rowToCard(row: { metadata: string }, overlay?: ContentOverlay | null): TechniqueCard {
   const m = JSON.parse(row.metadata) as TechniqueFrontmatter;
+  const localized = overlay ? applyTechniqueOverlay(m, "", overlay) : null;
+  const eff = localized ? localized.meta : m;
   return {
-    id: m.id,
-    name: m.name,
-    category: m.category,
-    era: m.era,
-    summary: m.summary,
-    evidence_tier: m.evidence_tier,
-    scaling_verdict: m.scaling_verdict,
-    blast_radius: m.blast_radius ?? "unspecified",
-    modalities: m.modalities,
-    optimizes: m.optimizes,
-    trades_off: m.trades_off,
-    scale_regimes: m.scale_regimes,
-    symptoms_addressed: m.symptoms_addressed,
-    observation_count: m.observations.length,
-    edges: m.edges,
+    id: eff.id,
+    name: eff.name,
+    ...(localized?.name_en && localized.name_en !== eff.name ? { name_en: localized.name_en } : {}),
+    category: eff.category,
+    era: eff.era,
+    summary: eff.summary,
+    ...(localized?.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+    evidence_tier: eff.evidence_tier,
+    scaling_verdict: eff.scaling_verdict,
+    blast_radius: eff.blast_radius ?? "unspecified",
+    modalities: eff.modalities,
+    optimizes: eff.optimizes,
+    trades_off: eff.trades_off,
+    scale_regimes: eff.scale_regimes,
+    symptoms_addressed: eff.symptoms_addressed,
+    observation_count: eff.observations.length,
+    edges: eff.edges,
   };
 }
 
@@ -65,13 +82,54 @@ export class CatalogDB implements CatalogStore {
     this.db.close();
   }
 
+  private getOverlay(kind: string, id: string, lang?: Lang): ContentOverlay | null {
+    if (normalizeLang(lang) !== "zh") return null;
+    const row = this.db
+      .prepare(`SELECT payload FROM translations WHERE kind = ? AND id = ? AND lang = 'zh'`)
+      .get(kind, id) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as ContentOverlay) : null;
+  }
+
+  private getOverlayMap(kind: string, lang?: Lang): Map<string, ContentOverlay> {
+    const map = new Map<string, ContentOverlay>();
+    if (normalizeLang(lang) !== "zh") return map;
+    const rows = this.db
+      .prepare(`SELECT id, payload FROM translations WHERE kind = ? AND lang = 'zh'`)
+      .all(kind) as Array<{ id: string; payload: string }>;
+    for (const r of rows) {
+      map.set(r.id, JSON.parse(r.payload) as ContentOverlay);
+    }
+    return map;
+  }
+
   searchTechniques(params: SearchParams): { total: number; items: TechniqueCard[] } {
+    const lang = normalizeLang(params.lang);
     const joins: string[] = [];
     const where: string[] = [];
     const bind: Array<string | number> = [];
 
-    const ftsQuery = params.q ? sanitizeFtsQuery(params.q) : "";
-    if (ftsQuery) {
+    const rawQ = params.q?.trim() ?? "";
+    const isCjkQuery = rawQ.length > 0 && containsCjk(rawQ);
+    const cjkTokens = isCjkQuery ? tokenizeSearchQuery(rawQ) : [];
+    const ftsQuery = !isCjkQuery && rawQ ? sanitizeFtsQuery(rawQ) : "";
+
+    let cjkScoreExpr = "";
+    const cjkScoreBind: string[] = [];
+
+    if (isCjkQuery && cjkTokens.length > 0) {
+      joins.push("JOIN technique_search_text st ON st.id = t.id");
+      const scoreParts: string[] = [];
+      for (const tok of cjkTokens) {
+        const like = `%${tok}%`;
+        where.push("(st.name_text LIKE ? OR st.summary_text LIKE ? OR st.tags_text LIKE ? OR st.body_text LIKE ?)");
+        bind.push(like, like, like, like);
+        scoreParts.push(
+          "(CASE WHEN st.name_text LIKE ? THEN 10 ELSE 0 END + CASE WHEN st.summary_text LIKE ? THEN 5 ELSE 0 END + CASE WHEN st.tags_text LIKE ? THEN 3 ELSE 0 END + CASE WHEN st.body_text LIKE ? THEN 1 ELSE 0 END)",
+        );
+        cjkScoreBind.push(like, like, like, like);
+      }
+      cjkScoreExpr = scoreParts.join(" + ");
+    } else if (ftsQuery) {
       joins.push("JOIN technique_fts f ON f.id = t.id");
       where.push("technique_fts MATCH ?");
       bind.push(ftsQuery);
@@ -124,10 +182,15 @@ export class CatalogDB implements CatalogStore {
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const joinSql = joins.join(" ");
 
-    const sort = params.sort ?? (ftsQuery ? "relevance" : "tier");
+    const hasQuery = Boolean(ftsQuery) || cjkTokens.length > 0;
+    const sort = params.sort ?? (hasQuery ? "relevance" : "tier");
     let orderSql = `${TIER_RANK_SQL} ASC, t.era DESC, t.name ASC`;
+    const orderBind: string[] = [];
     if (sort === "relevance" && ftsQuery) {
       orderSql = "bm25(technique_fts, 0.0, 10.0, 5.0, 3.0, 1.0) ASC, t.era DESC";
+    } else if (sort === "relevance" && cjkScoreExpr) {
+      orderSql = `(${cjkScoreExpr}) DESC, t.era DESC`;
+      orderBind.push(...cjkScoreBind);
     } else if (sort === "newest") {
       orderSql = "t.era DESC, t.name ASC";
     } else if (sort === "oldest") {
@@ -144,54 +207,70 @@ export class CatalogDB implements CatalogStore {
       .get(...bind) as { total: number };
 
     const rows = this.db
-      .prepare(`SELECT t.metadata FROM techniques t ${joinSql} ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`)
-      .all(...bind, limit, offset) as Array<{ metadata: string }>;
+      .prepare(`SELECT t.id, t.metadata FROM techniques t ${joinSql} ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`)
+      .all(...bind, ...orderBind, limit, offset) as Array<{ id: string; metadata: string }>;
+
+    const overlays = this.getOverlayMap("technique", lang);
 
     return {
       total: countRow.total,
-      items: rows.map(rowToCard),
+      items: rows.map((r) => rowToCard(r, overlays.get(r.id))),
     };
   }
 
-  getTechnique(id: string) {
+  getTechnique(id: string, lang?: Lang) {
+    const effLang = normalizeLang(lang);
     const row = this.db
       .prepare(`SELECT rel_path, metadata, body FROM techniques WHERE id = ?`)
       .get(id) as { rel_path: string; metadata: string; body: string } | undefined;
     if (!row) return null;
 
-    const meta = JSON.parse(row.metadata) as TechniqueFrontmatter;
-    const outgoing = this.db
-      .prepare(
-        `SELECT e.rel, e.dst_id as id, t.name, t.category, t.era, t.evidence_tier
-         FROM edges e JOIN techniques t ON t.id = e.dst_id WHERE e.src_id = ?`,
-      )
-      .all(id) as Array<{ rel: string; id: string; name: string; category: string; era: number; evidence_tier: string }>;
+    const rawMeta = JSON.parse(row.metadata) as TechniqueFrontmatter;
+    const overlay = this.getOverlay("technique", id, effLang);
+    const localized = applyTechniqueOverlay(rawMeta, row.body, overlay);
+    const techOverlays = this.getOverlayMap("technique", effLang);
+    const recipeOverlays = this.getOverlayMap("recipe", effLang);
 
-    const incoming = this.db
-      .prepare(
-        `SELECT e.rel, e.src_id as id, t.name, t.category, t.era, t.evidence_tier
-         FROM edges e JOIN techniques t ON t.id = e.src_id WHERE e.dst_id = ?`,
-      )
-      .all(id) as Array<{ rel: string; id: string; name: string; category: string; era: number; evidence_tier: string }>;
+    const outgoing = (
+      this.db
+        .prepare(
+          `SELECT e.rel, e.dst_id as id, t.name, t.category, t.era, t.evidence_tier
+           FROM edges e JOIN techniques t ON t.id = e.dst_id WHERE e.src_id = ?`,
+        )
+        .all(id) as Array<{ rel: string; id: string; name: string; category: string; era: number; evidence_tier: string }>
+    ).map((e) => ({ ...e, name: techOverlays.get(e.id)?.name || e.name }));
 
-    const recipes = this.db
-      .prepare(
-        `SELECT r.id, r.name, r.year, r.scale_regime
-         FROM recipe_techniques rt JOIN recipes r ON r.id = rt.recipe_id
-         WHERE rt.technique_id = ? ORDER BY r.year DESC`,
-      )
-      .all(id) as Array<{ id: string; name: string; year: number; scale_regime: string }>;
+    const incoming = (
+      this.db
+        .prepare(
+          `SELECT e.rel, e.src_id as id, t.name, t.category, t.era, t.evidence_tier
+           FROM edges e JOIN techniques t ON t.id = e.src_id WHERE e.dst_id = ?`,
+        )
+        .all(id) as Array<{ rel: string; id: string; name: string; category: string; era: number; evidence_tier: string }>
+    ).map((e) => ({ ...e, name: techOverlays.get(e.id)?.name || e.name }));
+
+    const recipes = (
+      this.db
+        .prepare(
+          `SELECT r.id, r.name, r.year, r.scale_regime
+           FROM recipe_techniques rt JOIN recipes r ON r.id = rt.recipe_id
+           WHERE rt.technique_id = ? ORDER BY r.year DESC`,
+        )
+        .all(id) as Array<{ id: string; name: string; year: number; scale_regime: string }>
+    ).map((r) => ({ ...r, name: recipeOverlays.get(r.id)?.name || r.name }));
 
     return {
-      ...meta,
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
       rel_path: row.rel_path,
-      body: row.body,
+      body: localized.body,
       neighborhood: { outgoing, incoming },
       used_in_recipes: recipes,
     };
   }
 
-  checkStack(ids: string[]) {
+  checkStack(ids: string[], lang?: Lang) {
     const cleanIds = [...new Set(ids.map((s) => s.trim()).filter(Boolean))];
     const placeholders = cleanIds.map(() => "?").join(",");
     if (cleanIds.length === 0) {
@@ -213,6 +292,7 @@ export class CatalogDB implements CatalogStore {
     const unknownIds = cleanIds.filter((id) => !foundMap.has(id));
     const validIds = cleanIds.filter((id) => foundMap.has(id));
     const validSet = new Set(validIds);
+    const techOverlays = this.getOverlayMap("technique", lang);
 
     const conflicts: Array<{ a: string; b: string; direction: string }> = [];
     const missingPrerequisites: Array<{ technique: string; requires: string; requires_name: string }> = [];
@@ -240,7 +320,11 @@ export class CatalogDB implements CatalogStore {
             conflicts.push({ a, b, direction: `${a} conflicts_with ${b}` });
           }
         } else if (e.rel === "requires" && !validSet.has(e.dst_id)) {
-          missingPrerequisites.push({ technique: e.src_id, requires: e.dst_id, requires_name: e.dst_name });
+          missingPrerequisites.push({
+            technique: e.src_id,
+            requires: e.dst_id,
+            requires_name: techOverlays.get(e.dst_id)?.name || e.dst_name,
+          });
         } else if (e.rel === "synergizes_with" && validSet.has(e.dst_id)) {
           const [a, b] = [e.src_id, e.dst_id].sort();
           const key = `${a}|${b}`;
@@ -336,8 +420,8 @@ export class CatalogDB implements CatalogStore {
     };
   }
 
-  diagnoseSymptom(symptom: string, scale?: string) {
-    const interventions = this.searchTechniques({ symptom, scale, sort: "tier", limit: 50 }).items;
+  diagnoseSymptom(symptom: string, scale?: string, lang?: Lang) {
+    const interventions = this.searchTechniques({ symptom, scale, sort: "tier", limit: 50, lang }).items;
     const playbooks = this.db
       .prepare(
         `SELECT p.id, p.name, p.summary, p.metadata
@@ -345,35 +429,56 @@ export class CatalogDB implements CatalogStore {
          WHERE ps.symptom = ?`,
       )
       .all(symptom) as Array<{ id: string; name: string; summary: string; metadata: string }>;
+    const pbOverlays = this.getOverlayMap("playbook", lang);
 
     return {
       symptom,
       scale: scale ?? "all",
       interventions,
-      playbooks: playbooks.map((p) => JSON.parse(p.metadata) as PlaybookFrontmatter),
+      playbooks: playbooks.map((p) => {
+        const meta = JSON.parse(p.metadata) as PlaybookFrontmatter;
+        const localized = applyPlaybookOverlay(meta, "", pbOverlays.get(p.id));
+        return localized.meta;
+      }),
     };
   }
 
-  listRecipes() {
+  listRecipes(lang?: Lang) {
     const rows = this.db
-      .prepare(`SELECT metadata FROM recipes ORDER BY year DESC, name ASC`)
-      .all() as Array<{ metadata: string }>;
-    return rows.map((r) => JSON.parse(r.metadata) as RecipeFrontmatter);
+      .prepare(`SELECT id, metadata FROM recipes ORDER BY year DESC, name ASC`)
+      .all() as Array<{ id: string; metadata: string }>;
+    const overlays = this.getOverlayMap("recipe", lang);
+    return rows.map((r) => {
+      const meta = JSON.parse(r.metadata) as RecipeFrontmatter;
+      const localized = applyRecipeOverlay(meta, "", overlays.get(r.id));
+      return {
+        ...localized.meta,
+        ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+        ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+      };
+    });
   }
 
-  getRecipe(id: string) {
+  getRecipe(id: string, lang?: Lang) {
     const row = this.db
       .prepare(`SELECT metadata, body FROM recipes WHERE id = ?`)
       .get(id) as { metadata: string; body: string } | undefined;
     if (!row) return null;
-    const meta = JSON.parse(row.metadata) as RecipeFrontmatter;
-    const stackCheck = this.checkStack(meta.techniques);
-    return { ...meta, body: row.body, stack_check: stackCheck };
+    const rawMeta = JSON.parse(row.metadata) as RecipeFrontmatter;
+    const localized = applyRecipeOverlay(rawMeta, row.body, this.getOverlay("recipe", id, lang));
+    const stackCheck = this.checkStack(localized.meta.techniques, lang);
+    return {
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+      body: localized.body,
+      stack_check: stackCheck,
+    };
   }
 
-  diffRecipes(aId: string, bId: string) {
-    const a = this.getRecipe(aId);
-    const b = this.getRecipe(bId);
+  diffRecipes(aId: string, bId: string, lang?: Lang) {
+    const a = this.getRecipe(aId, lang);
+    const b = this.getRecipe(bId, lang);
     if (!a || !b) return null;
 
     const setA = new Set(a.techniques);
@@ -405,48 +510,84 @@ export class CatalogDB implements CatalogStore {
     };
   }
 
-  listPlaybooks() {
+  listPlaybooks(lang?: Lang) {
     const rows = this.db
-      .prepare(`SELECT metadata, body FROM playbooks ORDER BY name ASC`)
-      .all() as Array<{ metadata: string; body: string }>;
-    return rows.map((r) => ({ ...(JSON.parse(r.metadata) as PlaybookFrontmatter), body: r.body }));
+      .prepare(`SELECT id, metadata, body FROM playbooks ORDER BY name ASC`)
+      .all() as Array<{ id: string; metadata: string; body: string }>;
+    const overlays = this.getOverlayMap("playbook", lang);
+    return rows.map((r) => {
+      const meta = JSON.parse(r.metadata) as PlaybookFrontmatter;
+      const localized = applyPlaybookOverlay(meta, r.body, overlays.get(r.id));
+      return {
+        ...localized.meta,
+        ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+        ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+        body: localized.body,
+      };
+    });
   }
 
-  getPlaybook(id: string) {
+  getPlaybook(id: string, lang?: Lang) {
     const row = this.db
       .prepare(`SELECT metadata, body FROM playbooks WHERE id = ?`)
       .get(id) as { metadata: string; body: string } | undefined;
     if (!row) return null;
-    return { ...(JSON.parse(row.metadata) as PlaybookFrontmatter), body: row.body };
+    const meta = JSON.parse(row.metadata) as PlaybookFrontmatter;
+    const localized = applyPlaybookOverlay(meta, row.body, this.getOverlay("playbook", id, lang));
+    return {
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+      body: localized.body,
+    };
   }
 
-  listOpenProblems() {
+  listOpenProblems(lang?: Lang) {
     const rows = this.db
-      .prepare(`SELECT metadata, body FROM open_problems ORDER BY name ASC`)
-      .all() as Array<{ metadata: string; body: string }>;
-    return rows.map((r) => ({ ...(JSON.parse(r.metadata) as OpenProblemFrontmatter), body: r.body }));
+      .prepare(`SELECT id, metadata, body FROM open_problems ORDER BY name ASC`)
+      .all() as Array<{ id: string; metadata: string; body: string }>;
+    const overlays = this.getOverlayMap("open_problem", lang);
+    return rows.map((r) => {
+      const meta = JSON.parse(r.metadata) as OpenProblemFrontmatter;
+      const localized = applyOpenProblemOverlay(meta, r.body, overlays.get(r.id));
+      return {
+        ...localized.meta,
+        ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+        ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+        body: localized.body,
+      };
+    });
   }
 
-  listLabs(params?: { q?: string; accelerator?: string; openness?: string }) {
+  listLabs(params?: { q?: string; accelerator?: string; openness?: string; lang?: Lang }) {
     const rows = this.db
       .prepare(
-        `SELECT l.rel_path, l.metadata, l.body,
+        `SELECT l.id, l.rel_path, l.metadata, l.body,
                 (SELECT COUNT(*) FROM lab_docs d WHERE d.lab_id = l.id) as doc_count,
                 (SELECT GROUP_CONCAT(d.title || ' ' || d.summary || ' ' || d.body, ' ') FROM lab_docs d WHERE d.lab_id = l.id) as docs_text
          FROM labs l ORDER BY l.name ASC`,
       )
-      .all() as Array<{ rel_path: string; metadata: string; body: string; doc_count: number; docs_text: string | null }>;
+      .all() as Array<{ id: string; rel_path: string; metadata: string; body: string; doc_count: number; docs_text: string | null }>;
     const q = params?.q?.trim().toLowerCase();
     const acc = params?.accelerator?.trim().toLowerCase();
     const open = params?.openness?.trim().toLowerCase();
+    const zhOverlays = this.getOverlayMap("lab", "zh");
+    const wantZh = normalizeLang(params?.lang) === "zh";
 
     return rows
-      .map((r) => ({
-        ...(JSON.parse(r.metadata) as LabFrontmatter),
-        rel_path: r.rel_path,
-        doc_count: r.doc_count,
-        _body: `${r.body}\n${r.docs_text ?? ""}`,
-      }))
+      .map((r) => {
+        const rawMeta = JSON.parse(r.metadata) as LabFrontmatter;
+        const zhOv = zhOverlays.get(r.id);
+        const localized = wantZh ? applyLabOverlay(rawMeta, r.body, zhOv) : { meta: rawMeta, body: r.body };
+        return {
+          ...localized.meta,
+          ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+          ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+          rel_path: r.rel_path,
+          doc_count: r.doc_count,
+          _body: `${r.body}\n${r.docs_text ?? ""}\n${zhOv?.name ?? ""}\n${zhOv?.summary ?? ""}\n${zhOv?.body ?? ""}`,
+        };
+      })
       .filter((l) => {
         if (open && l.openness.toLowerCase() !== open) return false;
         if (acc) {
@@ -463,6 +604,7 @@ export class CatalogDB implements CatalogStore {
           const hay = [
             l.id,
             l.name,
+            l.name_en ?? "",
             l.region,
             l.summary,
             ...l.primary_accelerators,
@@ -482,19 +624,34 @@ export class CatalogDB implements CatalogStore {
       .map(({ _body: _, ...rest }) => rest);
   }
 
-  getLab(id: string) {
+  getLab(id: string, lang?: Lang) {
     const row = this.db
       .prepare(`SELECT rel_path, metadata, body FROM labs WHERE id = ?`)
       .get(id) as { rel_path: string; metadata: string; body: string } | undefined;
     if (!row) return null;
     const docs = this.db
-      .prepare(`SELECT rel_path, metadata, body FROM lab_docs WHERE lab_id = ? ORDER BY kind ASC, COALESCE(year, 0) DESC, title ASC`)
-      .all(id) as Array<{ rel_path: string; metadata: string; body: string }>;
+      .prepare(`SELECT doc_id, rel_path, metadata, body FROM lab_docs WHERE lab_id = ? ORDER BY kind ASC, COALESCE(year, 0) DESC, title ASC`)
+      .all(id) as Array<{ doc_id: string; rel_path: string; metadata: string; body: string }>;
+    const rawMeta = JSON.parse(row.metadata) as LabFrontmatter;
+    const localized = applyLabOverlay(rawMeta, row.body, this.getOverlay("lab", id, lang));
+    const docOverlays = this.getOverlayMap("lab_doc", lang);
     return {
-      ...(JSON.parse(row.metadata) as LabFrontmatter),
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
       rel_path: row.rel_path,
-      body: row.body,
-      documents: docs.map((d) => ({ ...(JSON.parse(d.metadata) as LabDocFrontmatter), rel_path: d.rel_path, body: d.body })),
+      body: localized.body,
+      documents: docs.map((d) => {
+        const dMeta = JSON.parse(d.metadata) as LabDocFrontmatter;
+        const dLoc = applyLabDocOverlay(dMeta, d.body, docOverlays.get(`${id}/${d.doc_id}`));
+        return {
+          ...dLoc.meta,
+          ...(dLoc.title_en && dLoc.title_en !== dLoc.meta.title ? { title_en: dLoc.title_en } : {}),
+          ...(dLoc.ai_guide ? { ai_guide: dLoc.ai_guide } : {}),
+          rel_path: d.rel_path,
+          body: dLoc.body,
+        };
+      }),
     };
   }
 

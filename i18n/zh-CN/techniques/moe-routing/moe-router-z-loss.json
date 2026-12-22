@@ -1,0 +1,19 @@
+{
+  "source_sha": "1dab3f0584bc40a6",
+  "name": "稀疏 MoE 路由器 Z-Loss（ST-MoE 稳定机制）",
+  "summary": "加入一项与 MoE 路由器 logits 的 log-sum-exp 平方均值成正比的轻量辅助惩罚，在不损害专家专精的前提下，防止 BF16/FP8 softmax 门控中的 logit 无界增长与数值舍入误差。",
+  "ai_guide": {
+    "tldr": "给 MoE 路由器的原始打分套上一根“温和的橡皮筋”，分数越大拉力越强，防止数值飘到天上导致指数计算（exp）溢出和 Loss Spike。",
+    "pain_point": "Softmax 函数只关心分数之间的“差值”，不在乎整体抬高了多少（给所有专家都加 1000 分，概率一模一样）。训练一久，路由器打分往往像没栓绳的气球一样一路飘高；一旦在 BF16/FP8 低精度下对超大数值求指数 `exp(z)`，就会立刻精度炸裂、梯度饱和，引发剧烈 Loss Spike 甚至路由崩溃。Router Z-Loss 就像拴在气球上的松紧带：打分在正常小范围时几乎不使劲（不影响挑专家），一旦试图往天上飘，平方惩罚就会温柔而坚定地把它拉回零点附近。",
+    "when_to_care": "只要你的 MoE 使用 **softmax 门控**（特别是在 BF16/FP8 下跑中大规模长周期训练），加上极小权重（`1e-4`~`1e-3`）的 Router Z-Loss 几乎是零成本的“防爆保险”；如果改用 sigmoid 门控（如 DeepSeek-V3），则通常不再强制需要。"
+  },
+  "observations": [
+    {
+      "source_label": "ST-MoE: Designing Stable and Transferable Sparse Expert Models (Zoph et al., 2022)",
+      "metric": "训练稳定性与质量（training_stability_and_quality）",
+      "delta": "消除了严重的 BF16 路由器 logit 舍入不稳定与 Loss Spike，同时在最终预训练质量上持平或超越无正则化路由器",
+      "notes": "标准路由器 z-loss 系数 c_z = 1e-3（现代 LLM MoE 中常降至 1e-4）；在 FP32 中计算 logsumexp。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在稀疏 MoE Transformer 中，路由器将 Token 隐藏状态 `x` 投影为专家 logits `z = W_r x`，并对其施加 `softmax(z)`（通常在 `top-k` 之前或之后）。由于 softmax 具有平移不变性，且梯度会鼓励更尖锐的路由，**路由器 logit 的幅值会在预训练期间无界向上漂移**——尤其在 BF16 下，对极大的 logits 求指数会产生严重的舍入误差、梯度饱和、突发专家坍缩以及不可逆的 Loss Spike。\n\n借鉴 `z-loss`（最初用于最终词表 logits）的配分函数惩罚思想，**ST-MoE** 直接对每个 MoE 层的路由器 logits 施加轻量级的 `logsumexp` 平方惩罚。\n\n## 机制与干净参考架构\n\n对于包含 `T` 个 Token 和 `E` 个专家的批次，设路由器 logits 为 `z`（形状 `[T, E]`，归约前必须转为 **FP32**）：\n\n`L_z = (1 / T) * sum_{t=1}^{T} ( log( sum_{e=1}^{E} exp(z_{t,e}) ) )^2`\n\n总训练目标会加上跨所有 MoE 层取平均后的 `c_z * L_z`。它具备两条非常优雅的数学性质：\n\n1. 因为 `logsumexp(z)` 紧密贴合 `max_e z_{t,e}`，对其取平方会重罚极端 logit 幅值，而当 logits 保持在较小范围（`O(1)`）时几乎不施加任何外力。\n2. 因为 `dL_z / dz` 按每个 logit 对应的 softmax 概率 `p_{t,e}` 缩放其梯度，它能将向上漂移的正峰值拉回零附近，同时完好保留尖锐 top-`k` 路由所需的相对差值。\n\n```python\nimport torch\n\n\ndef router_z_loss(router_logits: torch.Tensor, coeff: float = 1e-3) -> torch.Tensor:\n    \"\"\"Computes ST-MoE router z-loss in FP32.\n\n    Args:\n        router_logits: Unnormalized gating logits of shape [..., E].\n        coeff: Penalty weight (typically 1e-4 to 1e-3).\n    \"\"\"\n    logits_fp32 = router_logits.float()\n    log_z = torch.logsumexp(logits_fp32, dim=-1)\n    return coeff * (log_z * log_z).mean()\n```\n\n## 实战陷阱与代码/论文差异\n\n- **务必在 FP32 中计算 `logsumexp`：** 在 BF16 中跑 `router_z_loss` 会彻底失去意义——`exp()` 内部的上溢/下溢与不精确的平方运算会掩盖它本应抑制的幅值增长。请始终强制路由器投影和 z-loss 归约在 FP32 中执行。\n- **权重过大会压平专家专精：** 如果 `coeff` 过大（例如 `1e-2`–`1e-1`），z-loss 会在 top-`k` 路由分化领域之前就压扁 logit 方差，导致路由退化为近似均匀随机，困惑度恶化。\n- **检查跨层归约约定：** 请确认你是跨所有 MoE 层取**均值**（或者明确对照 `L_lm` 校准 `coeff`），不要无意间把 60 层的损失直接求和而不归一化——否则从 12 层扩到 60 层时会让等效 z-loss 强度意外暴增 5 倍。\n- **Softmax vs Sigmoid 路由器：** Z-loss 是为 softmax 路由器（`exp` 配分函数）设计的。如果你切换到逐元素 `sigmoid` 路由（`DeepSeek-V3`），logits 上的 `logsumexp` 不再对应门控分母；需要时可改用微小的 L2 logit 惩罚，或干脆跳过 z-loss。\n- **日志卫生：** 切勿将 `L_z` 混入对外汇报的验证集困惑度 / BPB 指标中；务必把 `router_z_loss` 记录为一条独立的遥测曲线。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 范围 / 说明 | 作用 |\n| --- | --- | --- | --- |\n| `coeff`（`c_z`） | `1e-3`（ST-MoE）/ `1e-4`（现代 LLM） | `1e-4 – 1e-3` | 权衡 logit 有界约束与尖锐路由分化 |\n| `reduction` | 对 Token 与 MoE 层取均值 | 保持跨层深不变性 | 防止加深模型时惩罚强度意外放大 |\n| `dtype` | `fp32` | 路由器 logits 强制要求 | 防止 BF16/FP8 下 `exp` 数值不稳定 |\n\n## 100 步冒烟测试\n\n1. 每 20 步监控每个 MoE 层的 `max(|router_logits|)` 和 `mean(logsumexp(router_logits)^2)`：开启 z-loss 后，`max(|router_logits|)` 应平滑收敛到平台期（通常 `< 10–15`），而不会单调爬升。\n2. 确认 warmup 之后 `router_z_loss` 占总损失幅值的比例 `< 1%`；如果超过 `5%`，应立即下调 `coeff`。\n3. 核实验证集损失统计**排除了** `c_z * L_z`，并与关闭 z-loss 的 100 步基线对比，确认早期没有明显的困惑度回退。\n\n## 何时不要使用\n\n- **带归一化权重的 sigmoid 门控路由器：** 不存在需要稳定的 softmax 配分爆炸问题，直接监控原始 logit RMS 即可。\n- **已启用激进的 logit 截断或 QK 风格路由器上限：** 将硬截断与强 z-loss 叠在一起可能过度约束路由器动力学。\n- **路由器几乎不动的极小代理实验：** 在 `< 1B` Token 上数值风险不大，但默认开一个极小的 `1e-4` 几乎零开销，还能顺便验证损失代码路径。"
+}

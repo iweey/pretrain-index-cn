@@ -1,0 +1,25 @@
+{
+  "source_sha": "ca64da405290ff3c",
+  "name": "全双工多流语音预训练与内心独白（Moshi）",
+  "summary": "以 12.5 Hz 同步并行建模用户与助手双轨音频（彻底消除轮次切换的 VAD 边界），并在每一帧助手音频前拼接对齐时间戳的内心独白（Inner Monologue）文本 Token 流，从而在支持自然插话与应和的同时实现 160–200ms 对话延迟。",
+  "ai_guide": {
+    "tldr": "让语音 AI 像真人一样“边听边想边说”：用两轨并行的声音通道同时听和说，并在出声前先在脑海里默念对应文字，做到毫秒级响应且随时可打断。",
+    "pain_point": "传统语音助手像用对讲机聊天（必须等你停顿触发 VAD、转文字、LLM 想完、再合成语音），动辄 2–5 秒延迟，你一插话它就懵了。Moshi 的做法更像电话里的真人双工对话：耳朵和嘴巴同时独立运作，同时脑子里有一条提前 1–2 帧的“提词器”（Inner Monologue），把原本文本大模型的聪明才智直接借过来指导发声。",
+    "when_to_care": "当你在构建实时语音交互代理、客服/陪伴机器人或任何要求低延迟（<250ms）、自然打断（barge-in）、笑声重叠与“嗯嗯”附和（backchannels）的全双工语音基础模型时，这是一项核心预训练范式。"
+  },
+  "observations": [
+    {
+      "source_label": "Moshi：面向实时对话的语音-文本基础模型（Défossez 等，Kyutai）",
+      "metric": "latency_and_spoken_qa_coherence",
+      "delta": "实现了 160ms 理论延迟 / 200ms 实际全双工延迟（对比 ASR→LLM→TTS 级联方案的 2–5 秒）；消融实验证明，时间对齐的内心独白（Inner Monologue）文本前缀显著提升了口语事实问答、语言连贯性及轮次重叠表现！",
+      "notes": "关键预训练技巧：阶段 1 先在 700 万小时播客/独白上预训练单流音频 + 内心独白，阶段 2 再扩展到双流（用户 + 助手）多轨对话！"
+    },
+    {
+      "source_label": "PersonaPlex：全双工对话语音模型的音色与角色控制（Roy 等，NVIDIA，2026）",
+      "metric": "role_adherence_speaker_similarity_and_latency",
+      "delta": "通过基于合成配对对话训练的“文本角色 + 语音克隆”混合系统提示，将全双工语音模型从固定音色/角色拓展到可控多角色，在扩展版多角色 Full-Duplex-Bench 上超越了先前的双工模型与混合 LLM 系统",
+      "notes": "参见 personaplex-role-conditioned-duplex-speech。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n基于轮次切换的语音流水线（`VAD → ASR → LLM → TTS`）会带来 2–5 秒的延迟，且无法处理插话打断（“barge-in”）、重叠笑声或“嗯哼”之类的即时附和（backchannels）。**Moshi 的全双工多流预训练（Full-Duplex Multi-Stream Pre-training）**彻底移除了轮次边界：\n1. **同步双轨（Simultaneous Dual Tracks）：** 在每一个 `80ms`（`12.5 Hz`）的时间帧 `t`，模型同时接收**用户的** `8` 个 Mimi 音频 Token（`U_t`）以及**它自己的** `8` 个音频 Token（`M_t`）——无论用户正在说话、停顿还是突然插话，模型都在持续预测 `M_t`！\n2. **时间对齐的内心独白（Time-Aligned Inner Monologue，核心杀手锏）：** 在每一个 `80ms` 帧 `t`，在 Depth Transformer 预测 Moshi 的 `8` 个音频码本 `M_{t,1..8}` **之前**，它首先预测一个时间对齐的**文本 Token `W_t`**（可以是此刻正准备开口说的词，持续发声期间的 `<PAD>`，或静音期间的 `<EPAD>`），在时间上领先声学码本 `1–2` 帧！\n3. **为什么 Inner Monologue 如此有效：** 它让 7B 的 Temporal Transformer 可以用清晰干练的文本 Token 进行思考（100% 复用预训练文本 LLM 的智能！），同时在同一次前向传播中即时合成与之对齐的语音——而且只要反转延迟方向（`audio -> text`），还能免费获得流式 ASR 能力！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\n# Alignment of word-level transcripts onto a 12.5 Hz (80ms) Inner Monologue text grid\ndef align_words_to_frame_grid(word_events: list[tuple[float, list[int]]], num_frames: int, fps: float = 12.5, pad_id: int = 0):\n    # word_events: list of (start_sec, bpe_token_ids)\n    grid = [pad_id] * num_frames\n    cursor = 0\n    for start_sec, tok_ids in word_events:\n        f = max(cursor, int(round(start_sec * fps)))\n        for tid in tok_ids:\n            if f < num_frames:\n                grid[f] = tid\n                f += 1\n        cursor = f\n    return grid\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **声学延迟（Acoustic delay，`1–2` 帧 = `80–160ms`）：** 让 Inner Monologue 文本 Token 领先第 `2..8` 层声学码本 `1–2` 帧，可以在几乎不增加延迟的情况下显著提升发音准确率与语义连贯性！\n- **两阶段音频数据课程（Two-stage audio data curriculum）：** 真实的立体声双通道人类对话极为稀缺（约 2K–10K 小时）；应先在数百万小时的单声道播客上预训练（借助说话人分离 + Whisper 词级时间戳切分为伪双轨），然后再用干净的立体声或合成多说话人 TTS 对话进行微调！\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 验证**零未来文本泄漏**（在帧 `t`，Inner Monologue Token `W_t` 必须在 `M_t` *之前*生成，且绝不能偷看 `U_{t+1}`！），并测试实时插话（barge-in）行为：当 Moshi 说到一半时输入重叠的用户语音 Token，模型应在 `3–5` 帧（`240–400ms`）内平滑让出话权或顺应调整。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- **训练数据中的回声 / 串音陷阱（Echo / speaker bleed trap）：** 如果训练用的立体声轨道存在声学串音（用户麦克风的声音漏进了助手轨道），模型就会学会复读/回声用户的话！在阶段 2 对话数据上必须强制执行严格的声源分离或使用纯净的合成双声道分离数据。\n"
+}

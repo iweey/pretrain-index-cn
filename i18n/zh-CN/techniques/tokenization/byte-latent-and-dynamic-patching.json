@@ -1,0 +1,37 @@
+{
+  "source_sha": "d6fe6ece975b298b",
+  "name": "无分词器字节潜在 Transformer（BLT）与动态分块（H-Net）",
+  "summary": "彻底摒弃静态 BPE 词表，直接在原始字节流上操作，通过下一字节熵阈值（Meta BLT）或端到端学习到的路由（H-Net）将字节动态聚合成变长分块（patches），把更多算力分配给高熵转折处，并显著增强在代码、拼写错误和 DNA 序列上的鲁棒性。",
+  "ai_guide": {
+    "tldr": "扔掉传统固定死板的“词典”（BPE 分词器），让模型直接读原始字节，并聪明地把好预测的字符打包成大块略读、把难预测的关键字拆细精读。",
+    "pain_point": "传统 BPE 分词器有两个老毛病：一是对冷门语言、拼写错误、代码符号或 DNA 序列极不友好（稍微错一个字母整词切分面目全非）；二是算力分配“一碗水端平”，像英文单词里毫无悬念的后缀 `-tion` 和决定词义的开头词根消耗的 Transformer 算力一模一样。BLT 和 H-Net 就像人类速读高手：遇到一眼就能猜出的常见片段，打包成一个大“意群（patch）”一扫而过；遇到信息量爆炸（熵高）的转折点，立刻切出新块分配更多脑力深思。",
+    "when_to_care": "当你处理非自然语言字节模态（如 DNA 基因组、原始二进制/代码、形态极其丰富的多语种或噪声文本），或正在研究下一代无分词器端到端序列建模架构时值得重点关注；但在百亿/千亿级常规文本生产预训练中，变长分块带来的批处理不规整和推理工程复杂度仍不如 BPE 成熟。"
+  },
+  "observations": [
+    {
+      "source_label": "Byte Latent Transformer: Patches Scale Better Than Tokens (Pagnoni et al., Meta, ACL 2025)",
+      "metric": "inference_flops_and_robustness",
+      "delta": "通过一个轻量级 100M 字节熵模型动态确定分块大小，在推理 FLOPs 最多减少 50% 的情况下追平 Llama 3 8B 质量，同时在字符级任务、噪声文本和低资源语言上实现了远超基线的鲁棒性",
+      "notes": "定长字节分块的效果显著劣于基于熵的动态分块。"
+    },
+    {
+      "source_label": "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling: H-Net (Hwang et al., ICLR 2026)",
+      "metric": "data_efficiency_and_bpb",
+      "delta": "无需外部熵模型即可端到端学习分块边界（约 4.5-5 字节/块），在形态丰富的语言上超越 BPE Transformer，并在 DNA/代码任务上实现了高达 4 倍的数据效率",
+      "notes": "采用余弦相似度边界路由器 + 直通（straight-through）平滑 + 负载均衡压缩比损失。"
+    },
+    {
+      "source_label": "Fast Byte Latent Transformer / Fast BLT (2026)",
+      "metric": "generation_memory_bandwidth_cost",
+      "delta": "引入辅助块级扩散（BLT-D）、跨分块边界的局部解码器自投机解码（BLT-S）以及扩散+自回归验证（BLT-DV），相比原生 BLT 将估算的生成阶段显存带宽开销降低了 >50%",
+      "notes": "直接针对基于分块的字节级语言模型逐字节自回归解码缓慢的痛点。"
+    },
+    {
+      "source_label": "Byte Language Models: Scaling, Emergent Abstractions, and Information Allocation (Wang et al., 2026)",
+      "metric": "scaling_vs_subword_and_speculative_decoding",
+      "delta": "结合 token 叠加（token-superposition）训练与哈希嵌入，普通字节 Transformer 随规模增大持续超越子词 Transformer；多达 25% 的中间层可以仅作用于涌现出的局部切分位置；投机解码接收的 token 数量达到子词 Transformer 的 3.4 倍",
+      "notes": "表明即使没有显式动态分块器，Transformer 也能自发涌现出类似子词的局部抽象。"
+    }
+  ],
+  "body": "## 机制\n\n静态 BPE（`bpe-and-vocab-scaling`）会把稀有语言切得支离破碎，一遇到字符或拼写修改就失效，而且在极易预测的平庸后缀与高熵词首上浪费完全相同的 FLOPs。**无分词器层级架构**用三个阶段取代了固定子词：\n1. **局部字节编码器（轻量级）：** 对原始 UTF-8 字节进行编码（在 BLT 中辅以哈希 n-gram 字节嵌入），并将字节池化为变长的**潜在分块（latent patches）**。\n   - **BLT：** 使用一个小型冻结的 100M 字节级语言模型，每当下一字节的预测熵飙升超过阈值 `theta` 时就划定一个分块边界。\n   - **H-Net：** 通过可微分路由模块 + 目标压缩比损失，**端到端**学习边界概率 `p_t = 0.5 * (1 - cos(q_t, k_{t-1}))`！\n2. **全局潜在 Transformer（重量级）：** 在压缩后的分块序列上运行标准深层 Transformer 层（达到或超过 BPE 的序列压缩率，例如 `~4.5–6 字节/块`）。\n3. **局部字节解码器（轻量级）：** 通过交叉注意力（BLT）或上采样（H-Net）将分块表征还原为逐字节预测（词表大小仅 `V = 256`！）。\n\n## 极简从零实现伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef hnet_boundary_probs(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:\n    # Predicts a chunk boundary whenever consecutive byte representations diverge sharply\n    q_n = F.normalize(q, dim=-1)\n    k_prev = F.normalize(F.pad(k[:, :-1], (0, 0, 1, 0)), dim=-1)\n    p_boundary = 0.5 * (1.0 - (q_n * k_prev).sum(dim=-1))  # in [0, 1]\n    p_boundary[:, 0] = 1.0  # First byte always opens a chunk\n    return p_boundary\n```\n\n## 超参数旋钮与安全默认值\n\n- **目标分块压缩比：** 建议瞄准 `~4.5–6.0 字节/块` 以匹配 BPE 的吞吐量；把压缩率压得过高（`>8 字节/块`）会让轻量的局部解码器不堪重负，反而损害困惑度。\n- **字节 n-gram 哈希嵌入（BLT 的关键细节）：** 在字节编码器中加入轻量的局部哈希 3–8-gram 字节嵌入，能在几乎零 FLOPs 代价下带来显著的 BPB 提升（与 `engram-and-hashed-ngram-memory` 密切相关）。\n\n## 100 步冒烟测试\n\n- 记录平均每块字节数（目标 `~4.5–6.0`）以及分块长度的方差：如果路由器坍缩到 `1 字节/块`（零压缩）或始终取 `max_len`（定长分块），务必在扩规模前重新调整 H-Net 的压缩比平衡损失或 BLT 熵阈值。\n\n## 权衡、失效模式与规模行为\n\n- **系统层面不规整：** 每条序列拥有不同长度的分块，要求在 batch 内使用不规则/变长（ragged/varlen）注意力打包（`flash-attention-training-backward`），相比定长词表 BPE 增加了推理部署的复杂度。\n- 尚未在 `100B+` 前沿规模得到充分验证（`untested-at-scale`），但在**非自然语言字节模态**（DNA/基因组学、原始二进制/代码、形态丰富的文字体系）上具有无可替代的独特优势。\n"
+}

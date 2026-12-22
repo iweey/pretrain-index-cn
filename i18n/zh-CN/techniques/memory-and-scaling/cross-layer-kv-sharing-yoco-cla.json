@@ -1,0 +1,25 @@
+{
+  "source_sha": "1d7b63f5ac380358",
+  "name": "跨层 KV Cache 共享（CLA 与 YOCO）",
+  "summary": "在后续 Transformer 层中复用先前层已计算好的 Key 与 Value 投影——既可以按相邻层分组共享（跨层注意力 CLA），也可以仅为整个网络的上半部分缓存一对中点 KV（YOCO）——从而将 KV 显存占用削减 2x–20x。",
+  "ai_guide": {
+    "tldr": "以前 GQA 是在“同一层里”让多个注意力头共用一份 KV 来省显存；CLA 和 YOCO 则是在“不同层之间”共用 KV（比如相邻两层合用一份，甚至上半个模型共用同一份），把长文本推理的 KV Cache 显存再砍掉 2 到 20 倍！",
+    "pain_point": "长文本生成（如 1M 上下文）最大的显存杀手就是每层都要囤积的 KV Cache。传统模型就像一栋 40 层的办公楼，每一层都要自己单独复印一套一模一样的档案资料（K 和 V）存进档案室；CLA 改成每两层合用一个档案室（楼下算完 K/V，楼上直接借来查），YOCO 则更激进——整栋楼下 20 层只做轻量局部梳理并在第 20 层汇总出一份总档案，上面 20 层全部只查这一份总档案，空间瞬间省下十几倍。",
+    "when_to_care": "当你设计主打超长上下文推理或端侧/移动端部署的小中型模型（如 Gemma 3n 风格），希望在 GQA 基础上把 KV Cache 进一步压缩到极致时，CLA-2 是性价比极高的架构改动。"
+  },
+  "observations": [
+    {
+      "source_label": "Reducing Transformer KV Cache Size with Cross-Layer Attention (Brandon et al., MIT, NeurIPS 2024)",
+      "metric": "KV Cache 与验证集损失（kv_cache_and_val_loss）",
+      "delta": "CLA2（在相邻成对层之间共享 KV）在 MQA/GQA 之上将 KV Cache 再额外砍半（2x），同时维持近乎一致的困惑度帕累托前沿",
+      "notes": "跨超过 4 层共享会导致明显的困惑度退化。"
+    },
+    {
+      "source_label": "You Only Cache Once: YOCO (Sun et al., Microsoft, NeurIPS 2024)",
+      "metric": "KV Cache 与 1M 上下文（kv_cache_and_1m_context）",
+      "delta": "将解码器拆分为下半部分 O(1) 显存的自解码器（retention/滑动窗口）与上半部分复用单一全局 KV 对的交叉解码器，将 KV 显存削减约 ~L/2x 并平滑扩展至 1M 上下文",
+      "notes": "还能与 O(1) prefill 跳过 / 早退机制形成协同，但在跨流水线并行（PP）阶段切分时需要谨慎设计。"
+    }
+  ],
+  "body": "## 机制\n\n`grouped-query-attention`（GQA）与 `multi-head-latent-attention`（MLA）都是在单层*内部*（注意力头维度）压缩 KV Cache。**跨层 KV 共享（Cross-Layer KV Sharing）** 则沿着与之正交的**深度（`L`）维度**压缩 KV Cache：\n- **CLA（Cross-Layer Attention，跨层注意力）**：将网络层按每 `k` 层划为一组（通常 `k = 2`）。第 `0` 层计算 `K, V`；第 `1` 层计算自己全新的 `Q`，并直接对第 `0` 层缓存的 `K, V` 执行注意力（省下来的 `W_K, W_V` 参数重新投入 FFN 宽度）。\n- **YOCO（You Only Cache Once）**：将模型拦腰一分为二：底部 `L/2` 层使用高效的滑动窗口或线性注意力（无需全局 KV Cache）产出唯一一对中点 `K_mid, V_mid`，而顶部全部 `L/2` 层都对着这**唯一一对**共享全局 KV 执行交叉注意力！\n\n## 极简净室伪代码\n\n```python\n# CLA-2: odd layers reuse the immediately preceding even layer's (K, V)\nshared_kv = None\nfor layer_idx, block in enumerate(layers):\n    if layer_idx % 2 == 0:\n        x, shared_kv = block(x, external_kv=None)      # computes fresh K, V\n    else:\n        x, _ = block(x, external_kv=shared_kv)         # computes fresh Q, reuses shared_kv\n```\n\n## 超参数旋钮与安全默认值\n\n- **CLA 分组大小**：`k = 2`（在相邻两层间共享）在困惑度上几乎零代价，而且只要每个流水线并行（PP）阶段包含偶数层，就能避开跨阶段 PP 通信麻烦。`k >= 4` 会开始损害长上下文检索能力。\n- **与 GQA 组合**：CLA 与 GQA 的压缩效果呈乘法叠加（`GQA-8 + CLA-2 = 16×` KV 压缩）。\n\n## 100 步冒烟测试\n\n- 验证梯度能从每一个消费者层（`layer 2i+1`）正确反传回生产者层的 `W_K, W_V`（`layer 2i`），并在一次模拟解码前向中核实 KV-cache 显存精确削减了预期比例（CLA-2 为 `50%`）。\n\n## 权衡、失效模式与规模表现\n\n- **流水线并行（PP）警示**：YOCO 会将第 `L/2` 层产出的 `K_mid, V_mid` 广播给第 `L/2 + 1 ... L` 层的每一层，如果 `PP` 切分落在了上半部分网络中，会造成沉重的跨阶段激活转发开销。只要 PP 边界落在层对之间，CLA-2 就能完全避免这一问题。\n- 在 `100B+` 前沿规模下，`multi-head-latent-attention`（MLA）和 `hybrid-ssm-transformer-interleaving` 获得了比 YOCO 更广泛的生产采用，而 CLA-2/KV 共享则在端侧/小模型（如 Gemma 3n / 移动端 LLM）中被有选择地广泛采用。"
+}

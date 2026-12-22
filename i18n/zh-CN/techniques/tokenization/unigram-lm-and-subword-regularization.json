@@ -1,0 +1,31 @@
+{
+  "source_sha": "42f6c2dcddcaad09",
+  "name": "Unigram LM 分词与子词正则化（含 BPE-Dropout）",
+  "summary": "用自顶向下的概率化 Unigram LM 剪枝替代贪心自底向上的 BPE 合并，以获得更贴合词态边界的切分；或者在训练期间引入随机切分（Unigram n-best 采样或 BPE-Dropout），让模型接触同一表层词形的多种合法子词切分方式。",
+  "ai_guide": {
+    "tldr": "两种打破传统 BPE 死板切词的方法：Unigram 从大词典里按概率精简出更符合词根词缀规律的词表；子词正则化/BPE-Dropout 则是训练时故意随机换着法切同一个词，让模型见多识广、不怕拼写变化。",
+    "pain_point": "传统 BPE 是“一路向前的贪心合并”——只要某两个字母相邻出现次数多就焊死，常常把一个词的词根活生生劈成两半；而且每个词永远只有唯一一种切法，一旦遇到拼写错误、大小写变动或代码空格变化，整个词被切成陌生碎片，模型立刻懵圈。Unigram LM 就像先备齐一套大字典再通过 EM 算法优胜劣汰，切出的边界更符合语言学词素；而 BPE-Dropout 就像学汉字时既认整词也练拆字，训练时以 5–10% 概率故意跳过某次合并，逼着模型学会无论怎么切分都能认出这个词。",
+    "when_to_care": "当你训练低资源/形态丰富的多语言模型、翻译模型，或数据会跑多个 epoch 且希望大幅提升抗拼写错误与鲁棒性时很有价值；但对于万卡集群上单 epoch、强依赖离线静态二进制分片（`.bin` memmap）和极速 Rust BPE 喂数据的前沿大模型，动态随机重分词很难喂饱 GPU。"
+  },
+  "observations": [
+    {
+      "source_label": "Subword Regularization (Kudo, ACL 2018)",
+      "metric": "translation_and_robustness_bleu",
+      "delta": "通过概率 n-best 采样，在低资源与领域外神经机器翻译（NMT）基准上持续超越确定性 BPE/Unigram 切分",
+      "notes": "提出了在 SentencePiece 中实现的基于 EM 的自顶向下 Unigram LM 词表剪枝算法。"
+    },
+    {
+      "source_label": "BPE-Dropout (Provilkov et al., ACL 2020)",
+      "metric": "translation_bleu_vs_bpe",
+      "delta": "训练时以概率 p 简单随机丢弃合并操作，在保持与标准 BPE 无缝兼容的同时追平或超越 Unigram 子词正则化",
+      "notes": "评测阶段使用标准确定性 BPE（p = 0）。"
+    },
+    {
+      "source_label": "Byte Pair Encoding is Suboptimal for Language Model Pretraining (Bostrom & Durrett, EMNLP 2020)",
+      "metric": "downstream_qa_and_morphological_alignment",
+      "delta": "在同等词表规模下，Unigram LM 预训练产生了更优的词态边界对齐，并提升了下游问答（QA）与自然语言推理（NLI）准确率",
+      "notes": "在 RoBERTa 风格预训练上评测；凸显了 BPE 容易贪心形成非词素分块的倾向。"
+    }
+  ],
+  "body": "## 问题与动机\n\n贪心自底向上的 BPE 仅凭原始词对频次做出不可逆的合并决策。这经常把单词从词素中间劈开（例如把词根腰斩，只为吞并一个高频前缀加单字母组合），并且给每个词固定分配唯一死板的词元序列。当模型只见过唯一一种规范切分时，拼写变体、错别字、连字符变化或代码空白符差异，都会把原本熟悉的词嵌入击碎成面目全非的子词序列。\n\nUnigram LM 通过自顶向下的概率剪枝解决了**词表构建**问题，而子词正则化（Unigram 网格采样或 BPE-Dropout）则通过在训练期注入受控切分噪声解决了**切分僵化**问题。\n\n## 机制与从零实现架构\n\n- **Unigram LM 训练：** 以包含高频子串（外加所有单字符/字节）的庞大种子词表初始化。反复运行 EM 算法：（E 步）在切分网格（lattice）上用前向-后向算法计算当前一元分布下的词元后验概率；（M 步）更新词元概率，并计算删除每个候选词元所导致的语料对数似然损失；每次剪掉损失最小的底部比例（如 10–20%），直至降至目标大小 `V`。在确定性推理时，使用 Viterbi 解码选出最大概率切分。\n- **Unigram 正则化：** 使用逆温度 `alpha`（平滑参数）从前向过滤-后向采样网格中随机采样一条切分路径。\n- **BPE-Dropout：** 保留标准 BPE 合并表，但在训练时的每一步合并中，以概率 `p`（通常 `p = 0.05–0.1`）独立跳过符合条件的合并。评测时置 `p = 0`。\n\n```python\nimport random\n\ndef bpe_dropout_encode(word_bytes: bytes, merge_rank: dict[tuple[bytes, bytes], int], p_drop: float = 0.1, rng=random) -> list[bytes]:\n    tokens = [bytes([b]) for b in word_bytes]\n    while len(tokens) > 1:\n        # Gather all currently adjacent pairs that exist in the merge table\n        candidates = [\n            (merge_rank[(tokens[i], tokens[i + 1])], i)\n            for i in range(len(tokens) - 1)\n            if (tokens[i], tokens[i + 1]) in merge_rank\n        ]\n        if not candidates:\n            break\n        # Independently drop merges with probability p_drop\n        active = [(r, i) for r, i in candidates if rng.random() >= p_drop]\n        if not active:\n            break\n        _, best_i = min(active, key=lambda x: x[0])\n        # Merge ONLY the selected surviving occurrence (do not override dropped occurrences)\n        tokens = tokens[:best_i] + [tokens[best_i] + tokens[best_i + 1]] + tokens[best_i + 2 :]\n    return tokens\n```\n\n## 实践避坑指南与代码/论文差异\n\n- **静态 `.bin` 分片会扼杀随机性：** 把语料一次性预分词成固定内存映射分片，会彻底废掉子词正则化。要启用 BPE-Dropout 或 Unigram 采样，必须在 dataloader 工作进程中跑多线程高速实时 CPU 分词，或者为多 epoch 数据离线生成 `K` 套不同切分视图。\n- **规范词元概率泄漏：** 子词正则化刻意教授非规范切分，这与 `canonical-bpe-logit-masking`（将非规范续写掩码为零概率）直接冲突。此外，验证期间务必关闭 dropout（`p = 0`、Viterbi），以确保困惑度指标可复现。\n- **SentencePiece 默认归一化陷阱：** 传统 SentencePiece 配置默认开启 Unicode NFKC 归一化、虚拟前缀空格（`▁`）和空白符合并——除非显式配置 `normalization_rule_name=\"identity\"` 且 `add_dummy_prefix=False`，否则它会悄无声息地破坏 Python 缩进、LaTeX 空格以及代码字节级精确往返。\n- **较高的 `p_drop` 会拉长序列：** 丢弃合并操作会让每篇文档的平均 token 数膨胀约 5–20%（视 `p_drop` 而定）。做消融对比对齐总*字节*预算时，必须把序列长度膨胀计算在内。\n- **确定性 Unigram 推理仍可能暗藏意外：** 与 BPE 单一的合并重放不同，Unigram 的 Viterbi 切分依赖于跨所有子串的浮点对数概率求和，因此不同库版本间微小的分数变动就可能改变边界样本的切分结果。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| `shrinking_factor`（Unigram） | 每轮 EM 迭代 `0.75 - 0.85` | 低 | 靠近 0.75 剪枝更快；0.8–0.85 周边词表更干净 |\n| `nbest_size` / `alpha`（Unigram 正则） | `alpha = 0.1 - 0.5` | 中 | `alpha` 越低，切分分布越平坦、噪声越大 |\n| `p_drop`（BPE-Dropout） | `0.05 - 0.10` | 高 | 超过 `0.2` 后序列膨胀，规范评测 LM Loss 恶化 |\n| `byte_fallback` | `True` | 高 | 消除罕见 Unicode/代码上 `<unk>` 的必选项 |\n| 评测模式 | 确定性（`p_drop = 0` / Viterbi） | 高 | 绝不可用随机采样评测验证集 BPB |\n\n## 100 步冒烟测试\n\n- 在重空白符代码、表情符号、中日韩文字和阿拉伯语字符串上验证严格的字节往返保真度（确认 SentencePiece 归一化没有吃掉换行符或制表符）。\n- 对比 `p_drop = 0` 与训练 `p_drop` 下的平均序列长度（`tokens / byte`），确认序列膨胀处于预期预算之内（通常 `<15%`）。\n- 在峰值训练单步时间下压测 CPU dataloader 吞吐量，确认实时分词不会拖垮 GPU 利用率（MFU）。\n\n## 何时不要使用\n\n- 算力饱和的单 epoch 前沿预训练：需要静态 Rust/tiktoken 预分词分片才能让数据供给跑赢数千张 GPU。\n- 与规范 BPE 续写掩码（`canonical-bpe-logit-masking`）或假设“每个字符串唯一切分”的精确前缀词元树缓存紧耦合的工作流。\n- 纯固定格式的数值/符号流水线：此时单数字或领域定制分词器本身已强制定义了最优边界。\n"
+}

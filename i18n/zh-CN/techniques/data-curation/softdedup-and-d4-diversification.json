@@ -1,0 +1,31 @@
+{
+  "source_sha": "c2ab02d0e21cb585",
+  "name": "软去重（SoftDedup）与文档多样化（D4）",
+  "summary": "超越非黑即白的硬去重：D4 将嵌入空间语义去重与基于原型的聚类多样化串联起来（带来约 20% 的 LLM 预训练效率提升），而 SoftDedup 通过计算 n-gram“数据常见度”平滑降低重复文档的采样权重而非直接删除——避免数据受限训练中因硬截断造成的信息损失。",
+  "ai_guide": {
+    "tldr": "传统去重像“非删即留”的一刀切；D4 进一步把同质话题里离聚类中心最远、最具独特性的文章挑出来提升多样性，而 SoftDedup 更温和——用“常见度”给啰嗦文章降权少看几次，绝不彻底撕掉以免误丢藏在里面的独家事实。",
+    "pain_point": "哪怕做完精确去重和 MinHash，网上还是有几百万篇换汤不换药的新闻通稿和营销清单扎堆挤在少数热门话题里，把珍贵的冷门知识挤得没影了；反过来，如果你用语义相似度阈值硬删文档，又可能把一篇大段雷同但末尾藏着宝贵数据的文章整篇扔掉。D4 像挑书展展品，每个题材既去掉撞脸的，又专挑最有新意的；SoftDedup 则是给常见套话文章“降频翻牌”，既省算力又不丢长尾信息，还纯 CPU 就能跑。",
+    "when_to_care": "当你已经完成了基础清洗和 MinHash 去重，在数据受限（需要多轮重复 epoch）或希望在千亿至数万亿 Token 退火/主训练池中进一步压榨 20%–30% 样本效率时，SoftDedup（低成本 CPU）和 D4（精挑高价值子池）都是强力武器。"
+  },
+  "observations": [
+    {
+      "source_label": "D4：文档去重与多样化（Tirumala 等，NeurIPS 2023）",
+      "metric": "pretraining_compute_efficiency",
+      "delta": "将自监督嵌入去重（SemDeDup）与基于 K-means 原型的多样化串联起来，相比标准基线实现了约 20% 的 LLM 预训练计算效率提升",
+      "notes": "在剔除高密度语义冗余簇与保留稀缺多样模式之间取得了良好平衡。"
+    },
+    {
+      "source_label": "SoftDedup（He 等，ACL 2024）",
+      "metric": "steps_to_perplexity_and_fewshot_accuracy",
+      "delta": "将达到基线困惑度所需的训练步数缩减了 >=26%（依配置最高可达 39%），并将 12 项任务的平均少样本下游准确率相比硬二元去重/基线提升了 +1.77%（36.78% -> 38.55%）",
+      "notes": "免去了 GPU 向量嵌入聚类成本，仅靠高速语料 n-gram 计数即可运行。"
+    },
+    {
+      "source_label": "SemDeDup 基础（Abbas 等，2023）",
+      "metric": "semantic_redundancy_reduction",
+      "delta": "证明基于 K-means 嵌入空间的语义去重能够清除 MinHash 漏掉的近似改写重复文档，同时维持或提升下游性能",
+      "notes": "D4 在此核心上游步骤之上进一步扩展。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n标准的精确去重与 MinHash 去重（`minhash-and-exact-deduplication`）清除了近似逐字副本，但仍留下两种更隐蔽的冗余形式未获解决：\n\n1. **簇不均衡 / 话题坍缩（Cluster imbalance / topic collapse）：** 数以百万计字面略有改写的新闻通稿、模板化商品页与清单体文章，依然挤满了嵌入空间中的高密度口袋——导致梯度更新过度偏向热门俗套话题，而饿死了稀缺的高信息量模式。\n2. **二元硬截断的信息损失（Binary cutoff loss）：** 硬语义去重只要相似度超过某个武断阈值 `eps` 就整篇丢弃文档，永久销毁了夹杂在部分重叠来源里的独特句子或数据——当新鲜 Token 紧缺时（`data-constrained-epoch-scaling`），这种损失尤为惨重。\n\n**D4** 通过嵌入空间去重 + 原型多样化解决第一个问题；**SoftDedup** 通过低成本连续 n-gram 常见度降权解决第二个问题。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n- **D4（三步流水线）：**\n  1. 将文档向量嵌入（如 OPT 或稠密检索器嵌入）通过 K-means 聚成 `K` 个簇。\n  2. 在每个簇内运行 **SemDeDup**：丢弃与另一篇已保留文档余弦相似度超过 `1 - eps` 的样本。\n  3. 运行 **SSL Prototypes（多样化）**：计算每篇幸存文档到其所属簇质心的距离，优先保留距离质心*最远*（最具非典型性/多样性）的文档，并在所有簇间全局下采样至目标预算 `R`。\n- **SoftDedup（CPU 友好）：**\n  1. 统计语料库的 n-gram 词频信息（例如哈希 13-gram / 罕见 n-gram 计数）。\n  2. 为每篇文档计算一个连续的**常见度（commonness）**分数 `c(d)`，刻画它的 n-gram 在语料库其他位置出现的频繁程度。\n  3. 将 `c(d)` 映射为平滑的采样概率或损失权重 `w(d) = exp(-beta * c(d))`（截断至 `[w_min, 1.0]`），确保冗余样板很少被抽到，同时绝不盲目删除包含独特长尾事实的文档。\n\n```python\nimport math\nfrom collections import Counter\n\ndef softdedup_weights(\n    docs_ngrams: list[set[int]],\n    beta: float = 0.5,\n    w_min: float = 0.1,\n) -> list[float]:\n    # Count document frequency of each n-gram hash across the corpus chunk\n    df = Counter()\n    for ngs in docs_ngrams:\n        df.update(ngs)\n\n    weights = []\n    for ngs in docs_ngrams:\n        if not ngs:\n            weights.append(0.0)\n            continue\n        # Mean log excess frequency captures \"data commonness\" smoothly\n        commonness = sum(math.log1p(max(0, df[g] - 1)) for g in ngs) / len(ngs)\n        w = max(w_min, math.exp(-beta * commonness))\n        weights.append(w)\n    return weights\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **D4 质心距离陷阱（噪声放大器！）：** 如果事先没有严格执行启发式和质量过滤，专门挑选距离 K-means 质心*最远*的文档会系统性地把**乱码 OCR、奇葩垃圾页和错语种离群点**推上头排！务必把 D4 与上游质量过滤配套使用（`heuristic-and-url-rule-filtering` + `model-based-quality-filtering`）。\n- **10T+ 规模下的计算开销：** 为 10T–30T Token 全部计算向量嵌入并聚类会消耗可观的 GPU 小时（以及巨额向量存储 I/O）。应当在预过滤后的子池（例如高质量 `1T–3T` 退火/中训练池）上或按分片跑 K-means 来运行 D4；如果只打算纯 CPU 运行，请选用 SoftDedup。\n- **区分 SoftDedup 采样权重与损失加权：** 降低*采样概率*能实打实节省算力（减少在常见文本上的前向/反向计算），而把文档留在 batch 里仅用 `w(d)` 缩放损失依然会白白烧掉完整 FLOPs——在算力最优训练中务必优先采用**采样降权**。\n- **聚类数 `K` 的敏感度：** `K` 太小会把不同话题混成一团；`K` 太大则会产生大量单样本孤立簇，使原型排序退化为随机抽取。网页语料的经验法则是按语料规模将 `K` 设在数千到数万级别。\n- **SoftDedup 哈希碰撞：** 用过小的哈希表统计 n-gram 文档频率（DF），会把罕见文档误标成“很常见”——请使用 64 位哈希或按分块词表规模配置的 Count-Min Sketch。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| D4 SemDeDup `eps` | `0.05 - 0.15`（余弦距离） | 高 | 更激进的 `eps` 会裁掉近似改写；需按领域调优 |\n| D4 保留率 `R` | 去重池的 `0.5 - 0.8` | 高 | 数据受限时应保持更高保留率 |\n| SoftDedup n-gram 长度 | `9 - 13`-gram（词或 Token） | 中 | 过短（2–3）会误伤正常英语语法搭配 |\n| SoftDedup 温度 `beta` | `0.2 - 1.0` | 高 | 控制对常见文档降权的陡峭程度 |\n| SoftDedup 下限 `w_min` | `0.05 - 0.20` | 低 | 防止包含局部独特信息的文档被永久抹除 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 人工抽检**被降权最狠的前 20 篇**以及**优先级最高（离质心最远）的前 20 篇**文档；确认高优先级选出的确实是高信息量/多样化文章，而不是乱码 HTML 或离群垃圾！\n- 对比应用 D4/SoftDedup 前后的 Token 级 n-gram 熵值与话题簇基尼系数。\n- 确认 SoftDedup 采样权重经过正确归一化，保证单轮总 Token 量与基线实验严格对齐。\n\n## 何时不要使用（When NOT to Use）\n\n- 在尚未完成精确/MinHash 去重与基础垃圾清除的原始网页爬虫上直接运行（离群垃圾会直接劫持 D4 的多样性选择）。\n- 极低成本的短周期速通实验（speedrun），此时 MinHash 搭配快速质量分类器就已经足以填满有限的 Token 预算。\n"
+}

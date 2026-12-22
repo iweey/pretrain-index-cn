@@ -1,0 +1,11 @@
+{
+  "source_sha": "60b4b6ec5268bad4",
+  "name": "Nemotron-H 混合 Mamba-2 Transformer FP8 技术栈（8B / 56B）",
+  "summary": "生产级混合架构，将约 92% 的自注意力层替换为 Mamba-2 状态空间模型（SSM）层（仅保留约 8% 均匀间隔的 NoPE 全注意力层），搭配双矩阵 ReLU^2 FFN、FP8 训练以及 20T Token 的 Nemotron-CC 语料。",
+  "ai_guide": {
+    "tldr": "Nemotron-H 证明了把大模型里超过九成的自注意力层换成 Mamba-2 线性循环层、甚至连位置编码 RoPE 都删掉，照样能在 56B/20T 规模打平纯 Transformer，而且长文本显存狂省 10 倍以上。",
+    "pain_point": "纯 Transformer 模型在长文本推理时，每一层都要存下越来越庞大的 KV Cache，显存很快被吃光；而纯 Mamba 模型在精确查找上下文细节上又略逊一筹。Nemotron-H 就像一支长途科考队：92% 的路段靠 Mamba-2 轻装速记前进（还顺带靠循环顺序自带位置感，连 RoPE 都省了），每隔十几层放一个全注意力观察哨做全局核对，把显存压到原来的十分之一以下。",
+    "when_to_care": "当你准备为长文本、高并发推理设计省显存的混合架构，或想参考英伟达在 56B 大规模上落地逐张量 FP8 训练与高质量合成改写数据（Nemotron-CC）的实战方案时，必读这份配方。"
+  },
+  "body": "## 技术栈概览\n\nNemotron-H 证明了非纯 Transformer 的混合架构在 `56B / 20T` 前沿规模下可以追平甚至超越稠密 Transformer，同时将长上下文推理时的 KV Cache 缩减 `>10×`：\n- **约 8% 注意力层：** 在 8B 的 52 层中仅有 4 层、在 56B 的 118 层中仅有 10 层为全自注意力层；其余均为 `mamba-2-structured-state-space` 与独立的 `relu-squared-activation` FFN 层。\n- **零位置编码（`nope-and-hybrid-irope`）：** 完全移除 RoPE，直接依赖 Mamba-2 的循环结构隐式编码位置信息。\n- **FP8 配方（`fp8-delayed-vs-current-scaling-recipes`）：** 采用逐张量动态当前缩放（前向 `E4M3`、反向 `E5M2`、向零舍入），并将前 4 层和最后 4 层保持在 BF16。\n- **数据引擎：** 在 `20T` Token 上训练，核心动力来自 `Nemotron-CC` 的集成质量分桶以及基于真实语料的合成改写（`synthetic-textbook-rephrasing`）。\n"
+}

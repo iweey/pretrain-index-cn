@@ -1,0 +1,25 @@
+{
+  "source_sha": "06cb1f69226bf7f4",
+  "name": "面向图文/视频联合压缩的因果 3D 时空 VAE（MAGVIT-v2 / CogVideoX / Wan-VAE）",
+  "summary": "使用带有缓存时间特征边界的严格因果 3D 卷积，在时间维度（4倍）和空间维度（8×8）上联合压缩视频片段，使单个 16 通道潜在空间能够同时编码 1 帧静态图像和任意长度的流式视频，且不引入未来帧泄露伪影。",
+  "ai_guide": {
+    "tldr": "把视频的“时间”和“画面”一起打包压缩成紧凑的潜在特征，且保证压缩当前帧时绝不偷看未来帧，让静态图片和超长视频共用同一套压缩器。",
+    "pain_point": "普通 2D 图像 VAE 逐帧压缩视频会留下大量重复信息（相邻帧几乎一样，导致 DiT 要处理的 Token 多了 4 倍）；而普通对称 3D 卷积既没法直接处理单张照片，又会在压缩第 1 帧时偷看第 2 帧，破坏流式生成。就像做现场直播字幕只能听过去和现在的话来翻译，不能等下一句说完再改上一句，同时还要能顺手翻译单张海报。",
+    "when_to_care": "构建现代视频生成模型（如 Wan、CogVideoX、HunyuanVideo）或交互式流式世界模型时必用，尤其是需要联合预训练图片与视频、或需要恒定显存编解码超长高清视频的场景。"
+  },
+  "observations": [
+    {
+      "source_label": "MAGVIT-v2（Yu 等，Google，ICLR 2024）",
+      "metric": "image_and_video_unified_reconstruction",
+      "delta": "用严格因果 3D 卷积替换对称 3D 卷积（将第 0 帧在时间上独立保留，采用 1+4k 帧几何结构），在单个分词器（Tokenizer）中干净地统一了图像与视频压缩",
+      "notes": "同时为离散视觉分词器引入了无查表量化（Lookup-Free Quantization, LFQ）。"
+    },
+    {
+      "source_label": "Wan 2.1（阿里巴巴，2025）& CogVideoX（智谱，2024）& Cosmos（NVIDIA，2025）",
+      "metric": "arbitrary_length_video_psnr_and_memory",
+      "delta": "带特征缓存的分块因果 3D VAE（例如 Wan-VAE）以恒定 GPU 显存编解码任意长度的 1080p 视频，边界零接缝，实现 256 倍原始体素压缩（4×8×8）",
+      "notes": "关键系统修复：用跨通道/空间的因果 RMSNorm 替换跨时间维度的 GroupNorm（后者会泄露未来帧统计量！），从而保持严格的逐帧流式因果性！"
+    }
+  ],
+  "body": "## 机制\n\n标准 2D 图像 VAE 独立压缩每一帧视频（`1 × 8 × 8`），留下了巨大的时间冗余（给 DiT 注意力带来了多出 `4×` 的 Token！）。与此同时，朴素的对称 3D 卷积无法处理 1 帧静态图像（破坏图像+视频联合预训练），并且会将未来帧的信息向后泄露（破坏自回归的 `diffusion-forcing-and-causal-world-rollout`！）。\n\n**因果 3D 时空 VAE（Causal 3D Spatiotemporal VAEs）** 干净地同时解决了这两个约束：\n1. **`1 + 4k` 帧几何结构：** 每个时间卷积严格只在**左侧**（过去）进行填充，将第 `0` 帧保留为独立的单图潜在表示（`T = 1 → 1`），并将随后的每 4 帧压缩为 1 个时间潜在帧（`T = 1 + 4k → 1 + k`）。\n2. **因果归一化陷阱（Wan-VAE / Cosmos 关键 Bug 修复！）：** 标准的 `nn.GroupNorm` 会在*整个时间轴 `T`* 上计算均值/方差——这会悄无声息地破坏因果性，并在解码分块之间造成肉眼可见的亮度闪烁！应将 `GroupNorm` 替换为**仅限空间的 RMSNorm**（严格针对每一帧 `t` 的 `(C, H, W)` 进行归一化）。\n3. **特征缓存分块编解码（Feature-Cached Chunked Encoding/Decoding）：** 在时间分块之间缓存每个因果 3D 卷积层的最后 `k_t - 1` 帧输入特征，从而使编码一段 10 分钟的 1080p 视频只需恒定的 HBM 显存，且与整段编码的结果逐比特完全一致！\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass CausalConv3d(nn.Module):\n    def __init__(self, c_in: int, c_out: int, kernel_size=(3, 3, 3), stride=(1, 1, 1)):\n        super().__init__()\n        kt, kh, kw = kernel_size\n        self.t_pad = kt - 1  # Strictly past-only temporal padding!\n        self.s_pad = (kw // 2, kw // 2, kh // 2, kh // 2)\n        self.conv = nn.Conv3d(c_in, c_out, kernel_size, stride=stride, padding=0)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        # x: [B, C, T, H, W]; replicate first frame for left temporal padding (MAGVIT-v2 / Wan style)\n        x = F.pad(x, (*self.s_pad, 0, 0), mode=\"constant\", value=0.0)\n        if self.t_pad > 0:\n            first = x[:, :, :1].expand(-1, -1, self.t_pad, -1, -1)\n            x = torch.cat([first, x], dim=2)\n        return self.conv(x)\n```\n\n## 超参数旋钮与安全默认值\n\n- **压缩比：** `4 × 8 × 8`（`T/4, H/8, W/8`）配合 `16` 个潜在通道（`Wan-VAE`、`CogVideoX`、`HunyuanVideo`、`Cosmos`）——在出色的运动保真度与可控的 DiT Token 数量（5 秒 720p 片段约 `~30K–80K` 个 Token）之间取得平衡。\n- **逐通道潜在特征归一化：** 与 2D VAE 通常只需单个标量缩放因子不同，3D 视频 VAE 的时间潜在通道与空间潜在通道呈现出截然不同的方差；送入 Video DiT 之前，务必执行**逐通道（per-channel）**归一化 `(z - mean_c) / std_c`！\n\n## 100 步冒烟测试\n\n- 将一段 9 帧片段 `[f_0, ..., f_8]` 与 `[f_0, ..., f_4, NOISE, NOISE, NOISE, NOISE]` 分别送入因果 3D VAE 编码器，断言潜在帧 `0` 和 `1` 的差值**严格等于 `0.0`**！如果存在差异，说明某个 `GroupNorm` 或非因果 `Conv3d` 填充正在悄悄泄露未来帧！\n\n## 权衡、失效模式与规模表现\n\n- 如果仅在缓慢的审美片段上训练，`4×` 时间下采样可能会模糊超高速运动（例如快速手势或飞溅水滴）；在第一阶段 VAE 训练中需纳入高动态体育/动作视频，并结合感知损失 LPIPS 与 3D PatchGAN 损失。"
+}

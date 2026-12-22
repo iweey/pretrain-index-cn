@@ -1,0 +1,25 @@
+{
+  "source_sha": "182ee3da834a9998",
+  "name": "注意力与输出 Logit 软封顶（Logit Soft-Capping / tanh 有界化）",
+  "summary": "对 softmax 前的注意力分数和/或最终词表 logits 施加平滑有界函数 t * tanh(logits / t)，在不硬截断梯度的前提下封顶极端值；后续在注意力侧因与 FlashAttention 内核冲突而被 QK-Norm 取代。",
+  "ai_guide": {
+    "tldr": "给模型算出来的打分（logits）套上一根“柔性限速带”（tanh 函数），平时正常数值原样通过，一旦飙到极端高分就平滑压住，防止数值爆炸。",
+    "pain_point": "大模型训练时，注意力分数或输出词表打分偶尔会突然飙升，经过 softmax 的指数运算就会直接溢出变成 NaN，引发 Loss Spike。如果用硬截断（clip），超过阈值的梯度直接变 0，模型就学不动了；软封顶用 `cap * tanh(x / cap)` 平滑限幅，像给汽车装柔性限速器，安全又不断梯度。不过它在注意力内层会拖慢 GPU 上的 FlashAttention，所以如今注意力侧多改用 QK-Norm，只把软封顶留在最后的输出层。",
+    "when_to_care": "在最终词表输出头（特别是 FP8 `lm_head` 或 modded-nanogpt 极速训练）上依然是极便宜、好用的稳定护栏；但在 GPU 注意力层里，除非你在用 TPU/XLA 编译器，否则优先用 QK-Norm 替代注意力软封顶。"
+  },
+  "observations": [
+    {
+      "source_label": "Gemma 2 Technical Report (Google DeepMind)",
+      "metric": "stability_vs_kernel_compatibility",
+      "delta": "注意力 soft-cap=50.0 与最终 logit soft-cap=30.0 有效稳定了训练，但注意力软封顶破坏了原生 FlashAttention 内核并增加了延迟",
+      "notes": "Gemma 3 随后用 QK-Norm 替换了注意力 logit 软封顶，因为 QK-Norm 无需自定义融合注意力内核即可主动约束 logits 范围。"
+    },
+    {
+      "source_label": "Gemma 3 Technical Report (Google DeepMind)",
+      "metric": "architectural_supersession",
+      "delta": "在全部 Gemma 3 模型尺寸上弃用了注意力 logit 软封顶，全面改用 QK-Norm",
+      "notes": "极具价值的历史教训：输出头软封顶依然廉价且实用（如 modded-nanogpt），而在 GPU 上，注意力分数软封顶整体已被 QK-Norm 压制替代。"
+    }
+  ],
+  "body": "## 核心机制\n\n与硬截断 logits（超过阈值后梯度直接归零）不同，软封顶（soft-capping）将 logits 通过缩放后的双曲正切函数：\n\n```\nlogits' = cap * tanh(logits / cap)\n```\n\n当 `|logits| << cap` 时，`tanh(x) ≈ x`，正常分数几乎不受影响；遇到极端离群值时，输出会平滑饱和在 `(-cap, +cap)` 区间内。它可以部署在两个系统开销截然不同的位置：\n1. **最终词表 logits**（Gemma 2 中 `cap ≈ 30.0`，`modded-nanogpt` 中为非对称的 `15–30`）：作用在 `[B, S, V]` 上的廉价逐元素算子，与 FP8 `lm_head` 搭配极佳，可防止输出 softmax 溢出。\n2. **Softmax 前的注意力 logits**（`cap ≈ 50.0`）：位于 FlashAttention 的 `O(S^2)` 内层循环中，迫使开发者编写自定义 Kernel 尾声算子，并为每个计算瓦片增加额外的超越函数 `tanh` 指令。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef softcap(logits: torch.Tensor, cap: float = 30.0) -> torch.Tensor:\n    return cap * torch.tanh(logits / cap)\n```\n\n## 超参数旋钮与安全默认值\n\n- 最终词表 logits：`cap = 30.0`（Gemma 2）或 `15.0–30.0`（speedrun FP8 `lm_head`）。\n- 注意力 logits：**优先改用 `qk-norm`**，除非目标平台是 TPU/XLA 编译器（其上 `tanh` 可以干净融合而不会造成 FlashAttention 内核性能退化）。\n\n## 100 步冒烟测试\n\n- 验证 `max(|logits'|) < cap`，并对比开启前后的单步吞吐：最终 logit 软封顶的额外开销应 `< 1%`；如果注意力软封顶导致系统从 FlashAttention-2/3 回退到了数学版 SDPA，吞吐量会立刻暴跌 2–4×。\n\n## 权衡、失效模式与尺度表现\n\n- **核心实践教训：** 施加在**注意力分数**上的软封顶在很大程度上只是 2024 年对 TPU 友好的过渡方案，**Gemma 3 已将其退役并全面转向 `qk-norm`**。而施加在**最终输出 logits**上的软封顶至今仍是干净、低成本的安全护栏（尤其在 `modded-nanogpt` 的 FP8 `lm_head` 中表现亮眼）。"
+}

@@ -1,0 +1,11 @@
+{
+  "source_sha": "ee313312fba67a2b",
+  "name": "Apertus（2025）开放合规多语言技术栈（8B / 70B）",
+  "summary": "Swiss AI 推出的完全开放、合法合规的稠密 LLM 套件（覆盖 1,800+ 种语言、约 ~40% 非英语、65K 上下文），组合了三项非默认预训练选择：xIELU 激活函数、AdEMAMix 优化器与 Goldfish 记忆抑制损失，并辅以 QK-Norm。",
+  "ai_guide": {
+    "tldr": "瑞士开源的 8B/70B 合规多语言大模型配方，一口气在 70B 大规模实战中把 SwiGLU 换成 xIELU、AdamW 换成 AdEMAMix，并加上防逐字背诵版权内容的 Goldfish 损失。",
+    "pain_point": "市面上很多开源模型只公布权重却隐瞒数据来源，既面临版权与隐私合规风险，又严重偏科英语；同时研究界提出的新激活函数和新优化器很少在 70B/15T 规模上真刀真枪验证过。Apertus 就像一份“全透明食材表 + 严格食安标准”的大规模公开实验，不仅支持超过 1800 种语言，还把防背诵（随机丢弃部分 Token 的损失计算）直接写进了预训练目标。",
+    "when_to_care": "当你需要在严格数据合规（遵守 robots 退出声明、清洗 PII、抑制逐字背诵）、超广泛低资源多语言支持下训练开源模型，或者想参考 AdEMAMix + xIELU + QK-Norm 在 70B 规模下的真实工程落地配方时，Apertus 极具参考价值。"
+  },
+  "body": "## 技术栈概览\n\nApertus（Swiss AI Initiative：苏黎世联邦理工学院 ETH Zurich、洛桑联邦理工学院 EPFL、瑞士国家超算中心 CSCS）是一套在 Alps 超级计算机上训练的完全可复现、合法合规的开源权重 LLM 套件，它在完整公开数据血缘、权重、检查点与训练配方的同时，刻意替换了若干教科书式的稠密 LLM 默认配置。\n\n- **架构：** 8B 和 70B 参数规模的稠密 Llama 风格解码器（65,536-Token 上下文），采用 `grouped-query-attention`、`pre-ln-rmsnorm`、`qk-norm`（无需 Logits 软截断即可消除无约束的注意力 Logits 增长）、`rope-and-context-extension`，并在 FFN 块内部用 **xIELU**（`xielu-trainable-activation`）替代 SwiGLU。\n- **数据与合规流水线：** 涵盖 **1,800+ 种语言**的 **15T Token**（约 ~40% 为非英语，通过类 `multilingual-temperature-sampling-unimax` 采样平衡），全部构建自合规且尊重退出声明（opt-out）的数据源，并经过严格的 `pii-toxicity-and-opt-out-filtering`。\n- **训练目标与隐私：** 集成 **`goldfish-loss-memorization-mitigation`**，在计算交叉熵损失目标时随机丢弃一部分 Token，以抑制对训练数据的逐字背诵记忆并缓解版权/隐私泄漏风险。\n- **优化：** 用 **`ademamix-dual-ema-momentum`**（混合快速与慢速两条梯度 EMA，以获得更优的长程梯度记忆与样本效率）取代标准 AdamW，并结合 `wsd-schedule`（预热-稳定-衰减）以及扩展至 65K 的分阶段中期训练与上下文扩展。\n\n## 相比前代的核心差异\n\n- 首个在单一公开可复现配方中将 **xIELU + AdEMAMix + Goldfish 损失 + QK-Norm** 组合运行至 70B 规模的大型开放训练项目。\n- 将法律合规性（追溯遵守 robots/退出声明、PII 清除、逐字记忆抑制）从事后补救提升为硬性的预训练目标约束。\n- 在同等的 15T-Token 规模下，实现了远超以英语为中心的 8B/70B 开源同行模型的低资源多语言表征覆盖（1,800+ 种语言、约 ~40% 非英语）。\n\n## 已知未消融 / 混淆因素\n\n- 尽管 xIELU、AdEMAMix 和 Goldfish 损失各自均有前期受控论文支撑，但完整的 70B/15T 训练将三者与严格过滤的合规语料库耦合在了一起（与 `llama-3-stack` 相比，这改变了唯一 Token 的多样性）。\n- Goldfish 损失在“抑制逐字复述”与“保留精确事实回忆、罕见标识符复制及代码准确率”之间引入了尚未彻底解决的帕累托权衡（收录于开放问题 `compliant-data-memorization-suppression-tradeoff`）。"
+}

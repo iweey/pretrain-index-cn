@@ -1,0 +1,31 @@
+{
+  "source_sha": "de1dd39d143577f8",
+  "name": "注意力残差与分块注意力残差（Attention Residuals / AttnRes & Block AttnRes）",
+  "summary": "用沿着网络深度维度对先前各层输出执行的可学习 Softmax 注意力（每层配备一个轻量级伪查询向量）取代固定单位权重的残差累加，从而有效缓解 Pre-LN 的深度稀释与隐藏状态幅值无界增长问题。",
+  "ai_guide": {
+    "tldr": "把传统残差“把前面所有层无脑加在一起”升级为“每层自己用 Softmax 挑着看前面哪些层最有用”，让深层网络不再被浅层噪音淹没。",
+    "pain_point": "在标准 Pre-LN Transformer 里，第 50 层的输入是前面 49 层输出直接加总的大杂烩，越往深处向量模长越大，浅层的关键细节被埋没，深层必须喊得越来越大声才能稍微改一点方向（即“深度诅咒”）。这就像接力传话把每个人的笔记全叠在一张纸上写，越写越糊；AttnRes 给每一层配了一个“目录检索员”（伪查询向量），针对当前 token 动态决定从前面哪几个块里提取多少权重的信息，既干净又不会爆模长。",
+    "when_to_care": "当你训练较深（例如 24–80+ 层）的中大型或前沿 MoE 大模型，发现标准 Pre-LN 出现深层表征稀释、后半程收益停滞或隐藏状态幅值飙升时，采用生产友好的 Block AttnRes（把层分成 6–12 个块）几乎能以极低算力开销换来显著的缩放效率提升（已在 Kimi K3 2.8T MoE 上规模化验证）。"
+  },
+  "observations": [
+    {
+      "source_label": "Attention Residuals (Moonshot AI, 2026)",
+      "metric": "val_loss_and_depth_utilization",
+      "delta": "在直至 48B 级大型稀疏 MoE 的受控消融实验中，相比标准 Pre-LN 残差显著改善了 loss 缩放曲线并均衡了各深度的隐藏状态幅值；Block AttnRes 在将显存与通信开销从 O(Ld) 降至 O(Nd) 的同时，保留了近乎全部的 Full AttnRes 收益",
+      "notes": "为每个子层引入一个可学习的伪查询（pseudo-query）向量，对经过 RMSNorm 归一化的分块累积深度状态执行软注意力加权。"
+    },
+    {
+      "source_label": "MoonshotAI/Attention-Residuals official repository",
+      "metric": "implementation_availability",
+      "delta": "开源了 Full AttnRes 与流水线并行友好的 Block AttnRes 的简洁 PyTorch 参考实现",
+      "notes": "支持跨流水线并行（pipeline-parallel）阶段缓存已完成的块摘要状态。"
+    },
+    {
+      "source_label": "Kimi K3: Open Frontier Intelligence (Moonshot AI, 2026)",
+      "metric": "frontier_scaling_efficiency",
+      "delta": "在 2.8T 总参 / 104B 激活参数的 MoE 前沿规模（1M 上下文）上与 Kimi Delta Attention 及 Stable LatentMoE（16/896 路由专家）联合投入生产，助力实现相比 Kimi K2 约 2.5 倍的整体缩放效率提升",
+      "notes": "将验证规模大幅推进至远超最初 48B 级 AttnRes 消融实验的前沿量级；多头深度路由（H=4/8）详见 multi-head-attention-residuals-mhar。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在标准 Pre-LN Transformer 中，每一层读取的都是**固定、无权重的累加和** `h_l = h_0 + sum_{i < l} f_i(h_i)`。随着深度 `L` 增长，浅层输出逐渐被淹没在数十个加法项之下，同时残差流的范数无界增长——迫使更深层必须输出越来越大的幅值，才能稍微推动残差流的方向（即稀释效应 / “深度诅咒 / curse of depth”）。\n\n`denseformer-depth-weighted-average` 曾用*静态*可学习标量替代单位权重，`hyper-connections-mhc` 则将残差流拓宽为 `n` 条并行通道。**Attention Residuals（AttnRes）** 迈出了干净的对偶一步：将残差聚合变为**沿深度轴的输入依赖 Softmax 注意力**。\n\n## 机制与干净架构实现\n\n- **Full AttnRes：** 在第 `l` 层之前，收集所有先前输出 `[h_0, f_1, ..., f_{l-1}]`。对每个来源施加 `RMSNorm`（作为键 `K`），与该子层专属的**单个可学习伪查询向量 `w_l in R^d`** 做点积，沿深度维计算 `softmax`，最后对未归一化的原始值 `V` 加权求和。由于权重构成凸组合（和为 1）且依赖输入数据，隐藏状态幅值天然受控有界，且每一层都能针对当前 token 精准拉取最相关的早期表征！\n- **Block AttnRes（生产变体）：** 缓存全部 `L` 层输出需要 `O(L * B * T * d)` 显存，并彻底破坏流水线并行（PP）的局部性。Block AttnRes 将 `L` 层划分为 `N` 个连续块（例如 48–64 层模型取 `N = 8`）：在每个块内部，各子层输出直接累加到滚动的 `partial_block` 张量中；只有已完成的 `N` 个块摘要（加上词嵌入 `h_0`）会被保留作为深度注意力的键/值。由此显存与 PP 通信开销从 `O(L)` 锐减至 `O(N)`，同时几乎完整保留了 Full AttnRes 的全部 loss 收益。\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\nclass BlockAttnRes(nn.Module):\n    \"\"\"Clean-room Block AttnRes depth-pooling operator (executed before each sub-layer).\"\"\"\n\n    def __init__(self, d_model: int, eps: float = 1e-6):\n        super().__init__()\n        self.proj = nn.Parameter(torch.zeros(d_model))  # zero-init -> uniform depth avg at step 0\n        self.eps = eps\n\n    def _rms_norm(self, x: torch.Tensor) -> torch.Tensor:\n        xf = x.float()\n        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype)\n\n    def forward(self, blocks: list[torch.Tensor], partial_block: torch.Tensor | None) -> torch.Tensor:\n        # blocks: list of completed block summary tensors, each [B, T, d]\n        # partial_block: running sum inside current block (or None at start of block)\n        candidates = blocks + ([partial_block] if partial_block is not None else [])\n        v = torch.stack(candidates, dim=0)            # [N_ctx, B, T, d]\n        k = self._rms_norm(v).float()\n        logits = torch.einsum(\"d,nbtd->nbt\", self.proj.float(), k)\n        alpha = torch.softmax(logits, dim=0).to(v.dtype)\n        return torch.einsum(\"nbt,nbtd->btd\", alpha, v)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **零初始化 `self.proj`：** 对伪查询向量做全零初始化可保证第 0 步跨块的 softmax 权重完全均匀，使早期梯度范数平滑稳定，避免过早坍缩到第 0 层或最新块。将 `self.proj` 从解耦权重衰减（decoupled weight decay）中豁免（或仅使用极轻的衰减）。\n- ***仅*对键 `K` 做归一化，不要归一化值 `V`：** 对深度注意力键 `K` 施加 `RMSNorm`，防止范数较大的深层仅凭幅值垄断注意力 logits；同时保持被聚合的值 `V` 未归一化，让真实信号尺度干净传递。\n- **流水线并行缓存（Pipeline-parallel caching）：** 在 PP 训练中，跨阶段边界传递的已完成块摘要每个块只需发送一次，而无需重复传输每个微层的激活张量。选取 `N = 6–12` 个块刚好能与常见的 PP 阶段数对齐。\n- **重计算与算子融合协同：** 计算深度注意力 logits 对每个候选块仅需一次 `[d]` 点积——FLOP 开销微乎其微，因此 Block AttnRes 是严格受显存带宽受限（memory-bandwidth bound）的算子。扩展至 `10B` 以上时务必融合 stack / RMSNorm / softmax 归约操作。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 取值范围 / 说明 | 作用效果 |\n| --- | --- | --- | --- |\n| `num_blocks`（`N`） | `8` | `6 – 12`（约 `L / 6` 到 `L / 8`） | 权衡显存/通信开销与深度选择粒度 |\n| `proj_init` | `zeros` | 零初始化伪查询 `[d]` | 第 0 步实现均匀深度池化 |\n| `key_norm` | `RMSNorm`（无权重） | 仅归一化 `K`，不归一化 `V` | 防止由范数差异主导注意力分配 |\n| `weight_decay` | `0.0` | 针对 `proj` 向量 | 防止权重衰减将 softmax 拉回均匀分布 |\n\n## 100 步冒烟测试\n\n1. 在第 10 步和第 100 步检查所有层的深度注意力权重 `alpha`：确认它们在第 0 步严格均匀，随后平滑分化（例如中后层通常会同时强烈关注嵌入/浅层块以及最近邻块）。\n2. 绘制各层输出 RMS 随深度的变化曲线：确认彻底消除了普通 Pre-LN 中后层输出无界暴涨的现象。\n3. 核验峰值激活 HBM 增量约为 `~N` 个额外 `[B, T, d]` 张量（绝非 `L` 个张量！）。\n\n## 何时不要使用\n\n- **浅层模型（`L <= 12`）：** 浅层网络几乎不存在深度稀释问题，额外的块缓冲与 softmax 算子很难赚回其显存带宽成本。\n- **缺乏跨块缓冲融合的推理引擎：** 在预填充（prefill）阶段对整个序列批次保留 `N` 个块摘要会额外占用不含 KV 的激活显存（但在单 token 解码阶段开销极小）。"
+}

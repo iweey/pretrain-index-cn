@@ -43,10 +43,23 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     return c.text(content, 200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
   });
 
+  app.get("/health", (c) => c.json({ status: "ok" }, 200));
+
   app.get("/api/v1/graph.json", (c) => {
     const content = assets.getGraphJson();
     if (content === null) return c.json({ error: "graph not built" }, 503);
     return c.text(content, 200, { "Content-Type": "application/json; charset=utf-8" });
+  });
+
+  app.get("/api/v1/glossary.json", (c) => {
+    const content = assets.getGlossaryJson();
+    if (content === null) return c.json({ lang: "zh-CN", count: 0, items: [] }, 200);
+    return c.text(content, 200, { "Content-Type": "application/json; charset=utf-8" });
+  });
+
+  const LangQuerySchema = z.enum(["en", "zh"]).optional().openapi({
+    description: "Display language (en or zh)",
+    example: "zh",
   });
 
   // --- OpenAPI Routes ---
@@ -73,6 +86,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
         sort: z.enum(["relevance", "newest", "oldest", "tier", "name"]).optional(),
         limit: z.coerce.number().int().min(1).max(1000).optional(),
         offset: z.coerce.number().int().min(0).optional(),
+        lang: LangQuerySchema,
       }),
     },
     responses: {
@@ -103,6 +117,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     summary: "Get full technique spec + 1-hop lite-graph neighborhood",
     request: {
       params: z.object({ id: z.string().openapi({ example: "qk-norm" }) }),
+      query: z.object({ lang: LangQuerySchema }),
     },
     responses: {
       200: {
@@ -118,7 +133,8 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
 
   app.openapi(getTechRoute, (c) => {
     const { id } = c.req.valid("param");
-    const item = db.getTechnique(id);
+    const { lang } = c.req.valid("query");
+    const item = db.getTechnique(id, lang);
     if (!item) return c.json({ error: `technique "${id}" not found` }, 404);
     return c.json(item, 200);
   });
@@ -134,6 +150,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
           description: "Comma-separated list of technique IDs",
           example: "muon-optimizer,qk-norm,fp8-blockwise-training",
         }),
+        lang: LangQuerySchema,
       }),
     },
     responses: {
@@ -145,12 +162,12 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
   });
 
   app.openapi(checkStackRoute, (c) => {
-    const { ids } = c.req.valid("query");
+    const { ids, lang } = c.req.valid("query");
     const list = ids
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    return c.json(db.checkStack(list), 200);
+    return c.json(db.checkStack(list, lang), 200);
   });
 
   const lineageRoute = createRoute({
@@ -187,7 +204,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     summary: "Diagnose a live training failure symptom and retrieve ranked interventions + playbooks",
     request: {
       params: z.object({ symptom: z.string().openapi({ example: "loss-spike" }) }),
-      query: z.object({ scale: z.string().optional().openapi({ example: "large" }) }),
+      query: z.object({ scale: z.string().optional().openapi({ example: "large" }), lang: LangQuerySchema }),
     },
     responses: {
       200: {
@@ -199,8 +216,8 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
 
   app.openapi(diagnoseRoute, (c) => {
     const { symptom } = c.req.valid("param");
-    const { scale } = c.req.valid("query");
-    return c.json(db.diagnoseSymptom(symptom, scale), 200);
+    const { scale, lang } = c.req.valid("query");
+    return c.json(db.diagnoseSymptom(symptom, scale, lang), 200);
   });
 
   const listRecipesRoute = createRoute({
@@ -208,6 +225,9 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     path: "/api/v1/recipes",
     tags: ["Recipes"],
     summary: "List composed end-to-end pre-training recipes",
+    request: {
+      query: z.object({ lang: LangQuerySchema }),
+    },
     responses: {
       200: {
         description: "Recipes list",
@@ -217,7 +237,8 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
   });
 
   app.openapi(listRecipesRoute, (c) => {
-    return c.json({ items: db.listRecipes() }, 200);
+    const { lang } = c.req.valid("query");
+    return c.json({ items: db.listRecipes(lang) }, 200);
   });
 
   const diffRecipesRoute = createRoute({
@@ -229,6 +250,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
       query: z.object({
         a: z.string().openapi({ example: "modded-nanogpt-speedrun" }),
         b: z.string().openapi({ example: "deepseek-v3-stack" }),
+        lang: LangQuerySchema,
       }),
     },
     responses: {
@@ -244,8 +266,8 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
   });
 
   app.openapi(diffRecipesRoute, (c) => {
-    const { a, b } = c.req.valid("query");
-    const diff = db.diffRecipes(a, b);
+    const { a, b, lang } = c.req.valid("query");
+    const diff = db.diffRecipes(a, b, lang);
     if (!diff) return c.json({ error: `recipe "${a}" or "${b}" not found` }, 404);
     return c.json(diff, 200);
   });
@@ -257,6 +279,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     summary: "Get full composed recipe with automated lite-graph stack check",
     request: {
       params: z.object({ id: z.string().openapi({ example: "deepseek-v3-stack" }) }),
+      query: z.object({ lang: LangQuerySchema }),
     },
     responses: {
       200: {
@@ -272,7 +295,8 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
 
   app.openapi(getRecipeRoute, (c) => {
     const { id } = c.req.valid("param");
-    const item = db.getRecipe(id);
+    const { lang } = c.req.valid("query");
+    const item = db.getRecipe(id, lang);
     if (!item) return c.json({ error: `recipe "${id}" not found` }, 404);
     return c.json(item, 200);
   });
@@ -282,6 +306,9 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     path: "/api/v1/playbooks",
     tags: ["Diagnostics"],
     summary: "List all diagnostic & hill-climbing playbooks",
+    request: {
+      query: z.object({ lang: LangQuerySchema }),
+    },
     responses: {
       200: {
         description: "Playbooks",
@@ -290,13 +317,19 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     },
   });
 
-  app.openapi(listPlaybooksRoute, (c) => c.json({ items: db.listPlaybooks() }, 200));
+  app.openapi(listPlaybooksRoute, (c) => {
+    const { lang } = c.req.valid("query");
+    return c.json({ items: db.listPlaybooks(lang) }, 200);
+  });
 
   const listOpenProblemsRoute = createRoute({
     method: "get",
     path: "/api/v1/open-problems",
     tags: ["Innovation"],
     summary: "List open pre-training problems, expired bottlenecks, and high-value hypotheses",
+    request: {
+      query: z.object({ lang: LangQuerySchema }),
+    },
     responses: {
       200: {
         description: "Open problems",
@@ -305,7 +338,10 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     },
   });
 
-  app.openapi(listOpenProblemsRoute, (c) => c.json({ items: db.listOpenProblems() }, 200));
+  app.openapi(listOpenProblemsRoute, (c) => {
+    const { lang } = c.req.valid("query");
+    return c.json({ items: db.listOpenProblems(lang) }, 200);
+  });
 
   const listLabsRoute = createRoute({
     method: "get",
@@ -317,6 +353,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
         q: z.string().optional().openapi({ example: "RoCEv2" }),
         accelerator: z.string().optional().openapi({ example: "TPU" }),
         openness: z.string().optional().openapi({ example: "open-weights" }),
+        lang: LangQuerySchema,
       }),
     },
     responses: {
@@ -339,6 +376,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     summary: "Get full frontier lab pre-training dossier, hardware topology table, niche techniques, and sources",
     request: {
       params: z.object({ id: z.string().openapi({ example: "deepseek" }) }),
+      query: z.object({ lang: LangQuerySchema }),
     },
     responses: {
       200: {
@@ -354,7 +392,8 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
 
   app.openapi(getLabRoute, (c) => {
     const { id } = c.req.valid("param");
-    const lab = db.getLab(id);
+    const { lang } = c.req.valid("query");
+    const lab = db.getLab(id, lang);
     if (!lab) return c.json({ error: `lab "${id}" not found` }, 404);
     return c.json(lab, 200);
   });

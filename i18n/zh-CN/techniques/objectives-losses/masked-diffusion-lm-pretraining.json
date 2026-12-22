@@ -1,0 +1,25 @@
+{
+  "source_sha": "ed1682a9c8463bec",
+  "name": "掩码扩散语言模型预训练（MDLM / LLaDA）",
+  "summary": "在双向 Transformer 上用连续时间掩码离散扩散取代因果下一 Token 预测——每条序列独立采样随机掩码比例 `t ~ U(0,1)` 并按 `1/t` 加权交叉熵——已干净扩展至 8B / 2.3T+ Token（LLaDA）并彻底消除自回归的“反转诅咒”。",
+  "ai_guide": {
+    "tldr": "把画画用的扩散模型思路搬到文字上：训练时随机遮住 1% 到 100% 不等的词让双向模型还原，生成时从满屏 `[MASK]` 出发，先填最有把握的词、分批迭代“去噪”出整段话。",
+    "pain_point": "传统自回归 LLM 只能严格从左到右逐字蹦出来，不仅推理受限于串行瓶颈，还会犯经典的“反转诅咒”（知道“A 的母亲是 B”，却答不出“B 的儿子是谁”）；而传统 BERT 永远只遮 15% 的词，没法从零生成连贯长文。掩码扩散语言模型（MDLM / LLaDA）把掩码率改成 0~100% 连续随机采样并配精确的 `1/t` 权重：既具备双向全局视野、彻底治好反转诅咒，又能从全掩码一步步并行吐词生成完整回答。",
+    "when_to_care": "在探索非自回归并行解码、可控文本填空、生物/分子序列建模，或希望攻克“反转诅咒”的前沿架构研究（含与自回归结合的 Block Diffusion）时非常值得关注；但目前纯全局扩散在预训练算力效率与 KV-Cache 复用上仍略逊于成熟因果 AR。"
+  },
+  "observations": [
+    {
+      "source_label": "Simple and Effective Masked Diffusion Language Models: MDLM (Sahoo et al., Cornell, NeurIPS 2024)",
+      "metric": "负 ELBO 困惑度（negative_elbo_perplexity）",
+      "delta": "将离散扩散简化为干净的 Rao-Blackwell 化 1/t 加权掩码交叉熵目标，大幅缩小了与自回归困惑度的差距，同时支持并行迭代解码",
+      "notes": "证明 SUBS 参数化（将 [MASK] 概率置零并原样保留未掩码 Token）对于获得紧凑 ELBO 下界至关重要。"
+    },
+    {
+      "source_label": "Large Language Diffusion Models: LLaDA 8B (Nie et al., NeurIPS 2025)",
+      "metric": "零样本推理与反转诅咒（zeroshot_reasoning_and_reversal_curse）",
+      "delta": "首个从零预训练的 8B 掩码扩散 LLM；在 MMLU/GSM8K/HumanEval 上与 Llama 3 8B 旗鼓相当，同时决定性地解决了自回归“反转诅咒”并支持并行分块/置信度解码",
+      "notes": "采用完全标准的双向 Transformer（无因果掩码！），搭配 RoPE、RMSNorm、SwiGLU 和 GQA。"
+    }
+  ],
+  "body": "## 机制\n\n不同于 BERT（固定掩码 `15%`，无法干净地生成连贯长文本），**掩码扩散语言模型（Masked Diffusion LMs, MDLM / LLaDA）** 为每条训练序列独立采样一个**连续掩码率 `t ~ Uniform(eps, 1.0)`**，以概率 `t` 将每个 Token 独立替换为 `[MASK]`，将序列送入**双向 Transformer**（无因果掩码！），并最小化负对数似然的精确变分上界：\n\n```\nL(theta) = E_{t ~ U(0,1)} [ (1 / t) * sum_{i: x_i masked} -log p_theta(x_0^i | x_t) ]\n```\n\n由于 `t` 覆盖了从 `0.01`（仅遮 1 个词）到 `1.0`（全句遮蔽）的完整区间，同一个双向网络学会了从纯 `[MASK]` 序列一路去噪生成流畅的多段落补全！推理阶段，**最低置信度重掩码（lowest-confidence remasking）** 会以并行块的形式迭代锁定置信度最高的预测 Token。\n\n## 极简干净参考伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef masked_diffusion_loss(model, x0: torch.Tensor, mask_token_id: int, eps: float = 1e-3):\n    # x0: [B, S] clean token IDs; model uses BIDIRECTIONAL attention (is_causal=False)\n    B, S = x0.shape\n    t = torch.rand(B, 1, device=x0.device) * (1.0 - eps) + eps  # [B, 1] in [eps, 1]\n    masked = torch.rand(B, S, device=x0.device) < t\n    xt = torch.where(masked, mask_token_id, x0)\n    logits = model(xt)  # [B, S, V]\n    per_tok = F.cross_entropy(logits.float().transpose(1, 2), x0, reduction=\"none\")  # [B, S]\n    # Weight each masked token by 1/t (exact continuous-time ELBO weight!)\n    weights = masked.float() / t\n    return (per_tok * weights).sum() / (B * S)\n```\n\n## 超参数旋钮与安全默认值\n\n- **对偶 / 低差异 `t` 采样（关键降方差技巧！）：** 不要用独立随机 `rand(B)`，而是在批次内对 `t` 做均匀分层采样（`(arange(B) + rand(B)) / B`）——在不改变无偏 ELBO 的前提下大幅降低梯度方差！\n- **随机序列长度截断（LLaDA 技巧）：** 偶尔采样较短的可变序列长度（占 1% 的批次），让模型在生成变长回答时学会恰当放置 `<EOS>`。\n\n## 100 步冒烟测试\n\n- 验证已开启**双向注意力（`is_causal=False`）**，确认未掩码 Token 对损失的贡献严格为 `0`，并检查在分层的 `t` 区间（`0.1, 0.3, 0.5, 0.7, 0.9`）上蒙特卡洛 NLL 估计值均平稳下降。\n\n## 权衡、失效模式与规模行为\n\n- **相比 AR 的算力效率差距：** 因为每步只监督被掩码的 `t` 比例（平均 50% 的 Token），且在全局双向扩散步之间缺乏标准因果 KV-Cache 复用，纯掩码扩散目前需要比 AR 略多的预训练 FLOPs 才能追平似然值——这也催生了 **分块扩散（Block Diffusion）** 混合架构（块间每 32–64 个 Token 保持因果以精确兼容 KV-Cache，块内执行双向扩散！）。"
+}

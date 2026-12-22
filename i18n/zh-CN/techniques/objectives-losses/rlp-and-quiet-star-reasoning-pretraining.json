@@ -1,0 +1,25 @@
+{
+  "source_sha": "b3e98c573b771db1",
+  "name": "无验证器强化学习与内部思考预训练（RLP 与 Quiet-STaR）",
+  "summary": "将强化学习（RL）与隐式推理直接引入预训练与中训阶段：把采样出的思维链（RLP）或逐 Token 并行内部思考（Quiet-STaR）视为探索性动作，并以对后续真实文本 Token 的无验证器稠密信息增益作为奖励信号。",
+  "ai_guide": {
+    "tldr": "不等到后训练，直接在预训练读普通文本时就让模型“先在心里打草稿思考一下，再预测下一个词”，思考得越有助于猜对下文就给正奖励。",
+    "pain_point": "传统预训练像闭着眼睛脱口而出，不会停下来推理；而后训练 RL 又高度依赖昂贵的数学/代码标准答案验证器。这就好比做阅读理解时，学生每读一句话都在草稿纸上写几行推演，只要推演能让他更准地猜出下一句，就自我打赏，无需老师批改标准答案。",
+    "when_to_care": "适合在模型已经具备基础语言能力后的预训练后期或中训（Mid-Training）阶段引入，用以增强数学、科学与深层逻辑推理底子；不适合从随机初始化第 0 步开始用。"
+  },
+  "observations": [
+    {
+      "source_label": "RLP：强化学习作为预训练目标（Hatamizadeh 等，NVIDIA/CMU/Stanford，ICLR 2026）",
+      "metric": "数学、科学与推理基准评测",
+      "delta": "使用无验证器的稠密信息增益奖励（带 CoT 与裸上下文预测下一 Token 的对数概率差）构建了持久的推理增益，且该收益在后续后训练/RLVR 中得以保持并进一步放大",
+      "notes": "可直接应用于普通原始文本流，无需依赖带标准答案的问题验证器。"
+    },
+    {
+      "source_label": "Quiet-STaR：语言模型学会在开口前先思考（Zelikman 等，2024）",
+      "metric": "GSM8K 与 CommonsenseQA 零样本准确率",
+      "delta": "在 7B 模型上对未来 Token 对数似然提升使用 REINFORCE，借助逐 Token 并行内部思考采样显著提升了零样本 GSM8K 与 CommonsenseQA 准确率",
+      "notes": "需要引入可学习的 `<|startofthought|>`/`<|endofthought|>` 特殊词元以及融合思考条件与基础 Logits 的混合头。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准预训练将每一次 Token 预测都视为毫无内部思考的单次前向传播，把强化学习与多步推理推迟到了后训练阶段（RLHF/RLVR），而后者又强依赖稀缺的特定领域验证器（如数学判题器或代码单元测试）。**RLP** 与 **Quiet-STaR** 通过把**普通原始文本**直接改造成稠密、无验证器的强化学习环境来打破这一限制：在预测真实下文 Token $x_{t+1}$ 之前，模型先生成一段探索性思考/思维链 $z_t$，并根据 $z_t$ 让 $x_{t+1}$ 预测概率提升了多少（即信息增益）来获得奖励。\n\n## 机制与从零架构\n\n给定前缀上下文 $x_{\\le t}$ 与真实下一 Token $x_{t+1}$（或短未来窗口 $x_{t+1:t+k}$）：\n\n1. **基线对数似然（无思考）：** 计算 $b_t = \\log p_{\\text{ref}}(x_{t+1} \\mid x_{\\le t})$（截断梯度 / 使用 EMA 参考基线）。\n2. **探索性思考采样（Rollouts）：** 采样 $G$ 条推理链 $z_t^{(g)} \\sim \\pi_\\theta(\\cdot \\mid x_{\\le t})$（在 Quiet-STaR 中采用并行注意力掩码，在 RLP 中采用组采样与类 GRPO 优势归一化）。\n3. **信息增益奖励：** 按每条思考对真实下文的似然提升打分：\n\n$$\nr^{(g)} = \\log p_\\theta\\big(x_{t+1} \\mid x_{\\le t},\\, z_t^{(g)}\\big) - \\log p_{\\text{ref}}\\big(x_{t+1} \\mid x_{\\le t}\\big)\n$$\n\n4. **策略梯度 + 交叉熵更新：** 在组内计算归一化优势 $A^{(g)} = (r^{(g)} - \\bar{r}) / (\\sigma_r + \\epsilon)$，利用 REINFORCE / PPO / GRPO 裁剪目标更新思考策略（搭配 KL 惩罚防止分布漂移），并可选保留真实下文的标准 CE 损失以维持基础生成校准。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef rlp_information_gain_step(\n    base_next_logprob: torch.Tensor,     # [B] log p_ref(x_{t+1} | x_{<=t}), detached\n    thought_next_logprobs: torch.Tensor, # [B, G] log p_theta(x_{t+1} | x_{<=t}, z^(g))\n    thought_seq_logprobs: torch.Tensor,  # [B, G] sum log pi_theta(z^(g) | x_{<=t})\n    ref_thought_logprobs: torch.Tensor,  # [B, G] detached ref policy logprob for KL\n    kl_beta: float = 0.01,\n    ce_weight: float = 1.0,\n):\n    # Dense verifier-free information-gain reward\n    with torch.no_grad():\n        rewards = thought_next_logprobs.detach() - base_next_logprob[:, None]  # [B, G]\n        mean_r = rewards.mean(dim=-1, keepdim=True)\n        std_r = rewards.std(dim=-1, keepdim=True).clamp_min(1e-4)\n        advantages = (rewards - mean_r) / std_r\n\n    # Policy gradient on sampled CoT + simple KL penalty (Schulman k3 estimator)\n    pg_loss = -(advantages * thought_seq_logprobs).mean()\n    log_ratio = (ref_thought_logprobs - thought_seq_logprobs).clamp(-10.0, 10.0)\n    kl_loss = (torch.exp(log_ratio) - log_ratio - 1.0).mean()\n    # Prediction loss encouraging model to actually use generated thoughts\n    pred_ce = -thought_next_logprobs.mean()\n    return pg_loss + kl_beta * kl_loss + ce_weight * pred_ce\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **奖励作弊 / 思考坍缩：** 若缺少 KL 正则（`kl_beta > 0`）与裁剪/中心化，思考内容会迅速退化为空白模板或把 Logits 偏向高频词的乱码串。需持续监控思考熵和平均信息增益 `rewards.mean()`。\n- **采样算力开销巨大：** 在**每个** Token 位置生成 `G = 4–16` 条长度为 `T_think = 16–2048` 的思考，会使每观察 1 个文档 Token 的 FLOPs 比普通 CE 高出几个数量级。实践中 RLP 仅在预训练后期/中训阶段的高价值推理文档上抽取特定位置/窗口执行。\n- **冷启动失效：** 从随机初始化直接跑 RLP/Quiet-STaR 只会产生无意义乱码和纯梯度噪声。务必从已具备连贯语言能力的预训练检查点（已见 `>= 100B+` Token 或成熟基座）起步。\n- **思考长度失控或坍缩：** 需要对重复/退化思考加惩罚或设定思考长度上限，并每隔几百步人工抽查解码出来的思考文本。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 安全默认值 | 常见范围 | 耦合与调优说明 |\n|---|---|---|---|\n| `group_size` (`G`) | `4 – 8` | `2 – 16` | 增大 `G` 可降低 REINFORCE/GRPO 优势估计方差，但采样成本线性上升。 |\n| `kl_beta` | `0.01 – 0.04` | `0.001 – 0.1` | 过低易引发思考乱码；过高则会锁死探索空间。 |\n| `think_budget` | `8 – 16`（Quiet-STaR）/ `256 – 2048`（RLP） | `4 – 2048` | 需与可用推理采样吞吐匹配。 |\n| `mix_ratio_ce` | 始终保留标准 CE 分支（`>= 50%` 批次或 `ce_weight=1.0`） | `0.5 – 1.0` | 防止非推理文本上的基础词元分布发生漂移。 |\n\n## 100 步冒烟测试\n\n1. 确认 `rewards.mean()` 从接近 `0.0` 起步（初期随机思考约一半帮忙、一半帮倒忙），并在 100–300 步内稳定转为**正值**（`> +0.05` nats）。\n2. 打印 5 条真实提示词解码出的思考文本：确认其可读、非空且与上下文语义相关（未陷入单 Token 复读或输出填充符）。\n3. 断言 `base_next_logprob.requires_grad == False` 且 `advantages.requires_grad == False`（杜绝梯度通过基线作弊）。\n\n## 何时不该使用\n\n- **切勿**从第 0 步开始或在数万亿 Token 的 Stage 1 全量语料上使用——早期预训练阶段采用教师强制 CE 加精选合成 CoT（`reasoning-cot-midtraining-corpora`）的每 FLOP 性价比高得多。\n- 在缺乏高效推理/采样批处理支持、显存或吞吐严重受限的集群上应避免使用。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "89bab2abc80be8f0",
+  "name": "选择性激活检查点（仅重算高显存、低算力开销算子）",
+  "summary": "不再采用逐层全量激活检查点（额外消耗约 ~33% FLOPs），而是仅重算显存占用大但计算极廉价的激活（归一化、激活函数、注意力/上投影输出），同时保留昂贵的 GEMM 输入，从而仅以 <5%–10% 的算力开销将峰值 HBM 削减 50%–70%。",
+  "ai_guide": {
+    "tldr": "显存不够时别把整层 Transformer 全丢了重算（那样要慢 33%），而是“挑肥拣瘦”：把最占显存但重算极快的轻量操作（如 RMSNorm、SwiGLU、RoPE）扔了重算，把耗时大户矩阵乘法（GEMM）留下来，就能用不到 10% 的时间换回 50%–70% 的显存！",
+    "pain_point": "训练大模型就像整理搬家行李：全量激活检查点相当于把所有东西全扔了、到了新家重新花大价钱买一遍，虽然行李轻了，但多花 33% 的算力时间。其实 Transformer 里 90% 的时间都在算大矩阵乘法，而最占显存空间的往往是 RMSNorm、SiLU、RoPE 这些算起来一眨眼就完的“蓬松大棉被”。选择性激活检查点（SAC）把珍贵难算的“精密仪器”（大矩阵乘）留着，只把蓬松好重算的“棉被”扔了现做，省出大半显存还能把 batch size 翻倍，端到端反而跑得更快。",
+    "when_to_care": "在几乎所有中大型（7B–500B+）和长上下文 Transformer 预训练中，只要显存开始紧张，都应该优先上选择性激活检查点（SAC），而不是直接开全层重计算。"
+  },
+  "observations": [
+    {
+      "source_label": "Training Deep Nets with Sublinear Memory Cost (Chen et al.)",
+      "metric": "激活显存（activation_memory）",
+      "delta": "通过全量检查点以约 1 次额外前向传播（~33% FLOP）的代价将激活显存从 O(L) 降至 O(sqrt(L))",
+      "notes": "2016 年全量梯度检查点的经典奠基工作。"
+    },
+    {
+      "source_label": "Reducing Activation Recomputation in Large Transformer Models (Korthikanti et al., NVIDIA)",
+      "metric": "显存与吞吐（memory_and_throughput）",
+      "delta": "选择性重计算以约 ~4%–10% 的算力代价（对比全层重计算的 ~33%）削减高达 70% 的激活显存，在 175B–530B 模型上将端到端吞吐最高提升 30%",
+      "notes": "与序列并行（SP）结合后，成为 Megatron-LM、TorchTitan 和 DeepSeek-V3 的标准显存配方。"
+    }
+  ],
+  "body": "## 机制\n\n在 Transformer 块中，**并非所有保存的激活都拥有相同的计算/字节比（FLOP-per-byte）**：\n- 大型线性 GEMM（`QKV`、`W_O`、`W_gate/up`、`W_down`）占据了 `>90%` 的 FLOPs，因此在反向传播时重算它们（全量检查点）会白白烧掉约 ~33% 的额外单步时间。\n- 逐元素 / 显存带宽受限算子（`RMSNorm`、`RoPE`、`SiLU/SwiGLU` 门控、dropout、`MLP` 中间激活以及 `MLA` 上投影）占用了极大比例的激活 HBM 字节数，但重算它们几乎不消耗任何 Tensor Core FLOPs！\n\n**选择性激活检查点（Selective Activation Checkpointing, SAC）** *仅*对高字节/低 FLOP 算子设置检查点（或通过 PyTorch 的 `create_selective_checkpoint_contexts` / TorchTitan `op_sac` 策略每 `k` 个 GEMM 重算一次），让你能以极小的算力代价塞下更大的微批次（从而提升 GEMM 算术强度与 MFU！）。\n\n## 极简净室伪代码\n\n```python\nimport torch\nfrom torch.utils.checkpoint import checkpoint, CheckpointPolicy, create_selective_checkpoint_contexts\n\n_SAVE_FLASH_OPS = (\n    torch.ops.aten._scaled_dot_product_flash_attention.default,\n    torch.ops.aten._scaled_dot_product_efficient_attention.default,\n)\n\n# PyTorch Op-Level SAC: save every 2nd mm/addmm + FlashAttention; recompute all elementwise/norm/RoPE ops!\ndef sac_policy_fn(ctx, op, *args, **kwargs):\n    if op in _SAVE_FLASH_OPS:\n        return CheckpointPolicy.MUST_SAVE\n    if op in (torch.ops.aten.mm.default, torch.ops.aten.addmm.default):\n        ctx.mm_count = getattr(ctx, \"mm_count\", 0) + 1\n        return CheckpointPolicy.MUST_SAVE if ctx.mm_count % 2 == 1 else CheckpointPolicy.PREFER_RECOMPUTE\n    return CheckpointPolicy.PREFER_RECOMPUTE\n\ndef run_block_with_sac(block, x):\n    return checkpoint(block, x, use_reentrant=False, context_fn=lambda: create_selective_checkpoint_contexts(sac_policy_fn))\n```\n\n## 超参数旋钮与安全默认值\n\n- **始终设置 `use_reentrant=False`**：旧版 `use_reentrant=True` 会静默破坏 `torch.compile`、FSDP2 以及不带 `requires_grad=True` 的输入。\n- **DeepSeek-V3 选择性配方**：在反向传播时仅重算 `RMSNorm`、`MLA` 上投影和 `SwiGLU` 激活——完全无需重算 GEMM，同时大幅削减激活 HBM。\n\n## 100 步冒烟测试\n\n- 对比 `no_ckpt`、`selective_sac` 和 `full_ckpt` 三种模式下的 `torch.cuda.max_memory_allocated()` 与 `tokens/sec`。健康的 SAC 能将峰值 HBM 降低 `40–65%`，同时单步耗时保持在 `no_ckpt` 的 `5–10%` 以内（而且一旦你将微批次大小翻倍，端到端吞吐往往反而*更快*！）。\n\n## 权衡、失效模式与规模表现\n\n- 如果你拥有充裕的 HBM 富余空间（例如在 H100 80GB 上跑 `<1B` 竞速实验），请彻底关闭检查点以最大化原始单步速度。\n- 当使用 `dropout > 0` 时（在现代 LLM 预训练中较少见，通常设 `dropout = 0.0`），务必确认检查点内部已开启 RNG 状态保存。"
+}

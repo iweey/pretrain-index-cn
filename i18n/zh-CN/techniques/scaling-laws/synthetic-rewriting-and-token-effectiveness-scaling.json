@@ -1,0 +1,25 @@
+{
+  "source_sha": "26576e33e209e792",
+  "name": "算力-数据（CD）与合成改写缩放定律（Compute-Data & Synthetic Rewriting Scaling Laws）",
+  "summary": "通过非常数的 token 有效性函数 eta（CD 缩放）统一算力最优与数据最优缩放定律，并在显式计入改写生成 FLOPs 的前提下建模最优合成改写比例；研究表明，采用 32% 改写数据训练的 22B 模型预测损失误差在 1.1% 以内，且仅用改写器 1/10 的训练算力就在多个网页领域超越了改写器本身。",
+  "ai_guide": {
+    "tldr": "科学计算“重复刷老数据”和“用大模型改写合成数据”到底值多少新鲜数据，并把生成改写数据的算力成本也算进总账，帮你确定最优合成数据配比。",
+    "pain_point": "天然高质量网页数据快用光了，但把同一批数据多刷几遍（多 epoch）或用大模型改写成教科书风格（合成数据）究竟值不值？早期定律把改写数据当成固定折扣，还假装“生成改写数据不要电费”。这就像开餐厅研发菜谱：直接买新鲜食材最贵，把边角料重炒（多 epoch）口感会递减，请大厨重新烹调（合成改写）要付厨师工资（推理 FLOPs）——这套定律帮你精确算出在不同规模预算下，花多少钱请大厨改写食材才能做出最划算的满汉全席。",
+    "when_to_care": "当你手头的去重自然语料受限、打算大规模引入 LLM 改写合成数据或进行多 epoch 训练，并且需要精确核算“改写推理算力 + 学生训练算力”的总账时，应当采用这套缩放定律。"
+  },
+  "observations": [
+    {
+      "source_label": "Bridging Compute- and Data-Optimal Pretraining（Qin 等人，2026）",
+      "metric": "token_effectiveness_eta_fit",
+      "delta": "在 14M–600M 模型上拟合了针对多 epoch 重复与改写的非常数 token 有效性函数 eta；eta 联合依赖于模型规模、单参数 token 比例与衍生数据体量，并随语料规模扩大而趋于饱和",
+      "notes": "将预训练划分为算力受限（compute-bound）、数据受限（data-bound）与模型受限（model-bound）三种区间。"
+    },
+    {
+      "source_label": "Rewriting Scaling Laws for Synthetic Data（Roberts 等人，2026）",
+      "metric": "loss_forecast_and_optimal_rewrite_fraction",
+      "delta": "计入改写算力成本后，最优改写比例从 3e18 FLOPs 时的 <10% 上升至 1e22 FLOPs 时的 32%；22B 外推结果落在预测损失的 1.1% 误差内，且仅耗费改写器 1/10 的训练算力就在多个网页领域的 BPB 上超越了改写器",
+      "notes": "在数据受限区间，使用同规模模型进行自我改写（self-rewrites）在直至 3B 的所有模型规模上都击败了纯自然数据训练。"
+    }
+  ],
+  "body": "## 机制\n\n经典的 `chinchilla-isoflop-scaling` 假设新鲜数据取之不尽，而 `data-constrained-epoch-scaling` 则为重复自然 token 引入了静态的 epoch 衰减因子。2026 年的两项缩放定律框架将其推广到了现代**衍生数据（derived data）**（多 epoch 重复与基于真实文档的 LLM 合成改写）：\n\n1. **算力-数据（CD）缩放定律**：定义一个 **token 有效性函数** $\\eta \\in [0, 1]$，将衍生 token 数量 $D_{\\text{derived}}$ 折算为等效新鲜 token 数量 $D_{\\text{eff}}$：\n\n$$\nD_{\\text{eff}} = D_{\\text{fresh}} + \\eta(N, D/N, D_{\\text{derived}}) \\cdot D_{\\text{derived}}\n$$\n\n在 Dolma-3（`14M–600M`）上的实证拟合表明 $\\eta$ 并非恒定常数：它同时取决于模型规模 $N$、单参数 token 比 $D/N$ 以及衍生数据总量，并随着语料库扩大而趋于饱和。\n\n2. **计入算力成本的改写缩放定律（Compute-Charged Rewriting Scaling Laws）**：**在把生成改写数据消耗的 FLOPs 显式计入总算力 $C$ 的前提下**，根据模型规模、总 token 数、改写比例 $r$ 与自然数据 epoch 数预测最终损失。即便把生成算力全额算入成本，最优改写比例仍会随规模显著上升（从 $3 \\times 10^{18}$ FLOPs 时的 `<10%` 升至 $10^{22}$ FLOPs 时的 `32%`）。\n\n## 极简净室伪代码\n\n```python\ndef effective_unique_tokens(n_fresh: float, n_derived: float, eta: float) -> float:\n    \"\"\"CD-scaling effective token count: eta in [0, 1] discounts derived/repeated tokens.\"\"\"\n    eta = max(0.0, min(1.0, eta))\n    return n_fresh + eta * n_derived\n\ndef compute_charged_rewrite_tokens(\n    compute_budget: float,\n    n_params: float,\n    rewrite_frac: float,\n    rewrite_flops_per_tok: float,\n) -> tuple[float, float]:\n    \"\"\"Allocates total FLOPs C between training tokens (6*N*D) and generating r*D rewrite tokens.\"\"\"\n    train_flops_per_tok = 6.0 * n_params\n    eff_flops_per_tok = train_flops_per_tok + rewrite_frac * rewrite_flops_per_tok\n    d_total = compute_budget / eff_flops_per_tok\n    return d_total * (1.0 - rewrite_frac), d_total * rewrite_frac\n```\n\n## 超参数旋钮与安全默认值\n\n- **算力受限下的改写比例**：在小型代理实验（`~3e18` FLOPs）中将改写预算控制在 `<10%`，随着总训练算力逼近 `1e22` FLOPs 逐步上调至 `~30%`（除非这份改写语料会被摊销到多个下游学生模型训练中，否则务必扣除改写器的推理 FLOPs）。\n- **数据受限下的自我改写**：当独立自然 token 耗尽且没有更强的外部改写器时，用基于该种子集预训练出的同规模模型去改写种子文档，其效果可以超越单纯对自然数据多跑几个 epoch（已在最高 `3B` 规模上得到验证）。\n- **分领域评测**：务必将留出的自然网页领域验证 BPB 与合成风格评测分开度量，以验证学生模型确实在真实分布上超越了改写器，而非仅仅过拟合了改写文风。\n\n## 100 步冒烟测试\n\n- 在纸面和预算脚本中核对精确的 FLOP 账目：`6 * N * (D_nat + D_rw) + D_rw * FLOPs_per_gen_tok <= C_budget`，并确认只有在干净去重的自然种子分片锁定之后，`D_rw` 才为非零值。\n- 在外推至多节点规模之前，先在相等的*总* FLOPs（含改写推理算力）下跑一个小型对比阶梯，比较 `r = 0.0`、`0.15` 和 `0.30`。\n\n## 权衡、失效模式与规模表现\n\n- **忽略改写器成本摊销**：一次性小规模训练很难赚回超大外部改写器的推理开销；而前沿实验室将同一份改写语料摊销给数十次训练任务时，最优改写比例会大幅上移。\n- **无约束的多代递归坍缩**：两篇论文验证的都是基于真实语料的**单代有源改写**（grounded rewriting）；脱离真实源文档锚点、在合成数据上递归生成合成数据依然存在极高的模型坍缩风险。\n"
+}

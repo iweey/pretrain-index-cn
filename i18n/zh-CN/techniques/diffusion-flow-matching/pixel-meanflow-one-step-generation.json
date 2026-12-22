@@ -1,0 +1,19 @@
+{
+  "source_sha": "11164f159003e173",
+  "name": "像素级 MeanFlow（pMF）：无潜空间单步图像生成（Pixel MeanFlow: One-Step Latent-Free Image Generation）",
+  "summary": "通过将网络输出空间（经由 $x$-prediction 落在低维干净图像流形上）与损失空间（经由流形到速度的代数桥接计算 MeanFlow 平均速度）显式解耦，实现了单步（1-NFE）无潜空间的像素级图像生成，在 ImageNet 256x256 上达到 2.22 FID、512x512 上达到 2.48 FID。",
+  "ai_guide": {
+    "tldr": "既不要 VAE 压缩包，也不要多步慢慢去噪——直接一步在原始像素上画高清图！窍门是让网络直接吐出“干净图片”本身，再通过一个简单公式转换成平均速度去算 MeanFlow 损失。",
+    "pain_point": "此前单步生成（MeanFlow）离不开提前训好的 VAE 潜空间，而去掉 VAE 的像素级扩散（JiT）又得走几十步去噪。如果硬让像素级大 patch 网络直接预测平均速度，高维噪声会把网络撑爆；pMF 把“网络输出什么”和“损失监督什么”拆开，两全其美。",
+    "when_to_care": "适合正在探索“端到端零 VAE + 极速单步推理”前沿图像生成架构的研究者与团队；目前已在 256px 和 512px ImageNet 上验证强劲，但在 2K–4K 超高清与长视频前沿规模上仍待进一步检验。"
+  },
+  "observations": [
+    {
+      "source_label": "One-step Latent-free Image Generation with Pixel Mean Flows（Lu 等人，2026）",
+      "metric": "one_step_pixel_space_fid",
+      "delta": "无需预训练 VAE，直接在原始像素空间以 1-NFE 采样实现 ImageNet 256x256 FID 2.22 与 512x512 FID 2.48",
+      "notes": "首次强劲证明了无潜空间像素生成与单步 MeanFlow 采样可以同时兼得。"
+    }
+  ],
+  "body": "## 机制原理\n\n2025 年的两条研究主线分别攻克了扩散模型的不同瓶颈：`meanflow-one-step-generation` 在潜空间内通过平均速度回归把多步 ODE 采样压缩成了 1-NFE，而 `pixel-space-diffusion-transformers-jit-pixnerd`（`JiT`）则证明大 patch 像素 ViT 只要预测干净数据 `x`（而非满秩环境噪声或速度）就能彻底抛弃 VAE。\n\n**像素级 MeanFlow（`pMF`）** 通过**显式解耦网络输出空间与损失空间**将二者统一起来：\n\n1. **输出空间（`x`-prediction）：** 网络直接预测位于低维自然图像流形上的干净像素图像 `x_pred`。\n2. **流形到平均速度变换：** 通过简单的代数桥接公式，将 `x_pred`（连同带噪状态 `z_t` 及区间端点 `(r, t)`）转换为对应的平均速度场 `u(z_t, r, t)`。\n3. **损失空间（MeanFlow）：** 在速度空间中利用前向模式 JVP 计算标准的 stop-gradient MeanFlow 回归损失，从而在无需训练或维护独立 VAE 的情况下保留 1-NFE 单步生成能力。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef pmf_x_to_avg_velocity(\n    x_pred: torch.Tensor,\n    z_t: torch.Tensor,\n    t: torch.Tensor,\n    t_clip: float = 0.05,\n) -> torch.Tensor:\n    \"\"\"Bridge pMF's manifold output x_pred = x_theta(z_t, r, t) to average velocity u(z_t, r, t).\n\n    Convention (t=0 clean, t=1 noise): x(z_t, r, t) = z_t - t * u(z_t, r, t) for all r in [0, t],\n    where interval endpoint r enters via network conditioning on x_pred.\n    \"\"\"\n    denom = t.view(-1, *([1] * (z_t.ndim - 1))).float().clamp_min(t_clip)\n    return (z_t.float() - x_pred.float()) / denom\n```\n\n## 超参数旋钮与安全默认值\n\n- **严格分离 `output` 与 `loss` 空间：** 当 `patch_dim >= d_model` 时，绝不要把网络原始输出头切回直接预测像素空间平均速度 `u`；始终输出 `x_pred` 并在损失函数内部做解析变换。\n- **区间分母保护（`t_clip`）：** 在 `float32` 下将桥接公式的分母截断远离零，防止在接近干净端点处引爆速度梯度。\n- **JVP 算子兼容性：** 使用 PyTorch `math` SDPA 或支持 JVP 的核以穿透注意力块完成前向模式微分（与 `meanflow-one-step-generation` 约束完全一致）。\n\n## 100 步冒烟测试\n\n- **精确桥接恒等检查：** 令 `x_pred = x_0`、`r = 0`、`z_t = (1 - t) * x_0 + t * eps`，断言 `pmf_x_to_avg_velocity(x_0, z_t, t)` 在 `float32` 数值容差内（`< 1e-5`）严格等于 `eps - x_0`。\n- **1-NFE 像素过拟合测试：** 确认一个小 batch 能在 `1` 个采样步内干净过拟合，JVP 切线全程有限且不存在 patch 边界棋盘格接缝。\n\n## 权衡、失效模式与规模表现\n\n- **训练开销：** 计算 `torch.func.jvp` 会引入额外算力与显存开销，且限制使用不支持 JVP 的原厂融合 FlashAttention 反向核。\n- **超高清分辨率扩展：** 目前已在 ImageNet `256×256` 和 `512×512` 上验证有效；将 1-NFE 无潜空间像素生成扩展到 `2K–4K` 图像或长视频在前沿规模上尚未经过充分检验。"
+}

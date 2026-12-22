@@ -1,0 +1,25 @@
+{
+  "source_sha": "bbdc59220bd378d5",
+  "name": "带动量的 SGD 与 Nesterov 加速动量（SGD with Polyak & Nesterov Momentum）",
+  "summary": "经典的一阶加速梯度下降法（Polyak 1964、Nesterov 1983、Sutskever 2013），通过速度累积抑制高曲率方向的震荡——历史上在 Transformer 上被 AdamW 超越，却作为 DiLoCo 不可或缺的外层优化器与 Muon 内部速度项在前沿大模型预训练中焕发新生。",
+  "ai_guide": {
+    "tldr": "深度学习最经典的“滚雪球”加速法（Polyak 动量）加上“先探一步再刹车”的前瞻技巧（Nesterov）；虽然直接用来训 Transformer 会扑街，但它如今正是 Muon 和 DiLoCo 两大明星技术跳动的心脏。",
+    "pain_point": "朴素梯度下降在狭长山谷里容易左右来回弹跳、前进缓慢；加上动量就像推着一颗重球滚下山坡，左右震荡相互抵消，沿谷底加速滑行；Nesterov 更聪明，先按当前速度往前“偷看一步”再算坡度，能提前感知上坡并刹车防冲过头。虽然 Transformer 各层坡度差异极大导致裸跑 SGD+动量彻底打不过 AdamW，但只要给它配上矩阵正交化（Muon）或内层 AdamW（DiLoCo），这台老引擎反而跑赢了纯 AdamW。",
+    "when_to_care": "千万不要直接用裸 SGD+Momentum 去预训练 Transformer 语言模型（会比 AdamW 落后超过 0.3 nats）；但只要你用 Muon、DiLoCo 或训练传统 CNN/ResNet，就必须深刻理解并正确开启 Nesterov 动量。"
+  },
+  "observations": [
+    {
+      "source_label": "On the Importance of Initialization and Momentum in Deep Learning（Sutskever et al., ICML 2013）",
+      "metric": "deep_optimization_convergence",
+      "delta": "证明 Nesterov 动量（mu=0.9–0.99）结合精心初始化，仅以一阶计算成本即可在深度网络上匹敌二阶 Hessian-Free 优化",
+      "notes": "成为此后十年 CNN/ResNet 的标准优化器，但在 Transformer 上因注意力/MLP/词嵌入间极端的块状 Hessian 异质性而陷入困境。"
+    },
+    {
+      "source_label": "DiLoCo（Douillard et al., 2023）与 Muon（Jordan et al., 2024）",
+      "metric": "modern_revival",
+      "delta": "Nesterov 动量在 2024–2026 前沿预训练中强势复兴，分别担任（a）DiLoCo 必备的跨岛外层优化器（lr=0.7, mu=0.9）以及（b）Muon 正交化前的 Nesterov 速度项（mu=0.95）",
+      "notes": "典型的“旧瓶颈失效后的复兴”案例：裸 SGD-M 在无预条件 Transformer 上停滞不前，但 Nesterov 速度一旦搭配谱正交化（Muon）或内层 AdamW（DiLoCo），反而击败了纯 AdamW！"
+    }
+  ],
+  "body": "## 机制\n\nPolyak 重球动量（heavy-ball momentum）对梯度做指数移动平均积分 `v_t = mu * v_{t-1} + g_t`（`w_t = w_{t-1} - lr * v_t`）。**Nesterov 加速梯度（Nesterov Accelerated Gradient, NAG）**则在前瞻位置处求梯度（等价于构造前瞻更新 `u_t = g_t + mu * v_t`），引入了相位超前，从而有效抑制沿陡峭山谷壁的过冲。\n\n尽管裸 SGD+动量在独立训练 Transformer 时远不及 `adamw-decoupled`（由于词嵌入、注意力和 FFN 之间存在极端的分块 Hessian 尺度差异），Nesterov 动量仍然是 `muon-optimizer`（正交化 Nesterov 动量）与 `diloco-and-low-comm-training`（外层伪梯度 Nesterov 同步）两大技术的核心数学引擎。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef nesterov_momentum_buffer(g: torch.Tensor, v: torch.Tensor, mu: float = 0.95) -> torch.Tensor:\n    # Exact Nesterov lookahead direction used inside Muon and DiLoCo outer updates\n    v.mul_(mu).add_(g)\n    return g.add(v, alpha=mu)\n```\n\n## 超参数旋钮与安全默认值\n\n- **在 Muon 内部：** `mu = 0.95`（在 `modded-nanogpt` 中于前 300 步从 `0.85 -> 0.95` 预热！）。\n- **在 DiLoCo 外层循环中：** `outer_mu = 0.9`，`outer_lr = 0.7`。\n\n## 100 步冒烟测试\n\n- 在 Muon/DiLoCo 消融中检查高动量（`0.95`）下的步间验证 Loss 方差是否更平滑，从而验证 `nesterov=True` 优于 `nesterov=False`。\n\n## 权衡、失效模式与规模表现\n\n- **切勿在没有分块预条件（`adamw-decoupled` 或 `muon-optimizer`）的情况下对 Transformer LLM 使用裸 SGD+动量：** 词嵌入与注意力模块会停滞不前，落后 AdamW 超过 `>0.3` nats。"
+}

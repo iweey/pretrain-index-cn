@@ -1,0 +1,25 @@
+{
+  "source_sha": "3eac0fa376732105",
+  "name": "无位置编码（NoPE）与交错式 RoPE/NoPE（iRoPE）",
+  "summary": "利用因果注意力掩码自带的隐式位置顺序，在全局注意力层上完全省去显式位置编码（NoPE），仅在局部/分块注意力层上保留 RoPE（即 iRoPE），从而在不发生 RoPE 频率漂移的情况下显著提升超长上下文外推能力。",
+  "ai_guide": {
+    "tldr": "既然因果注意力天生就能靠“往前能看到几个词”隐式数清位置，那就每隔几层把 RoPE 摘掉（做成 NoPE），让局部层靠 RoPE 精确定位、全局层甩掉频率包袱去处理百万字长文本。",
+    "pain_point": "当上下文从 8K 拉伸到 100 万甚至 1000 万 token 时，RoPE 的正弦旋转角会遇到训练时从未见过的超远相位组合，导致长距离注意力崩溃。这就像老式机械表盘只刻到 12 点，硬要它数清几千小时难免错乱；而因果注意力本身像排队报数（每人只能看前面所有人的背影），天然知道顺序。iRoPE 让每 4 层里的 3 层戴表精算近处，第 4 层摘掉表盘只管全局抓取信息，既稳又准。",
+    "when_to_care": "当你计划把模型的上下文窗口扩展到 128K、1M 甚至 10M（类似 Llama 4 或 SmolLM3 的长文本架构），或者正在构建 Mamba/SSM 与 Transformer 混合架构（SSM 自身已带顺序信息，注意力层可直接用纯 NoPE）时，非常值得采用 iRoPE。"
+  },
+  "observations": [
+    {
+      "source_label": "The Impact of Positional Encoding on Length Generalization (Kazemnejad et al., NeurIPS 2023)",
+      "metric": "out_of_distribution_length_extrapolation",
+      "delta": "从理论和实验两方面证明，仅靠因果掩码即可隐式编码绝对与相对位置，使纯 NoPE Transformer 能在超出训练长度的区间干净外推，而 RoPE 与正弦位置编码均在此失效",
+      "notes": "后续生产级模型（SmolLM3 3B、Llama 4 Scout/Maverick、Nemotron-H）普遍采用混合式 RoPE/NoPE（iRoPE），因为除非搭配局部 RoPE 或 SSM 层，纯 NoPE 在短上下文检索任务上可能会略微落后于 RoPE。"
+    },
+    {
+      "source_label": "Llama 4 Multimodal Intelligence Blog (Meta AI, 2025)",
+      "metric": "frontier_long_context_production_adoption",
+      "delta": "在 109B–400B MoE（Scout/Maverick）中采用交错式 RoPE/NoPE（iRoPE），并结合分块注意力（chunked attention）以及 NoPE 全局层的推理期温度缩放，成功支持 1M–10M 长度上下文",
+      "notes": ""
+    }
+  ],
+  "body": "## 机制\n\n因果注意力掩码（`j <= i`）本身就打破了置换不变性（permutation invariance）——浅层仅凭对 BOS token 或前序 token 的注意力权重，就能轻而易举地数出每个 token 的位置。当上下文从 `8K` 扩展到 `1M–10M` token 时，RoPE 的正弦旋转角终究会遭遇训练期从未见过的相位组合。\n\n**混合式 RoPE / NoPE（`iRoPE` —— 已被 SmolLM3 与 Llama 4 采用）：**\n- 在**每 4 层中的 3 层**上施加标准 **RoPE**（通常搭配分块注意力或局部滑动窗口注意力），以提供锐利的局部位置索引与快速收敛能力。\n- 在**每第 4 层的全局全注意力（global full-attention）层**上彻底移除位置编码（**NoPE**），并常配合推理期**注意力温度缩放** `s = 1 + beta * log(1 + floor(pos / s_scale))`，确保在 `1M+` token 长度下长程 softmax 的熵依然保持尖锐！\n- 类似地，在 `hybrid-ssm-transformer-interleaving`（如 `Nemotron-H`）中，Mamba-2 的序列递推本身已经提供了丰富的位置顺序信息，使得所有稀疏穿插的注意力层都可以直接运行纯 **NoPE**！\n\n## 极简干净伪代码\n\n```python\n# Clean 3:1 iRoPE layer schedule (SmolLM3 / Llama 4 pattern)\ndef use_rope_on_layer(layer_idx: int, nope_every: int = 4) -> bool:\n    return ((layer_idx + 1) % nope_every) != 0\n```\n\n## 超参数旋钮与安全默认值\n\n- **比例：** `3:1` 的 RoPE:NoPE 比例（`nope_every = 4`）既能完整保留短上下文困惑度（perplexity），又能大幅平滑长上下文扩展过程（`64K → 1M+`）。\n- **超长上下文（`>128K`）的温度缩放：** 在 NoPE 全局层上，softmax 注意力分布在 `1M` 个 token 上会变得过于平缓；在推理或长上下文微调阶段将 `Q` 温和放大 `1 + beta * log(pos / floor)` 倍，可以明显锐化大海捞针（needle retrieval）检索精度。\n\n## 100 步冒烟测试\n\n- 在 `300M` 代理规模上对比 `3:1` iRoPE 与 `100%` RoPE：在 `2K` 上下文长度训练，并在 `8K` 和 `16K` 长度上做零样本（zero-shot）评测——iRoPE 应在 `2K` 上与全 RoPE 的 BPB 完全持平，而在 `8K–16K` 上的困惑度爆炸幅度远低于全 RoPE！\n\n## 权衡、失效模式与规模行为\n\n- **纯 100% NoPE 的注意事项：** 如果从*每一层*都拿掉 RoPE，可能会拖慢早期收敛速度，并且在 `<3B` 规模上的精确短上下文位置语法任务中略逊于 RoPE；`3:1` 混合 `iRoPE` 以零额外开销兼顾了两者的优势。"
+}

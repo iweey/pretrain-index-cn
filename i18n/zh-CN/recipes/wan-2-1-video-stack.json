@@ -1,0 +1,11 @@
+{
+  "source_sha": "35ffd23fe4902b35",
+  "name": "Wan 2.1（2025）开源视频 DiT + 因果 3D VAE 技术栈",
+  "summary": "经典开源视频扩散 Transformer 套件（1.3B 消费级与 14B 旗舰版），融合 Rectified Flow 流匹配、支持无限长度 1080p 编码的定制因果 3D VAE（带 RMSNorm 的 Wan-VAE）、T5 交叉注意力以及中英双语画面文字渲染。",
+  "ai_guide": {
+    "tldr": "Wan 2.1 是开源视频生成领域的“国民级底座”：从消费级显卡（8GB 显存就能跑的 1.3B）到影视级 14B，靠自研的因果 3D VAE 和 3D 全注意力 DiT 实现了丝滑运动与中英文屏幕写字。",
+    "pain_point": "早期视频模型常把 2D 图片压缩器硬拉成 3D，结果视频一长显存就爆，而且分块拼接的地方会出现明显的画面闪烁和接缝；此外模型往往只认英文，画面里写汉字全是鬼画符。Wan 2.1 专门造了一台支持流式不限长压缩的“因果 3D 摄像机（Wan-VAE）”，用 RMSNorm 替代会破坏时间因果性的 GroupNorm，再配上 3D RoPE 全注意力与双语多阶段清洗数据，让视频画质和动态物理感跃升了一个台阶。",
+    "when_to_care": "当你准备二次开发文生视频/图生视频、微调定制风格或数字人、搭建视频世界模型底座，或者想学习因果 3D VAE 与渐进式分辨率/帧率课程的工程实现时，Wan 2.1 是最绕不开的开源起点。"
+  },
+  "body": "## 技术栈概览\n\nWan 2.1 确立了高保真文生视频（T2V）与图生视频（I2V）的旗舰级开源权重蓝图，覆盖消费级（1.3B，480p 下约 8.2 GB 显存）与生产级（14B，720p）两种规模。\n\n- **时空自编码器（Wan-VAE）：** 定制的 `causal-3d-spatiotemporal-vae`，采用严格因果的 3D 卷积（零未来帧信息泄漏）与 **RMSNorm**（替代 GroupNorm 以避免破坏时间因果性及显存扩展性），支持对任意长度的 1080p 视频进行分块编解码，同时保持极高的 PSNR 与重建保真度。\n- **扩散 Transformer 主干：** 类 `dit-and-mmdit-adaln-zero` 风格的 DiT，采用 `3d-full-attention-and-mrope-video`（覆盖 `t, h, w` 的 3D RoPE）、保障大规模注意力稳定性的 `qk-norm`、跨层共享的 AdaLN 调制参数（搭配逐层可学习偏置以削减参数膨胀），并通过交叉注意力注入 T5 多语言文本编码器嵌入。\n- **生成目标：** 采用 `rectified-flow-and-logit-normal-sampling`，沿着从噪声到潜在表示的直线轨迹预测连续速度场，并结合 `classifier-free-guidance-and-conditioning-dropout`。\n- **数据与课程：** 海量多阶段过滤的图像+视频语料（涵盖美学评分、运动分数、OCR/双语视觉文字以及稠密重标），通过 `progressive-resolution-fps-video-curriculum`（从联合低分辨率图像/视频逐步扩展至 480p 与 720p 长片段视频微调）配合 `adamw-decoupled` 完成训练。\n\n## 相比上一代的核心差异\n\n- 证明了采用 RMSNorm 的显存安全型**因果 3D VAE** 能够消除早期 2D 膨胀 VAE 中常见的时间分块接缝伪影与 OOM 崩溃。\n- 在扩展至 14B 参数的开源权重 DiT 内部实现了原生的**双语（英文 + 中文）画面文字渲染**以及出色的多物体运动保真度。\n- 验证了同一套架构/流匹配配方从单卡友好的 1.3B 模型向具备竞争力的 14B 前沿模型的平滑跨规模迁移。\n\n## 已知未消融 / 混杂的设计选择\n\n- 公开技术报告并未在 14B 规模下单独剥离数据集过滤/稠密描述与精确 DiT 调制参数共享、T5 对比 MLLM 条件控制（可对照 `hunyuan-video-stack`）或流时间步偏移调度的边际贡献。\n- 长高分辨率片段上的二次方复杂度 `3d-full-attention-and-mrope-video` 在推理与训练中带来高昂的计算开销，这也催生了后续的块稀疏视频注意力设计（`sparse-video-dit-attention-sta-svg-radial`）。\n"
+}

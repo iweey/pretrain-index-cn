@@ -1,0 +1,31 @@
+{
+  "source_sha": "dacfa7d555502673",
+  "name": "通用音频基座预训练：频谱图 MAE 与对比音频-文本预训练（AudioMAE / CLAP）",
+  "summary": "确立了非语音通用音频编码器的两大基石范式：采用高掩码率与局部窗口注意力的对数梅尔频谱图补丁掩码重构（AudioMAE），用于声学事件分类；以及在 LAION-Audio-630K 等语料上的双塔对比音频-语言对齐（CLAP / LAION-CLAP），用于零样本检索与文本到音频条件生成。",
+  "ai_guide": {
+    "tldr": "听懂自然界万物声音（音乐、雨声、狗叫、音效）的两大经典底座：AudioMAE 把声音频谱盖住 80% 让模型猜原貌，CLAP 则像音频版 CLIP 一样把声音和文字描述拉近对齐。",
+    "pain_point": "专门做人声识别的模型（如 HuBERT）只懂 16kHz 说话声，一遇到多声部音乐或城市环境音就抓瞎；而把视觉模型直接套在声音频谱图上又会水土不服——因为声音的横轴是时间、纵轴是音高（上下平移会变调），且音频时长从半秒到几分钟极不统一。AudioMAE 用高掩码 + 局部窗口解码器专攻声学特征提取，LAION-CLAP 用“全局缩略图 + 3 个局部切片”融合视图消除长音频截断偏差。",
+    "when_to_care": "当你构建环境声分类、音频检索、零样本声音打标，或为文生音效/音乐扩散模型准备条件编码器时，这是必读范式；但如果核心目标是把人说话精准转成文字（ASR），则应转向 Whisper/w2v-BERT/BEST-RQ 等语音专用模型。"
+  },
+  "observations": [
+    {
+      "source_label": "AudioMAE (Huang et al., Meta AI, NeurIPS 2022)",
+      "metric": "audioset_map_and_event_classification",
+      "delta": "在解码器中采用高掩码率（约 80%）与局部移位窗口注意力（而非原生全局 ViT 注意力），取得了出色的通用音频分类表现",
+      "notes": "证实了在重构解码器内部，频谱图相比自然图像呈现出更强的局部时频结构。"
+    },
+    {
+      "source_label": "CLAP (Elizalde et al., Microsoft, 2022)",
+      "metric": "zero_shot_audio_classification_and_retrieval",
+      "delta": "确立了类 CLIP 的对称对比预训练范式，将通用环境/音乐音频与自由形态的自然语言描述关联起来",
+      "notes": "成为文本到音频生成器与零样本声音打标的标准条件编码器。"
+    },
+    {
+      "source_label": "LAION-CLAP (Wu et al., 2022)",
+      "metric": "retrieval_and_variable_length_audio",
+      "delta": "引入特征融合（结合全局下采样频谱图 + 随机局部裁剪）与关键词扩写描述（keyword-to-caption）增强，大幅提升了变长音频片段的检索表现",
+      "notes": "消除了对长实地录音做固定 10 秒裁剪所带来的截断偏差。"
+    }
+  ],
+  "body": "## 问题与动机\n\n语音专用自监督学习（SSL）模型（HuBERT、wav2vec 2.0、BEST-RQ）默认假设窄带声道结构与 16 kHz 单声道对话——一旦面对复调音乐、重叠的城市声景、动物鸣叫和电影音效便会迅速退化。反过来，若天真地把视觉骨干网络直接搬到二维频谱图上，会在两个音频特有怪癖上栽跟头：\n1. **非各向同性的时频几何结构：** 与 RGB 图像两个轴（均为空间轴且平移等变）不同，频谱图的频率轴编码音高与谐波（上下平移会改变音色与声音身份），而时间轴编码因果性与节奏。\n2. **极端多变的片段时长：** 网络音频短至 0.5 秒的点击声，长至 5 分钟的录音。朴素的定长中心裁剪会在 CLAP 训练中把显著声学事件直接裁掉。\n\n**AudioMAE** 与 **CLAP / LAION-CLAP** 从两个相反方向解决了通用音频表征学习：前者采用生成式掩码频谱补丁重构（适用于稠密声学分类），后者采用对称音频-文本对比对齐（适用于零样本打标、检索与文本到音频条件控制）。\n\n## 核心机制与净室架构\n\n- **AudioMAE：** 将二维对数梅尔频谱图（如 `1024 × 128`）切分为不重叠的 `16 × 16` 补丁，随机掩盖约 `80%`（由于平稳噪声与谐波冗余较高，掩码率高于图像 MAE 的 75%），仅用 ViT 编码器编码可见 Token，再用**局部窗口注意力解码器**（类似 Swin 的移位局部窗口而非全局注意力）通过掩码补丁上的 MSE 损失重构被掩盖的频谱补丁。\n- **LAION-CLAP：** 将音频编码器（如 HTSAT / CNN）与文本编码器（RoBERTa）配对，使用带可学习对数温度 `τ` 的 CLIP 对称 InfoNCE 损失。为了**无截断**地处理变长片段，构造 **4 通道特征融合输入**：将 1 张覆盖整段录音的全局下采样频谱图，与 3 个定长局部（随机/前/中/后）裁剪视图拼接，再经由可学习的仿射/注意力门控（`α`）融合。同时通过关键词到描述（keyword-to-caption）数据增强，将嘈杂的网页关键词标签（如 `[\"dog\", \"bark\", \"rain\"]`）扩写为符合语法的自然句子。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef clap_infonce_loss(audio_emb: torch.Tensor, text_emb: torch.Tensor, logit_scale: torch.Tensor):\n    \"\"\"Symmetric InfoNCE loss for CLAP audio-text contrastive pre-training.\"\"\"\n    a = F.normalize(audio_emb.float(), dim=-1)                          # [B, D]\n    t = F.normalize(text_emb.float(), dim=-1)                           # [B, D]\n    scale = logit_scale.float().exp().clamp(max=100.0)\n    logits = scale * (a @ t.t())                                        # [B, B]\n    labels = torch.arange(a.shape[0], device=a.device)\n    return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.t(), labels))\n\ndef audio_feature_fusion_input(mel_full: torch.Tensor, target_frames: int) -> torch.Tensor:\n    \"\"\"LAION-CLAP 4-view input: 1 global downsampled spectrogram + 3 fixed-length crops.\"\"\"\n    # mel_full: [B, 1, T, F] (zero-pads short clips where T < target_frames)\n    global_view = F.interpolate(mel_full, size=(target_frames, mel_full.shape[-1]), mode=\"bilinear\", align_corners=False)\n    T = mel_full.shape[2]\n    if T < target_frames:\n        mel_full = F.pad(mel_full, (0, 0, 0, target_frames - T))\n        T = target_frames\n    starts = [0, (T - target_frames) // 2, T - target_frames]\n    crops = [mel_full[:, :, s : s + target_frames, :] for s in starts]\n    return torch.cat([global_view] + crops, dim=1)                      # [B, 4, T_tgt, F]\n```\n\n## 工程踩坑与代码-论文差异\n\n- **MAE 解码器用全局注意力反而伤害频谱图：** AudioMAE 证明，将轻量重构解码器从全局自注意力切换为**局部移位窗口注意力**能提升下游音频分类表现，因为局部谐波泛音和鼓点瞬态都聚集在紧凑的时频邻域内。\n- **低掩码率/未归一化坍缩：** 若只掩盖 50% 的频谱补丁，AudioMAE 只需对相邻重叠梅尔频带做简单插值即可作弊，根本学不到事件语义；请将掩码率保持在 `75–80%` 左右。\n- **CLAP 的截断偏差：** 如果只在长 AudioSet/Freesound 录音上随机截取 10 秒训练，一旦文字描述的事件落在窗口之外，就会制造大量假负样本。LAION-CLAP 的全局+局部特征融合（或短片段过滤）至关重要。\n- **Logit 缩放因子钳位：** 在小型或含噪的音频-文本批次上，未加限制的可学习 CLIP/CLAP 温度 `exp(logit_scale)` 经常飙破 `100`，引发突发梯度爆炸；务必按 OpenCLIP 惯例钳位 `exp(logit_scale) <= 100.0`。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `mask_ratio`（AudioMAE） | `0.80` | 非结构化或时频感知的高掩码率；高于视觉 MAE（`0.75`）。 |\n| `decoder_attn`（AudioMAE） | 局部窗口 / 移位窗口 | 在声学事件基准上优于原生全局 ViT 解码器。 |\n| `logit_scale_max`（CLAP） | `100.0`（`ln(100) ≈ 4.6`） | 硬钳位防止 InfoNCE 梯度尖峰。 |\n| `batch_size`（CLAP） | 较大（`≥ 512–4096`） | 对称 InfoNCE 高度依赖批内困难负样本（务必跨 GPU 全局聚合！）。 |\n| `crop_duration`（CLAP） | `10 s` + 全局视图 | 特征融合可保留数分钟长录音中的稀疏事件。 |\n\n## 100 步冒烟测试\n\n1. **AudioMAE 重构检查：** 验证掩码补丁的 MSE 低于仅预测每补丁均值方差的基线；目视检查重构梅尔补丁，确认清晰浮现谐波条纹（而非一团均匀灰噪）。\n2. **CLAP 对齐信号：** 在中等批量（`≥ 64`）上跑 100 步，验证对角相似度 `mean(diag(a @ t.T))` 清晰高于非对角相似度，且 `logit_scale.exp()` 远低于 `100.0`。\n3. **跨卡负样本检查（DDP）：** 确保在计算 InfoNCE 之前，通过保留梯度的 autograd `all_gather` 汇总了所有卡的嵌入；否则有效负样本批量会按 `world_size` 缩水。\n\n## 何时不要使用\n\n- **当核心目标是精细的口语转写（ASR）时：** 通用音频的 AudioMAE/CLAP 优化的是声学事件与描述语义，会丢弃音素级序列信息；请改用 `whisper-and-w2v-bert-speech-pretraining` 或 `best-rq-random-projection-speech-ssl`。\n- **当需要生成高分辨率波形时：** 二者都属于表征*编码器*而非生成式音频解码器。应将 CLAP 嵌入与扩散/流匹配生成器搭配使用（参见 `joint-audiovisual-and-music-diffusion-pretraining`）。"
+}

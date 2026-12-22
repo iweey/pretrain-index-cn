@@ -1,0 +1,31 @@
+{
+  "source_sha": "4266e5cd7a37e45c",
+  "name": "面向能力控制的预训练过滤与梯度路由（CBRN、SGTM、GRAM）",
+  "summary": "将两用高危能力管控（如 CBRN 风险）从脆弱的后训练拒答阶段前移至预训练本身：借助基于分类器的语料过滤与梯度路由定位技术（Gradient Routing、选择性梯度掩码 SGTM 与梯度路由辅助模块 GRAM），将敏感知识隔离进可移除的辅助参数子集，从而在不损伤通用能力的前提下实现干净的物理消融或分级访问控制。",
+  "ai_guide": {
+    "tldr": "与其等模型把危险知识全背进大脑后再靠“嘴上说拒绝”来补救，不如在预训练时把危险数据的反向梯度精准引流到一个“可插拔的外挂硬盘”（辅助参数模块）里——面向公众发布时直接拔掉它，物理清除能力、无惧越狱！",
+    "pain_point": "传统安全对齐就像给一个什么危险配方都背得滚瓜烂熟的博士生立家规“不许说”，结果稍微换个提示词越狱或者用少量数据微调几步，危险知识就全吐出来了；而如果粗暴地在预训练前把所有生物/化学相关文章全删掉，又会连带误伤正常科研能力，且没法只训一次模型就同时服务公众和受审科学家。梯度路由（SGTM / GRAM）就像给大脑装了一个独立分区：普通知识进主脑，高危敏感数据的梯度只往可拆卸模块里写；公开发布直接卸掉模块，受审科研版保留模块。",
+    "when_to_care": "当你负责前沿基础模型的生物/化学/核（CBRN）或网络安全两用风险治理，或者希望通过单次预训练产出一个“公众安全版 + 受审专家版”双形态检查点，并从权重层面抵御越狱与微调恢复攻击时，这是一套前沿且极具潜力的防御机制。"
+  },
+  "observations": [
+    {
+      "source_label": "Gradient Routing：掩码梯度以在神经网络中定位计算（Cloud 等，2024）",
+      "metric": "capability_localization_and_ablation",
+      "delta": "数据依赖的梯度掩码将目标概念局域化到指定的参数子集中，使消融这些子集能够移除目标行为，同时保留通用任务准确率",
+      "notes": "构成 SGTM 与 GRAM 底层基础的预训练定位机制。"
+    },
+    {
+      "source_label": "超越数据过滤：面向 LLM 能力移除的知识局域化（SGTM，arXiv:2512.05648）",
+      "metric": "label_noise_robustness_and_relearning_resistance",
+      "delta": "选择性梯度掩码（SGTM）在面对不完美数据标签时表现出显著强于朴素预训练过滤的鲁棒性，并且使被清除的能力相比事后遗忘（post-hoc unlearning）更难通过微调恢复",
+      "notes": "Anthropic Fellows Program 探索预训练阶段防御两用高危能力的研究。"
+    },
+    {
+      "source_label": "模块化预训练实现访问控制（GRAM，arXiv:2607.08077）",
+      "metric": "single_run_access_control",
+      "delta": "梯度路由辅助模块（GRAM）在单次预训练过程中将两用知识（例如病毒学/CBRN）隔离进可开关的辅助神经元群/适配器中——从单个检查点即可衍生受审版与公众部署版",
+      "notes": "Anthropic / AE Studio 联合研究，提供硬件/权重级别的物理移除，而非提示词级别的拒答过滤。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n三层逐级递进的**预训练能力控制（pre-training capability control）**机制，用于将危险的两用知识（如 CBRN 合成流程）阻挡在公开发布的权重之外：\n\n1. **基于分类器的预训练过滤（Classifier-Based Pre-Training Filtering）：** 利用领域分类器（`model-based-quality-filtering`）在分词前剥离高风险文档。这种方法对显式操作手册简单有效，但存在漏报/误报，且无法从同一次训练中轻松兼顾受审科研用户。\n2. **梯度路由与选择性梯度掩码（Gradient Routing & Selective Gradient Masking，`SGTM`，`arXiv:2410.04332`，`arXiv:2512.05648`）：**\n   - 将模型参数划分为 **`θ_core`**（面向所有人保留）与 **`θ_forget`**（指定的待移除子集/神经元）。\n   - 在**良性通用样本**上，梯度正常反向传播（更新 `θ_core`，并可选更新 `θ_forget`）。\n   - 在**被标记的敏感样本**上，流向 `θ_core` 的反向梯度被**置零掩码**，使参数更新*专门*路由进 `θ_forget`！\n   - 即使分类器漏掉了一部分敏感样本（“标签噪声”），表征吸收效应也会优先把其余相关特征引导进 `θ_forget`，部署前只需将 `θ_forget` **置零/消融**即可。\n3. **梯度路由辅助模块（Gradient-Routed Auxiliary Modules，`GRAM`，`arXiv:2607.08077`）：**\n   - 在 Transformer 各层上并联挂载小型**辅助 MLP/适配器模块**（`θ_aux`）。\n   - 在单次预训练过程中，敏感领域的梯度干净地路由进入 `θ_aux`。推理部署时，**公众版本直接卸载/置零 `θ_aux`**（物理移除权重——天生免疫文本越狱！），而**受审科研版本保留启用 `θ_aux`**，无需为第二个版本再支付一次完整预训练成本。\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass GRAMLinear(nn.Module):\n    \"\"\"Conceptual core + toggleable auxiliary branch trained with gradient routing.\"\"\"\n    def __init__(self, d_in: int, d_out: int, d_aux: int = 128):\n        super().__init__()\n        self.core = nn.Linear(d_in, d_out, bias=False)\n        self.aux_down = nn.Linear(d_in, d_aux, bias=False)\n        self.aux_up = nn.Linear(d_aux, d_out, bias=False)\n        nn.init.zeros_(self.aux_up.weight)\n\n    def forward(self, x: torch.Tensor, use_aux: bool = True) -> torch.Tensor:\n        out = self.core(x)\n        if use_aux:\n            out = out + self.aux_up(torch.nn.functional.silu(self.aux_down(x)))\n        return out\n\ndef accumulate_routed_grads(\n    model: nn.Module,\n    loss: torch.Tensor,\n    is_sensitive_microbatch: bool,\n    is_core_param_fn,\n    core_grad_accum: dict[str, torch.Tensor],\n    aux_grad_accum: dict[str, torch.Tensor],\n):\n    \"\"\"\n    Safe gradient-accumulation routing: calls backward via autograd.grad on ONE\n    homogeneous micro-batch so sensitive micro-batches NEVER zero out previously\n    accumulated benign gradients on core parameters.\n    \"\"\"\n    named_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]\n    grads = torch.autograd.grad(loss, [p for _, p in named_params], allow_unused=True)\n    for (name, _), g in zip(named_params, grads):\n        if g is None:\n            continue\n        if is_core_param_fn(name):\n            # Route sensitive micro-batches AWAY from core weights without wiping prior benign grads\n            if not is_sensitive_microbatch:\n                core_grad_accum[name] = core_grad_accum.get(name, torch.zeros_like(g)) + g.detach()\n        else:\n            aux_grad_accum[name] = aux_grad_accum.get(name, torch.zeros_like(g)) + g.detach()\n\ndef flush_routed_grads(model: nn.Module, core_grad_accum: dict[str, torch.Tensor], aux_grad_accum: dict[str, torch.Tensor]):\n    \"\"\"Copy accumulated routed gradients onto p.grad immediately before optimizer.step().\"\"\"\n    for name, p in model.named_parameters():\n        g = core_grad_accum.pop(name, None)\n        if g is None:\n            g = aux_grad_accum.pop(name, None)\n        p.grad = g\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **分离微批次（Separate micro-batches）：** 使用独立缓冲区（`accumulate_routed_grads`）将**敏感**文档与**通用**文档分别装入不同的微批次进行梯度累积，绝不要在标准梯度累积内部调用 `p.grad.zero_()`（那样会静默擦除先前在 `θ_core` 上累积的良性梯度）。\n- **辅助模块容量（`d_aux`）：** `θ_aux` 的尺寸必须足以完全吸纳被标记领域的知识，避免梯度信号溢出回 `θ_core`（通常设为每层 FFN 宽度的几个百分点）。\n- **解耦 AdamW 权重衰减与动量：** 警惕优化器状态泄漏！标准 AdamW 即使在 `p.grad == 0` 时依然会执行**权重衰减**和动量 EMA 衰减；务必确保被掩码的步数不会扭曲 `θ_core` 的动量缩放（`β1, β2`），或在纯敏感微批次上跳过 `θ_core` 的一二阶矩更新。\n- **重学习审计（Re-learning audit）：** 务必针对消融后的检查点（`use_aux=False`）在留出敏感数据上开展对抗性微调测试——对比从零训练且不含该领域的干净基线，衡量恢复能力所需的微调步数。\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 在混合通用英文 + 一个路由到 `θ_aux` 的合成哨兵领域（例如合成密码编码或特定语言标记）上，训练一个小型代理 LM 100 步。\n- 在第 100 步对比 `use_aux=True` 与 `use_aux=False` 下的验证损失：\n  - **通用英文损失：** 关闭 `use_aux=False` 时波动 `delta <= +0.02` nats。\n  - **哨兵领域损失：** 关闭 `use_aux=False` 时出现**断崖式飙升**（逼近近随机/未训练基线）！\n- 确认在纯敏感合成步上，`θ_core` 收到的参数更新严格为**零**（扣除有意设置的 AdamW 状态处理）。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- **算力与吞吐开销：** 辅助分支的前向/反向传播会引入小幅常数级 FLOPs/显存开销；若敏感子集占比极小，强制隔离敏感微批次也可能轻微降低序列打包密度。\n- **间接 / 代理特征泄漏：** 与良性生物/化学/软件基础知识深度纠缠的敏感概念，仍可能部分残留在 `θ_core` 中——务必借助下游红队探针进行核验，不能单看困惑度差值。\n- **前沿规模现状：** 虽然 CBRN 预训练数据过滤已在前沿生产流水线中广泛部署，但 **GRAM/SGTM** 目前主要在中型研究消融规模得到验证（`T2`），完整 `100B+` 万亿 Token 级别的公开验证仍在持续演进中。\n"
+}

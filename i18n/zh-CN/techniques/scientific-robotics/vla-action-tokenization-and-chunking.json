@@ -1,0 +1,37 @@
+{
+  "source_sha": "e82b7353ad9f39e1",
+  "name": "VLA 动作分词与连续流动作分块（FAST / π0）",
+  "summary": "通过频域离散动作压缩（FAST：DCT + BPE）或配备知识隔离机制、预测多步动作块的连续 Rectified Flow 动作专家（π0），将预训练 VLM 桥接到高频（20–50 Hz）灵巧机器人控制。",
+  "ai_guide": {
+    "tldr": "解决“慢吞吞看图说话的大模型”如何指挥“每秒动 50 次的灵巧机械手”的难题：要么把连续轨迹做傅里叶/余弦压缩变成几十个紧凑词元（FAST），要么在旁边挂载一个专职“手部小脑”的连续流匹配专家（π0）。",
+    "pain_point": "VLM 就像每秒想 1 个字的“大脑”，而灵巧操作（叠衣服、装盒子）要求机械臂每秒微调 50 次动作。如果傻傻地把每秒 50 步、14 个关节全部离散成词元，相邻两步几乎一模一样，模型光靠“抄上一步”就能把损失降得很低，实战却直接卡死；如果改用 MSE 回归连续动作，遇到“从左边绕或右边绕障碍物”两种示范时，它会取平均直接撞上障碍物！FAST 就像把一秒钟的连续波形压缩成几个 MP3 音频编码，而 π0 则像大脑只负责看清局势下达意图，由旁边的“运动小脑”通过流匹配一口气画出未来 1 秒的丝滑动作块。",
+    "when_to_care": "当你打算基于预训练 VLM（如 PaliGemma）构建 10–50 Hz 的通用具身智能 VLA 策略时，这是最核心的动作接口设计指南；特别是需要兼顾开放世界语义泛化与高频灵巧控制时，应参考 π0.5 的混合知识隔离路线。"
+  },
+  "observations": [
+    {
+      "source_label": "OpenVLA 7B 离散 256 分桶基线",
+      "metric": "success_rate_and_frequency",
+      "delta": "在 29 项低频（5–10 Hz）任务上采用 256 分桶分位数动作 token，绝对成功率比 RT-2-X（55B）高出 +16.5%，但在高频灵巧任务上依然脆弱。",
+      "notes": ""
+    },
+    {
+      "source_label": "π0 流匹配 VLA（PaliGemma 3B + 300M 动作专家）",
+      "metric": "dexterous_task_success",
+      "delta": "在 50 步（1.0 s）动作块上进行连续条件流匹配，实现了 50 Hz 灵巧操作（叠衣服、组装纸盒、收拾餐桌），而离散自回归 256 分桶分词在这些任务上均告失败。",
+      "notes": ""
+    },
+    {
+      "source_label": "FAST（DCT + BPE 频域动作分词器）",
+      "metric": "training_speed_and_dexterous_score",
+      "delta": "实现了约 10 倍的 token 压缩，自回归 VLA 训练收敛速度比连续流匹配快高达 5 倍，同时在高频灵巧基准上持平 π0。",
+      "notes": ""
+    },
+    {
+      "source_label": "π0.5 知识隔离（Stop-Gradient 动作专家）",
+      "metric": "open_world_generalization",
+      "delta": "用离散 FAST token 联合训练 VLM 主干，同时阻断连续流匹配梯度回传至 VLM，成功保留了 VLM 的语义推理能力并提升了在未见过家庭环境中的泛化能力。",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n将预训练视觉-语言模型（VLM）改造为视觉-语言-动作（VLA）基础模型，会暴露出根本性的表征失配：VLM 在约 1–10 Hz 下处理离散语义 token，而灵巧物理操作需要在 20–50 Hz 下跨 7–16+ 个自由度（DoF）输出平滑、多模态的连续轨迹。\n\n朴素 VLA 预训练面临三种典型失效模式：\n1. **高频自回归坍缩：** 在 50 Hz 的每个时间步将每个自由度离散为 256 个分桶，对于一台 14-DoF 双臂机器人每秒会产生 700 个 token，且相邻步满足 $a_t \\approx a_{t-1}$（仅伴随微小噪声）。模型只需死记“复制上一步”的恒等映射，交叉熵损失就会迅速下降，但闭环执行彻底失败。\n2. **MSE 回归下的多峰平均：** 用 $L_2$ / $L_1$ 损失回归连续动作块，会把不同的人类示范模式取平均（例如从障碍物左侧绕行 vs. 右侧绕行），结果把夹爪直接撞向障碍物。\n3. **VLM 灾难性遗忘：** 将连续扩散/流匹配损失的梯度直接注入 VLM 的 Transformer 权重，会破坏模型原本预训练好的视觉/语言语义表征，削弱对新物体和新指令的泛化能力。\n\n## 机制与洁净室架构\n\n现代 VLA 预训练通过两种互补的动作分块范式解决上述问题——且越来越多地在混合预训练（$\\pi_{0.5}$）中合二为一：\n\n### 1. 连续流匹配动作专家（$\\pi_0$ 风格）\n- **双专家混合 Transformer（Mixture-of-Transformers, MoT）：** 保留一个冻结或低学习率的预训练 VLM 主干（如 3B PaliGemma）处理图像 + 文本指令，并挂载一个更小巧的专用**动作专家（Action Expert）**（约 300M 参数、宽度更窄、层数相同）来处理本体感知状态 $q_t$ 与带噪动作块 $A_t^\\tau \\in \\mathbb{R}^{H \\times D}$。\n- **带因果分块掩码的共享全注意力：** 图像与语言 token 之间双向互相关注（前缀）；本体感知与带噪动作块因果地关注 VLM 的 KV 缓存，并在动作块内部双向互相关注，而 VLM token **不能**关注动作 token（防止带噪动作表征污染视觉/文本的 KV 状态）。\n- **Beta 加权 Rectified Flow 损失：** 从偏向高噪声区域（决定粗粒度轨迹分叉的阶段）的偏移 Beta 分布 $\\text{Beta}(1.5, 1)$ 采样流时间 $\\tau \\in [0, 1]$，插值构造 $A_t^\\tau = \\tau A_t + (1 - \\tau)\\epsilon$（$\\tau = 1$ 为干净动作，$\\tau = 0$ 为纯噪声），并回归速度场 $u_t = A_t - \\epsilon$（对应下方代码中的 `target_velocity = target_chunk - eps`）。\n\n### 2. 频域离散分词（FAST：DCT + BPE）\n- 利用鲁棒的 `[1%, 99%]` 数据集分位数将每个动作维度归一化到 `[-1, 1]`（绝不使用极易被遥操作传感器毛刺压扁的 min/max 归一化）。\n- 对每个自由度 $d$ 沿时间轴 $H$ 独立施加一维**离散余弦变换（DCT）**。大部分轨迹能量都集中在最前面的少数低频 DCT 系数中；高频传感器抖动则衰减至接近零。\n- 乘以精度缩放因子 $\\gamma$ 后四舍五入为整数，按 `(DoF, freq)` 展平（通常低频分量排在前），并在所得整数流上训练标准的 **Byte-Pair Encoding（BPE）** 分词器。\n- 一个 50 步 × 14 自由度的动作块（700 个浮点数）可压缩为约 30–60 个离散 BPE token，直接用标准的下一 token 交叉熵干净高效地训练。\n\n### 3. 混合知识隔离（$\\pi_{0.5}$ 风格）\n在预训练期间，直接用**离散 FAST 动作 token** + 网络 VQA/图文描述数据监督 VLM 主干，同时在进入连续流匹配动作专家的 VLM KV 缓存上施加 **stop-gradient**。这种设计既保留了离散 token 带来的快速语义表征学习，又获得了平滑的 50 Hz 连续流推理能力，同时绝不污染 VLM 主干。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef pi0_action_chunk_flow_loss(\n    vlm_kv_cache,\n    action_expert,\n    proprio_state: torch.Tensor,   # [B, D_q]\n    target_chunk: torch.Tensor,    # [B, H, D_a], quantile-normalized to [-1, 1]\n    action_mask: torch.Tensor,     # [B, H, D_a], 1 for active DoFs, 0 for padded DoFs\n    insulate_vlm: bool = True,\n) -> torch.Tensor:\n    B, H, D_a = target_chunk.shape\n    device = target_chunk.device\n\n    # 1. Skewed Beta timestep sampling emphasizes coarse trajectory structure\n    #    pi0 uses s=0.999 cutoff and Beta(1.5, 1.0) on noise level (1 - tau)\n    beta = torch.distributions.Beta(1.5, 1.0)\n    noise_level = beta.sample((B,)).to(device) * 0.999\n    tau = (1.0 - noise_level).view(B, 1, 1)\n\n    eps = torch.randn_like(target_chunk)\n    noisy_chunk = tau * target_chunk + (1.0 - tau) * eps\n    target_velocity = target_chunk - eps\n\n    # 2. Optional knowledge insulation: stop flow gradients from corrupting VLM KV\n    kv_in = tuple((k.detach(), v.detach()) for (k, v) in vlm_kv_cache) if insulate_vlm else vlm_kv_cache\n\n    pred_velocity = action_expert(\n        proprio_state=proprio_state,\n        noisy_chunk=noisy_chunk,\n        timestep=tau.squeeze(-1).squeeze(-1),\n        vlm_kv_cache=kv_in,\n    )\n\n    sq_err = (pred_velocity - target_velocity).pow(2) * action_mask\n    return sq_err.sum() / action_mask.sum().clamp_min(1.0)\n```\n\n## 工程踩坑与论文/代码差异\n\n- **分位数归一化 vs. z-score / min-max：** 遥操作数据集通常包含 1–2% 的记录故障（例如突然跳变 10 rad 的关节读数）。min-max 缩放会把 99% 的正常运动挤压进区区 3 个离散分桶中。务必按机器人形态/动作空间分别计算第 1 和第 99 百分位数进行归一化，并将离群值截断到 `[-1, 1]`。\n- **增量动作块 vs. 绝对动作块：** 预测整个动作块 $H$ 相对于当前本体感知状态 $q_t$ 的*相对增量*（delta）关节或末端执行器目标，在跨桌面高度和底座偏移时的泛化能力远强于绝对坐标；**唯一例外**是夹爪开合状态，应保持绝对值（`[0, 1]`）。\n- **动作块填充掩码泄漏：** 当跨混合形态预训练时（例如 7-DoF 单臂 + 14-DoF 双臂统一填充到 `max_dim=32`），若忘记在流匹配 MSE 损失中将填充维度清零，动作专家会把一半容量浪费在给恒定为零的填充通道去噪上。\n- **FAST 推理期解码失败：** 由于 FAST 的 BPE token 映射到变长的 DCT 系数流，自回归 VLA 在训练早期可能会输出畸形或截断的 token 序列。务必在执行逆 DCT（`idct`）前将解码出的 DCT 数组填充或截断回 `(H, D_a)`，并把 `% malformed chunks` 作为核心验证指标进行监控。\n- **执行视野 vs. 预测视野：** 使用动作块长度 $H = 50$（50 Hz 下为 1.0 秒）训练，并不意味着开环执行全部 50 步；标准部署通常会每 10–25 步重新查询一次，或采用时间集成（temporal ensembling）/ 实时分块（RTC）以保持对移动物体的快速响应。\n\n## 关键超参数\n\n| 超参数 | 典型范围 | 默认值 | 说明 |\n|---|---|---|---|\n| 动作块视野 `H` | 16–50 步 | 50（50 Hz）/ 16（10 Hz） | 约 0.8–1.5 秒物理视野，平衡多峰性与响应速度 |\n| 动作归一化 | `[1%, 99%]` 分位数 | `[-1, 1]` | 按形态或按数据集分别计算；绝不用全局 min-max |\n| 流时间步分布 | `Beta(1.5, 1.0)` 或 logit-normal | 对噪声水平采用 `Beta(1.5, 1.0)` | 若高噪声轨迹分叉欠拟合，避免使用均匀 `tau` |\n| FAST DCT 缩放因子 `gamma` | 5–20 | 10 | `gamma` 越大精度越高，BPE 序列也越长 |\n| FAST BPE 词表大小 | 1024–2048 | 1024 | 映射到基础 VLM 分词器末尾最少使用的 token ID |\n| 推理欧拉步数 | 5–10 | 10 | 流匹配的直线轨迹所需步数远少于 DDPM |\n\n## 100 步冒烟测试\n\n1. **重构保真度检查（第 0 步，训练前）：** 将 1,000 条留出的 50 Hz 轨迹通过你的分位数归一化器（若使用 FAST，连同 DCT+BPE）做一次往返编码-解码。验证平均单自由度重构误差 `< 0.5%` 工作空间范围，且平均压缩比 `> 5x`。\n2. **动作掩码与噪声调度健全性测试（第 1–100 步）：** 在包含 16 个示范动作块的单个 batch 上过拟合。验证流匹配 MSE 在 100 步内降至 `0.05` 以下，填充的 DoF 通道梯度范数**严格为零**，且在该过拟合 batch 上运行 10 步欧拉 ODE 能以 MSE `< 0.01` 复现真实轨迹。\n3. **VLM 隔离检查：** 在训练 500 步 VLA 前后，在一个 256 样本的文本/VQA 验证子集上测量 VLM 的语言建模困惑度。如果 VQA 困惑度恶化超过 `15%`，请立即启用 stop-gradient 知识隔离或提高网络 VQA 联合训练比例。\n\n## 何时不要使用\n\n- **低频（<5 Hz）符号化或抓取点（pick-point）预测任务：** 简单的离散坐标 token 或标准 VLM 边界框输出更简洁，且避免了 ODE 采样延迟。\n- **高带宽力控/阻抗控制（>200 Hz）：** VLA 动作块在 10–50 Hz 下作为高层运动学目标输入给经典的底层 PD/阻抗控制器；绝不要试图用 Transformer 直接替代 1 kHz 的力矩伺服环。"
+}

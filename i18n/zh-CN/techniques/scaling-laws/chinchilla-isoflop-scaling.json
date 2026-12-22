@@ -1,0 +1,25 @@
+{
+  "source_sha": "2eb0daa589752b04",
+  "name": "Chinchilla 算力最优缩放定律（IsoFLOP 曲线与 D ≈ 20N）",
+  "summary": "确立在固定训练算力预算 C ≈ 6ND 下，最优稠密模型参数量 N 与训练词元数 D 应近乎等比例放大（N ∝ C^0.5, D ∝ C^0.5，约每参数 20 个 Token），纠正了 2020 年 Kaplan 缩放指数严重欠训练的问题。",
+  "ai_guide": {
+    "tldr": "如果只看把训练算力花到极致划算，模型参数量和数据量应该同步等比增长，经验黄金比例大约是“每 1 个参数喂 20 个 Token”。",
+    "pain_point": "早期大家盲目把模型做大却喂很少的数据（如 Gopher 280B 只喂了 300B Token），结果被小 4 倍但吃饱数据的 Chinchilla 70B（1.4T Token）全面反杀。就像盖超大厂房却只买了一点原料，不如盖合适大小的厂房让机器满负荷运转。",
+    "when_to_care": "这是大模型预训练最基础的基石定律；但在实际产品上线中，如果模型要服务海量用户推理，通常会故意大幅“过训练”（每参数喂 100–2000 Token）来换取更小的线上推理体积。"
+  },
+  "observations": [
+    {
+      "source_label": "训练算力最优大语言模型 / Chinchilla（Hoffmann 等，DeepMind，NeurIPS 2022）",
+      "metric": "验证 Loss 与 MMLU 综合表现",
+      "delta": "同等训练 FLOPs 下，多喂 4.67 倍数据（1.4T vs 300B）的 Chinchilla 70B 在 MMLU（平均 +7%）及所有下游基准上全面击败大 4 倍的 Gopher 280B",
+      "notes": "揭示了 Kaplan 等人（2020）低估最优数据缩放的原因：Kaplan 未将余弦学习率衰减周期对齐每次运行的 Token 预算，且漏计了词嵌入层参数！"
+    },
+    {
+      "source_label": "Chinchilla 缩放定律复现检验（Besiroglu 等，Epoch AI）",
+      "metric": "拟合缩放指数",
+      "delta": "证实了核心的约 20 Token/参数法则，但修正了 Hoffmann 方法三的置信区间与精确参数常数（A, B, alpha, beta）",
+      "notes": "重要提示：最优 D/N 比值会随数据质量（高质量数据略偏向更大 N；DeepSeek LLM 测得 0.52/0.48）、词表大小与架构发生偏移。"
+    }
+  ],
+  "body": "## 机制\n\n验证集 Loss 作为非嵌入参数量 `N` 与训练词元数 `D` 的函数，遵循高度可预测的“不可约熵 + 双幂律”前沿：\n\n```\nL(N, D) = E + A / N^alpha + B / D^beta\n```\n\n在训练总算力 `C ≈ 6 N D` 固定的约束下最小化 `L(N, D)`，可得 `N_opt ∝ C^a`、`D_opt ∝ C^b`，其中 `a ≈ b ≈ 0.50`（即 `D_opt ≈ 20 * N_opt`）。在不轻信通用经验常数的前提下，测量自己技术栈真实 `(a, b)` 的最干净实证方法是**方法二（IsoFLOP 等算力曲线）**：挑选 4–5 档固定 FLOP 预算（如 `1e18, 3e18, 1e19, 3e19`），每档扫描 5–7 个不同参数量 `N`（每次运行务必用 `wsd-schedule` 或匹配周期的余弦调度将学习率干净衰减到底！），在每档 `C` 上拟合抛物线 `L(log N)` 找到谷底 `N_min(C)`，再将 `log N_min(C)` 对 `log C` 做线性回归。\n\n## 极简从零实现伪代码\n\n```python\nimport numpy as np\n\ndef fit_isoflop_parabola(log_N: np.ndarray, val_loss: np.ndarray) -> float:\n    # Fit L = c2 * (log N)^2 + c1 * (log N) + c0 -> optimal log N = -c1 / (2 * c2)\n    c2, c1, _ = np.polyfit(log_N, val_loss, deg=2)\n    if c2 <= 0:\n        raise ValueError(\"Non-convex IsoFLOP slice; widen N sweep range or check HP tuning\")\n    return float(np.exp(-c1 / (2.0 * c2)))\n```\n\n## 超参数旋钮与安全默认值\n\n- **为什么 Kaplan（2020）算错了（经典方法论陷阱！）：** 绝不要从*单次*长余弦运行的中间检查点提取 IsoFLOP 数据点！IsoFLOP 曲线上的每一个 `(N, D)` 点都必须在匹配 `D` 的**完整冷却衰减之后**评测（或从 `wsd-schedule` 平台期分叉冷却），且必须配合正确缩放的学习率与批大小（`hyperparameter-scaling-laws-step-law` 或 `mup-and-completep`）。\n- **计入全部有效 FLOPs（含词嵌入与 `O(S^2)` 注意力）：** 短上下文大模型用 `6ND` 足够准；但在大词表（`128K`）小模型（`<500M`）或长上下文（`>= 32K`）下，应使用精确因果 FLOP 核算 `6 * N_non_emb * D + 6 * V * d * D + 6 * L * d * S * D`（因果掩码为无掩码双向注意力项 `12 * L * d * S * D` 的 `0.5×`；DeepSeek LLM 证明粗略 `6ND` 会扭曲小规模 IsoFLOP 拟合！）。\n\n## 100 步冒烟测试\n\n- 在便宜的算力档（`1e18` FLOPs）绘制 5 点 IsoFLOP 切片：它必须形成一条光滑、谷底清晰落在内部的 U 形抛物线 `N_min`；若曲线单调斜向一端，说明 `N` 扫描范围偏心或跨 `N` 学习率未正确调优。\n\n## 权衡、失效模式与规模行为\n\n- Chinchilla（`20N`）**只最小化训练算力**——完全忽略了上线后的推理成本！当模型需要服务数十亿次推理请求时，几乎总是应该转向 `overtraining-inference-optimal-scaling`（喂 `100N–2000N` Token）。"
+}

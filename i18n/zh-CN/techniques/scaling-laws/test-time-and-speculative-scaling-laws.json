@@ -1,0 +1,29 @@
+{
+  "source_sha": "658594f4b5c683d6",
+  "name": "联合训推（T²）与投机解码缩放定律（Joint Train-to-Test & Speculative Decoding Scaling Laws）",
+  "summary": "将预训练的 (N, D) 资源分配直接与现代推理策略耦合：训推（T²）缩放定律表明重度测试时算力（搜索、Best-of-N、重复采样）会将算力最优预训练进一步推向对更小模型的过训练；而投机解码缩放定律（SDSL）则把草稿模型与目标模型的预训练超参数和困惑度直接关联至接收率与服务吞吐量。",
+  "ai_guide": {
+    "tldr": "把“推理时反复思考（Test-Time Compute）”和“小模型打草稿、大模型审核（投机解码）”的成本直接写进预训练配方，算出最省钱的整体模型配比。",
+    "pain_point": "现代大模型上线后早就不是“单次吐答案”了——推理模型可能要反复采样 64 次做 Best-of-N 思考，或者靠一个小草稿模型配合投机解码来提速。如果预训练时还按老黄历选模型大小，上线后算力账单会完全失衡。这就像设计快递车队：如果你打算每单都派车反复跑 10 趟验证（重度测试时算力），那把每辆车造得更轻巧省油（更小且更充分过训练的模型）就更划算；如果要配“摩托车打前站 + 大卡车复核（投机解码）”，摩托车和卡车的路线习惯（词表与数据分布）必须高度一致，接收率才高、车队才跑得快。",
+    "when_to_care": "当你打造依赖大规模测试时计算（长思维链、Best-of-N、搜索）的推理产品，或者计划专门预训练配套的投机解码草稿模型以压榨线上吞吐时，应优先采用这套联合定律。"
+  },
+  "observations": [
+    {
+      "source_label": "Roberts 等人（测试时缩放使过训练成为算力最优，Test-Time Scaling Makes Overtraining Compute-Optimal）",
+      "metric": "joint_train_test_compute_optimality",
+      "delta": "证明在测试时分配可观算力（重复采样 / 搜索 / Best-of-N）会将算力最优预训练前沿进一步推向对更小模型的过训练",
+      "notes": "在推理查询量之外引入了单次查询的测试时算力放大倍率，拓展了推理最优过训练定律。"
+    },
+    {
+      "source_label": "Scaling Laws for Speculative Decoding（投机解码缩放定律，2025）",
+      "metric": "acceptance_rate_vs_draft_pretraining",
+      "delta": "将投机解码的接收率与加速比建模为草稿/目标模型容量及预训练 token 数的可预测缩放函数"
+    },
+    {
+      "source_label": "SDSL（Speculative Decoding Scaling Laws，2026）",
+      "metric": "end_to_end_serving_throughput",
+      "delta": "将草稿/目标模型的预训练超参数与困惑度直接关联至投机解码接收率与服务吞吐量优化"
+    }
+  ],
+  "body": "## 问题与动机\n\n经典的 `chinchilla-isoflop-scaling` 优化的是每**训练 FLOP**（`6ND`）对应的预训练损失，完全忽略了推理阶段。第一代 `overtraining-inference-optimal-scaling` 加入了部署期的总查询量（平均长度为 `L_q` 的 `Q` 次查询），把算力推向更小、过训练的模型——但依然假设**每次查询只做一次贪婪/单次前向解码**。\n\n现代前沿推理服务在两个方向上打破了这一假设：\n1. **重度测试时算力（`T²`）**：生成 `K` 个样本 / Best-of-N / 树搜索 / 长推理链，使单次查询的推理 FLOPs 放大 `K×–100×`，极大提升了从 `N` 中削减每一个参数的经济价值——即便为此需要花更多预训练 token `D` 把小模型磨得更锋利。\n2. **投机解码（`SDSL`）**：当把大型目标模型 `(N_t, D_t)` 与高速草稿模型 `(N_d, D_d)` 配对时，整体服务吞吐量共同取决于草稿延迟、目标并行验证延迟以及 **token 接收率 `α`**——而 `α` 随草稿与目标模型的预训练质量和损失差距呈现可预测的缩放规律！\n\n## 机制与净室架构\n\n**1. 联合训推（`T²`）总算力模型**：\n在全生命周期总算力约束下最小化任务错误率 `Err(N, D, K)`：\n\n$$\nC_{\\text{total}} = \\underbrace{6 N D}_{\\text{pre-training}} + \\underbrace{Q \\cdot K \\cdot (2 N L_{\\text{out}} + c_{\\text{verify}})}_{\\text{test-time inference}}\n$$\n\n即便 `Q` 处于中等水平，乘上测试时预算系数 `K` 也会推高参数量 `N` 相对于数据量 `D` 的边际成本，将最优解 `(N*, D*)` 陡峭地进一步推向**过训练区间**（`D*/N* >> 20`）。\n\n**2. 投机解码吞吐量模型（`SDSL`）**：\n给定投机块长度 `γ`、草稿单步耗时 `t_d(N_d)`、目标并行验证耗时 `t_t(N_t, γ)` 以及期望单 token 接收概率 `α(N_d, D_d; N_t, D_t)`（可估计为草稿与目标之间损失/KL 差距的单调递减函数），每个验证周期期望接收的 token 数为：\n\n$$\nE[\\text{tokens}] = \\frac{1 - \\alpha^{\\gamma + 1}}{1 - \\alpha}\n$$\n\n因此有效每秒生成 token 数为 `E[tokens] / (γ * t_d + t_t)`。根据 SDSL，花一小笔 FLOPs 去**重度过训练一个极小且高度对齐的草稿模型**（与目标模型共享词表和数据配方），往往比把草稿模型做得稍大但欠训练更能最大化系统总吞吐量。\n\n```python\ndef speculative_expected_speedup(\n    alpha: float,\n    gamma: int,\n    draft_step_ms: float,\n    target_verify_ms: float,\n    target_baseline_ms: float,\n) -> float:\n    \"\"\"Clean-room speculative decoding speedup estimator (expected tokens / cycle time).\"\"\"\n    if abs(1.0 - alpha) < 1e-6:\n        expected_tokens = float(gamma + 1)\n    else:\n        expected_tokens = (1.0 - alpha ** (gamma + 1)) / (1.0 - alpha)\n    cycle_ms = gamma * draft_step_ms + target_verify_ms\n    return (expected_tokens / cycle_ms) * target_baseline_ms\n\ndef total_t2_flops(N: float, D: float, queries: float, test_samples_k: float, tokens_per_sample: float) -> float:\n    \"\"\"Total lifecycle FLOPs coupling pre-training (6ND) with test-time sampling (2N * tokens).\"\"\"\n    return 6.0 * N * D + queries * test_samples_k * (2.0 * N * tokens_per_sample)\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **草稿模型词表或数据分布失配会击穿 `α`**：SDSL 清晰的接收率缩放规律前提是草稿模型与目标模型共享完全一致的分词器以及高度对齐的预训练/退火数据分布。随便拿一个在不同网页语料上训练的现成小模型当草稿，即使困惑度相近，`α` 也会暴跌！\n- **大 Batch 下的延迟与 FLOPs 权衡**：投机解码在**显存带宽受限（memory-bandwidth-bound）**的小 batch 解码场景下表现最亮眼（此时 `t_t(γ) ≈ t_t(1)`）。但在极高并发的服务 batch size 下，目标验证变为算力受限（compute-bound），`t_t(γ)` 会随 `γ` 线性增长，导致 SDSL 的最优点急剧下移（或更倾向极小的 `γ = 1–2` / MTP 预测头）。\n- **对 `Q` 和 `K` 预估的敏感度**：如果上线后实际查询量 `Q` 比预期小 10 倍——或者后训练 RLVR 彻底改变了测试时 pass@K 曲线的曲率——过度激进地过训练小模型反而可能相对更大模型浪费了预训练算力。\n- **验证器缺陷的隐性成本**：在 `T²` 缩放中，只有当验证器/奖励信号的误报率较低时，Best-of-N / 搜索才能战胜单次前向扩大 `N` 的策略；充满噪声的验证器会让 `K` 缩放曲线过早趋于平坦。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 备注 |\n|---|---|---|\n| `test_samples_k` | 取决于任务/产品（`1–64+`） | 随着 `K` 增大，会推动 `D*/N*` 进一步升高 |\n| `draft_target_ratio` | 通常为 `~1:10` 至 `1:50`（按 SDSL 可小至 `~1:200`） | SDSL（`arXiv:2603.11053`）发现吞吐最优的草稿模型可比目标模型小约 200 倍；需在目标对齐数据上对草稿进行激进过训练 |\n| `spec_gamma (γ)` | `3–8`（低 batch 场景） | 随线上服务 batch size 升高向 `1–3` 收缩 |\n| `acceptance_alpha (α)` | 目标 `>= 0.7–0.85` | 对领域漂移（代码 vs 对话 vs 数学）高度敏感 |\n\n## 100 步冒烟测试\n\n- 在你实际的部署硬件、真实服务 batch size 和上下文长度下，实测 `γ = 1..8` 对应的 `draft_step_ms` 与 `target_verify_ms`（切忌仅靠参数量比例估算延迟）。\n- 在投入完整草稿模型预训练预算之前，先用一个廉价草稿检查点在涵盖真实业务配比（代码、散文、数学）的约 `~200` 条提示词上实测经验接收率 `α`。\n\n## 何时不应使用\n\n- 适用于推理查询量微不足道的一次性前沿科研训练（`Q` 极小、`K = 1`）时无需使用，此时经典的 `chinchilla-isoflop-scaling` 能直接最小化单位 GPU 小时的科研损失。\n- 当 `draft` 与 `target` 模型已经共存于同一超网或 MTP 头内部（`multi-token-prediction` 或 `nested-elastic-supernet-pretraining`）时，无需再为独立草稿模型单独做预训练预算规划。\n"
+}

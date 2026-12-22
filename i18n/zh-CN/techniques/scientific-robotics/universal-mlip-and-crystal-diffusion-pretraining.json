@@ -1,0 +1,31 @@
+{
+  "source_sha": "c27123e47f2e8c3b",
+  "name": "周期性晶体扩散与可扩展通用原子间势函数（MatterGen / EquiformerV2 / Orb / SevenNet）",
+  "summary": "打通无机材料逆向设计与通用势函数模拟两端：一方面通过晶格、原子种类与分数坐标的联合周期性扩散加属性适配器微调实现新材料生成（MatterGen），另一方面借助高阶 SE(3) 等变 Transformer（EquiformerV2、SevenNet）或可扩展的非等变扩散预训练图神经网络（Orb）构建逼近 DFT 精度的高速通用机器学习原子间势函数（MLIP）。",
+  "ai_guide": {
+    "tldr": "用 AI 在“像贪吃蛇一样首尾相连的周期性晶格空间”里直接生成全新晶体材料，并用神经网络替代极其烧算力的量子力学（DFT）来瞬间算出每个原子的能量与受力。",
+    "pain_point": "研发一块新电池或超导材料，传统靠量子力学（DFT）算原子受力，复杂度高达电子数的三次方，算几天才动几皮秒；而且晶体不像孤立小分子，它在三维空间里无限周期重复，原子从晶胞右边穿出去就会从左边冒出来，普通扩散模型直接炸掉。MatterGen 就像把游戏地图设成“穿墙回卷的环面”来按需画新材料，而 EquiformerV2 / Orb 则像给物理引擎装上超高速神经网络外挂，精准算力又快几个数量级。",
+    "when_to_care": "当你从事无机晶体逆向设计（指定带隙、磁性、体模量等目标属性生成新材料），或需要以近 DFT 精度运行大规模分子动力学（MD）与催化剂表面弛豫筛选时，需要掌握这一体系（并特别留意保守力与非保守力的取舍）。"
+  },
+  "observations": [
+    {
+      "source_label": "EquiformerV2（Liao 等，Meta FAIR，ICLR 2024）",
+      "metric": "dft_energy_and_force_mae",
+      "delta": "用 eSCN 风格的 SO(2) 线性旋转替代昂贵的完整 SO(3) 卷积，成功将 SE(3) 等变 Transformer 扩展至更高阶球谐次数（L_max >= 4），大幅提升了催化剂 DFT 能量与受力预测精度",
+      "notes": "表明高阶角度表征在周期性表面催化任务上能带来直接回报。"
+    },
+    {
+      "source_label": "MatterGen（Zeni 等，Microsoft Research，2023 / Nature 2025）",
+      "metric": "stable_unique_novel_inorganic_crystals",
+      "delta": "对周期性晶格矩阵、离散原子种类与卷绕分数坐标进行联合扩散——并结合轻量级属性适配器微调——成功生成具备目标化学/磁学/力学性质的新型稳定无机材料",
+      "notes": "需要严格的周期性边界条件（PBC）卷绕处理与空间群感知。"
+    },
+    {
+      "source_label": "Orb（Neumann 等，Orbital Materials，2024）与 SevenNet（Park 等，2024）",
+      "metric": "universal_mlip_speed_vs_accuracy",
+      "delta": "Orb 将扩散预训练与可扩展非等变 GNN 相结合，推理速度较等变模型快出几个数量级；SevenNet 则通过多 GPU 图并行扩展了等变消息传递",
+      "notes": "凸显了 MLIP 的核心权衡：非保守直接力预测头运行快得多，但在长时分子动力学模拟中面临能量漂移风险。"
+    }
+  ],
+  "body": "## 问题与动机\n\n无机材料科学与计算化学面临两个彼此耦合的瓶颈，标准分子模型难以胜任：\n1. **周期性晶体并非悬浮的孤立分子：** 块体固体沿 `3 × 3` 晶胞晶格 `L` 无限周期重复。原子坐标生活在**周期性三维环面（3-torus）** `f ∈ [0, 1)^3` 上——越过 `1.0` 会干净地卷绕回 `0.0`！朴素的欧氏空间扩散或未卷绕的近邻图会在晶胞边界处直接崩溃。\n2. **DFT 计算成本 vs. 等变性开销：** 精确的量子力学密度泛函理论（DFT）随电子数呈 `O(N^3)` 扩展。经典高阶 SE(3) 等变 GNN 虽然紧贴 DFT 精度，却撞上了陡峭的 Clebsch-Gordan 张量积算力墙——由此催生了两大架构分流：**高阶等变 Transformer（`EquiformerV2`、`SevenNet`）**与**超高速扩散预训练非等变 GNN（`Orb`）**。\n\n## 机制与洁净室架构\n\n- **联合周期性晶体扩散（`MatterGen`）：** 将含 `N` 个原子的晶体表示为三元组 `M = (A, F, L)`：\n  - `A ∈ {1..100}^N`：离散原子种类（通过吸收态/均匀离散扩散加噪）。\n  - `F ∈ [0, 1)^{N × 3}`：环面上的分数坐标（通过模 `1.0` 的**卷绕正态分布（Wrapped Normal）**分数匹配加噪！）。\n  - `L ∈ R^{3 × 3}`：对称晶格矩阵（向平均体积缩放的立方先验加噪）。\n  - 对于逆向设计（例如目标带隙或体模量），挂载零初始化的**属性适配器层（property adapter layers）**，并结合无分类器引导（Classifier-Free Guidance）进行微调。\n- **通用 MLIP（`EquiformerV2` vs. `Orb`）：**\n  - **EquiformerV2：** 利用 `eSCN` 边对齐局部坐标系，将昂贵的 `O(L_max^6)` SO(3) 张量积降维为 **`O(L_max^3)` 的 SO(2) 线性层**，从而在图注意力中解锁高角度分辨率（`L_max = 4–6`）。\n  - **Orb（高速非等变 + 扩散预训练）：** 放弃严格的 SO(3) 等变层，改用高速标准 MLP/注意力消息传递 + **旋转数据增强**，并在平衡态晶体构型上进行**去噪扩散预训练**——随后在 DFT 能量、原子受力与应力张量上微调。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef periodic_wrapped_coord_noise(frac_coords: torch.Tensor, sigma: torch.Tensor):\n    \"\"\"MatterGen-style periodic torus perturbation: wraps fractional coords back to [0, 1).\"\"\"\n    # frac_coords: [N, 3] in [0, 1), sigma: [N, 1] noise scale\n    eps = torch.randn_like(frac_coords)\n    noisy = (frac_coords + sigma * eps) % 1.0                           # exact PBC wrap on 3-torus!\n    # Minimum-image displacement score target (handles wrap boundary 0.99 <-> 0.01!)\n    delta = noisy - frac_coords\n    delta = delta - torch.round(delta)                                  # in [-0.5, 0.5]\n    # Small-sigma leading-order wrapped-normal score approximation (exact wrapped normal sums over periodic images for large sigma)\n    return noisy, -delta / (sigma ** 2 + 1e-8)\n\ndef conservative_mlip_forces(energy_fn, pos: torch.Tensor, *args) -> tuple[torch.Tensor, torch.Tensor]:\n    \"\"\"Computes EXACT energy-conserving forces F = -dE/dr via autograd.\"\"\"\n    pos_req = pos.detach().requires_grad_(True)\n    energy = energy_fn(pos_req, *args).sum()\n    forces = -torch.autograd.grad(energy, pos_req, create_graph=True)[0]\n    return energy, forces\n```\n\n## 工程踩坑与论文/代码差异\n\n- **直接非保守力头在长时分子动力学（MD）中会漂移：** 用独立线性头直接预测力 `F_hat`（更快，免去 `autograd.grad` 反向传播！）会破坏无旋能量守恒（`∇ × F ≠ 0`）。经过数万步分子动力学演化后，非保守误差会注入虚假的幽灵热量或将原子不合常理地冻住。对于**长时 MD 轨迹或几何结构弛豫**，请优先采用**保守力 `F = -∇_r E`**（训练时需设置 `create_graph=True`！）。\n- **最小镜像约定（Minimum-Image Convention）不可或缺：** 在分数坐标中计算 `r_i - r_j` 若不减去 `round(f_i - f_j)`，只要原子位于晶胞边界附近（如 `0.98` 与 `0.02`），就会悄悄破坏近邻距离与卷绕正态分数！\n- **混用不兼容的 DFT 泛函：** 将 PBE、r2SCAN 与杂化泛函的原始未校准能量直接混在一起训练单个通用 MLIP，会在能量凸包（energy-hull）稳定性计算上引发巨大的系统跳变——务必统一参考能量偏移，或显式输入 DFT 泛函嵌入。\n- **力的二阶导数必须使用 FP32：** 计算保守力训练损失 `|| -∇_r E - F_dft ||^2` 需要二阶反向传播（`d^2 E / dθ dr`）。请务必在 **`float32`** 下运行能量-梯度层，防止梯度下溢或出现 NaN！\n\n## 关键超参数\n\n| 超参数 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `force_mode` | MD 场景用保守力（`-∇_r E`） | 直接预测头在静态筛选中更快，但不满足能量守恒。 |\n| `pbc_handling` | 严格最小镜像卷绕 | 跨越晶胞环面边界 `[0, 1)^3` 时绝不可省略。 |\n| `l_max`（EquiformerV2） | `4 – 6` | SO(2) 约化使高阶角度表征在算力上切实可行。 |\n| `force_vs_energy_weight` | 重度加权受力损失（`~10–100×`） | 每个晶胞仅提供 `1` 个标量能量，而逐原子受力提供 `3N` 个监督信号。 |\n| `precision`（受力计算） | `float32` | 对稳定的保守力自动微分与抑制 MD 能量漂移至关重要。 |\n\n## 100 步冒烟测试\n\n1. **严格周期平移不变性测试：** 将所有原子分数坐标统一平移 `+0.37` 后对 `1.0` 取模（`(f + 0.37) % 1.0`）。预测的能量和受力必须保持完全一致（`float32` 下 `max_abs_diff < 1e-5`）！\n2. **无旋守恒测试（直接头 vs. 保守头）：** 将预测受力与沿随机坐标的有限差分 `(E(r+δ) - E(r-δ)) / (2δ)` 对比；保守力头应吻合至 `<1e-4`。\n3. **原子重叠/碰撞过滤（晶体扩散）：** 在送入昂贵的 DFT 验证之前，先检查生成的晶体样本是否满足最小原子间距 `d_min > 0.5 Å`。\n\n## 何时不要使用\n\n- **不需要量子 DFT 受力的大型生物大分子蛋白-配体折叠/结合：** 请使用全原子结构联合折叠模型（`all-atom-pairformer-biomolecular-pretraining`）。\n- **在极小数据集（<1K 结构）上预测纯非周期气相小分子：** 标准紧凑型不变/等变 GNN（`equivariant-3d-molecular-pretraining`）泛化更快，无需沉重的通用晶体预训练。"
+}

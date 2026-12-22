@@ -1,0 +1,43 @@
+{
+  "source_sha": "2a9246d2623c884f",
+  "name": "相机位姿 Plücker 射线条件与长时空间记忆世界模型（CameraCtrl / WorldMem / Matrix-Game 2.0）",
+  "summary": "利用像素对齐的 Plücker 射线嵌入为视频生成与交互模拟器赋予精确 3D 视角控制（CameraCtrl），借助按位姿索引的显式空间记忆库与状态感知注意力保证长时折返重游时的 3D 场景一致性（WorldMem），并结合键鼠动作注入与因果少步蒸馏实现 25 FPS 实时流式交互世界（Matrix-Game 2.0）。",
+  "ai_guide": {
+    "tldr": "给视频世界模型装上三件套：用 Plücker 射线精确听懂 3D 镜头移动、用空间记忆库记住“转身离开过的房间”（回头看家具还在原位）、再用少步因果蒸馏跑出 25 帧实时可玩的游戏引擎体验。",
+    "pain_point": "普通视频模型像金鱼记忆：镜头转过 180 度看墙、10 秒后再转回来，原来的沙发和桌子全变成另一套随机幻觉！WorldMem 靠位姿检索把之前看过的视角从记忆库里捞回来参考，再配上时间戳防止动态物体时光倒流。",
+    "when_to_care": "构建可自由漫游、镜头精准可控且支持数分钟长时交互的 3D 世界模拟器或神经游戏引擎时的核心技术栈；若只需要无像素渲染的纯隐空间规划，可选 V-JEPA 2。"
+  },
+  "observations": [
+    {
+      "source_label": "CameraCtrl（He 等，CUHK/HKUST，2024）与 CameraCtrl II（2025）",
+      "metric": "相机轨迹控制精度",
+      "delta": "注入像素对齐的 Plücker 射线坐标 (o×d, d) 实现了远高于直接展平外参矩阵的 3D 相机位姿控制精度，并在 CameraCtrl II 中扩展至动态场景",
+      "notes": "要求跨混合数据集具备度量尺度一致的相机内参与外参。"
+    },
+    {
+      "source_label": "WorldMem（Xiao 等，2025）",
+      "metric": "3D 场景重访一致性",
+      "delta": "使用带相对位姿与时间戳的状态感知注意力从显式记忆库检索按位姿索引的历史帧，在重访先前看过视角时保持一致的 3D 几何与物体摆放",
+      "notes": "解决了滑动窗口失忆症（转身后再回头房间彻底重绘的问题）。"
+    },
+    {
+      "source_label": "Matrix-Game 2.0（He 等，昆仑万维 Skywork AI，2025）",
+      "metric": "实时交互流式帧率（FPS）",
+      "delta": "将连续键鼠动作注入与因果少步推演蒸馏相结合，实现开源实时 ~25 FPS 流式交互世界模拟",
+      "notes": "直接建立在 GameNGen + Self-Forcing/CausVid 实时神经模拟器范式之上。"
+    },
+    {
+      "source_label": "ReWorld：具长程记忆的交互世界模型（Chen 等，2026）",
+      "metric": "旋转误差与折返重访一致性",
+      "delta": "在 704×1280 4 步 LoRA DMD 流式世界模型上采用随机头路由混合局部/全局注意力与由位姿地标库支撑的固定 12 块 KV 缓存，在 64 秒（384 潜帧）往返推演中实现 11.95° 旋转误差并完整复现起点视角",
+      "notes": "完整机制与检索伪代码参见 long-horizon-memory-world-models。"
+    },
+    {
+      "source_label": "SolarWM：开放数据与可扩展长程世界模型训练（Huang 等，2026）",
+      "metric": "由 5 秒短片段实现长程推演",
+      "delta": "跨越 10 个数据集标准化 143 万条带度量相机几何与标注的片段，配合三阶段配方（双向适配 -> 教师强制 AR 初始化 -> DMD）在 5B–33B 模型上仅靠 5 秒训练序列实现分钟至小时级实时推演",
+      "notes": "开源数据、配方、权重与完整管线。"
+    }
+  ],
+  "body": "## 问题与动机\n\n通用文生视频模型在走向交互式 3D 世界模拟时缺失两大基石：\n1. **度量级视角控制：** 把 `4 × 4` 相机外参矩阵 `[R|t]` 粗暴展平成一维向量拼进文本/时间步，会迫使模型自己*硬猜*焦距和旋转如何映射到每个像素坐标 `(u, v)` 的运动。\n2. **超越 KV 窗口的空间恒常性：** 在滑动窗口模拟器里，把镜头转开 180° 过 10 秒再转回来——原本的房间、家具和墙壁会彻底变成全新的幻觉！\n\n三项紧密咬合的原语共同解决了这一整套难题：**Plücker 射线嵌入**（`CameraCtrl`）提供像素级精确控镜、**位姿索引空间记忆检索**（`WorldMem`）保障长程 3D 场景恒常、**动作注入因果蒸馏**（`GameNGen` → `Matrix-Game 2.0`）解锁 25 FPS 实时交互游玩。\n\n## 机制与从零架构\n\n1. **像素对齐 Plücker 射线条件（`CameraCtrl`）：** 对第 `t` 帧中每个像素 `(u, v)`，已知内参 `K`、旋转 `R_t` 与相机光心 `o_t = -R_t^T t_t`，计算归一化世界射线方向 `d(u, v) = norm(R_t K^{-1} [u, v, 1]^T)` 与射线矩 `m(u, v) = o_t × d(u, v)`。将 `(m, d)` 拼接为相对第 `0` 帧原点（`[R_0 | t_0] = [I | 0]`）规范化的 **6 通道稠密图 `[B, T, 6, H, W]`**，经轻量 Conv/ResNet 编码后加到视频 DiT 的分块或注意力激活中。\n2. **位姿索引显式空间记忆（`WorldMem`）：** 维护一个外部环形/向量记忆库，存储 `(frame_latent_i, camera_pose_i, timestamp_i)` 元组。在目标位姿 `P_t` 合成第 `t` 帧之前，按 **3D 视锥重叠度 / 空间邻近度**（辅以时间新近度）为历史帧打分，检索 Top-`K` 相关记忆帧，并通过携带相对 Plücker 位姿与时间差 `Δt = t - timestamp_i` 的**状态感知交叉注意力**注入生成器。\n3. **交互式流式动作（`Matrix-Game 2.0`）：** 逐帧注入离散/连续键盘鼠标控制增量并辅以 Plücker 相机信号，再结合因果少步推演蒸馏（`self-forcing-and-causvid-rollout-distillation`）维持约 25 FPS 实时交互。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef compute_plucker_rays(K: torch.Tensor, c2w: torch.Tensor, H: int, W: int) -> torch.Tensor:\n    \"\"\"Pixel-aligned Plücker coordinates (o × d, d) for camera-controlled video DiTs.\n    K:   [B, T, 3, 3] intrinsics (scaled to feature map H, W!)\n    c2w: [B, T, 4, 4] camera-to-world matrices (relative to frame 0!)\n    Returns: [B, T, 6, H, W]\n    \"\"\"\n    B, T = K.shape[:2]\n    device, dtype = K.device, torch.float32\n    y, x = torch.meshgrid(\n        torch.arange(H, device=device, dtype=dtype) + 0.5,\n        torch.arange(W, device=device, dtype=dtype) + 0.5,\n        indexing=\"ij\",\n    )\n    pix = torch.stack([x, y, torch.ones_like(x)], dim=-1).view(1, 1, H * W, 3)  # [1, 1, HW, 3]\n    K_inv = torch.linalg.inv(K.float())                                          # [B, T, 3, 3]\n    dirs_cam = torch.einsum(\"btij,btkj->btki\", K_inv, pix)                       # [B, T, HW, 3]\n\n    R = c2w[..., :3, :3].float()\n    o = c2w[..., :3, 3].float()                                                  # [B, T, 3]\n    d = F.normalize(torch.einsum(\"btij,btkj->btki\", R, dirs_cam), dim=-1)        # [B, T, HW, 3]\n    m = torch.cross(o.unsqueeze(2).expand_as(d), d, dim=-1)                      # o × d\n    plucker = torch.cat([m, d], dim=-1).transpose(-1, -2).view(B, T, 6, H, W)\n    return plucker.to(c2w.dtype)\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **务必以第 0 帧为原点规范化外参：** 直接喂入任意全局世界坐标会破坏平移不变性，导致模型死记数据集的原点偏移。必须把每段视频变换到 `c2w[:, 0] == I_4`。\n- **内参与尺度二义性：** 混用全局平移尺度不一致的 SfM/SLAM 视频片段会让模型混淆“前推镜头（Dolly）”与“拉近变焦（Zoom / FOV）”并学出模糊运动。需统一归一化平移尺度，或在配方中混入具备精确度量深度/内参的 Unreal 合成渲染数据。\n- **在潜空间分辨率算射线时必须同步缩放 `K`：** 如果直接在 VAE 潜空间分辨率 `(H/8, W/8)` 计算 Plücker 射线，**必须**把 `fx, cx` 与 `fy, cy` 同步除以 `8`——漏掉这一步会让射线视锥角度悄无声息全错！\n- **动态场景记忆必须带时间戳编码：** 若 `WorldMem` 风格状态感知注意力缺失 `Δt = t - timestamp_i`，检索出 60 秒前的历史帧会在镜头转回时把已走动的 NPC、开关过的门或云朵强行拉回过去。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `pose_frame` | 相对第 0 帧（`I_4`） | 保证平移与旋转泛化的关键。 |\n| `plucker_precision` | `K^{-1}` 与叉积用 `float32` | 避免 fp16/bf16 下奇异矩阵求逆与 NaN。 |\n| `memory_top_k` (`WorldMem`) | 少量视锥重叠子集 | 控制交叉注意力开销同时保持重访房间一致。 |\n| `memory_timestamp_emb` | 相对 `Δt` 编码 | 让注意力区分静止墙壁与过时动态物体。 |\n| `action_dropout` | 可选位姿/动作 CFG 丢弃 | 允许推理期调节镜头遵循强度。 |\n\n## 100 步冒烟测试\n\n1. **单位位姿单测：** 对所有帧传入 `c2w = I_4`，断言光心 `o == 0`、矩 `m == 0`，且中心像素射线方向 `d == [0, 0, 1]`（当主点 `(cx, cy) = (W/2, H/2)` 时成立）。\n2. **视场角 / 内参核对：** 验证四角射线按 `atan(W / (2 fx))` 左右上下对称展开。\n3. **记忆检索冒烟（`WorldMem`）：** 模拟一次 360° 镜头旋转（转出再转回），确认当视锥重新重叠时 Top-`K` 检索准确捞回第 `0` 帧。\n\n## 何时不该使用\n\n- **纯抽象文生视频且不需要相机/用户控制时：** Plücker 射线图要求每条训练片段都有标注或 SfM 估计的相机位姿。\n- **严格无需像素渲染的纯符号/潜空间规划时：** 若追求高速机器人模型预测控制（MPC）而不需渲染像素，请使用 `v-jepa-2-latent-video-world-models`。"
+}

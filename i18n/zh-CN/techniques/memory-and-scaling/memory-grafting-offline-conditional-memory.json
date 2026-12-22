@@ -1,0 +1,19 @@
+{
+  "source_sha": "a93aeee6337fca64",
+  "name": "记忆嫁接（源自冻结模型的离线条件 N-Gram 记忆）",
+  "summary": "用从冻结预训练嫁接模型离线提取的隐藏状态，替代从零开始学习的庞大 Engram 查表，通过精确最长后缀匹配（期望 O(1)）进行检索，经由轻量级投影与门控适配进目标模型，并为未命中上下文保留基于哈希的 Engram 回退路径。",
+  "ai_guide": {
+    "tldr": "从头训练超大 Engram 查表既费算力又容易对冷门词组学不透；“记忆嫁接”直接拿一个现成的大佬模型（如 35B），提前离线把常见词组的深层理解全算出来做成冻结记忆库，训练小模型时 O(1) 秒查并“嫁接”进来，小模型瞬间借脑升级！",
+    "pain_point": "虽然 Engram 查表很强，但如果像新手一样从 0 开始自己攒词典，不仅吃掉大量训练预算，低频词组还总是学不充分。记忆嫁接就像果树嫁接或直接请老专家提前编好精装词典：拿一个冻结的强力老师模型离线过一遍语料里的常见短语，把老师脑子里的最后一层隐藏状态存进记忆库；之后小模型训练和推理时压根不用再运行大老师，只需要用精确最长后缀查表 + 小巧的门控适配器把现成知识接进残差流，没查到的词组再兜底走普通哈希 Engram，一举超越纯 MoE 和原版 Engram！",
+    "when_to_care": "当你手头有一个更强的开源/内部冻结大模型，打算从头预训练一个小中型目标模型（如 1B–3B）并希望借助 Engram 类条件记忆显著拔高知识与基准分、同时避免在线教师蒸馏的高昂 GPU 算力开销时。"
+  },
+  "observations": [
+    {
+      "source_label": "Memory Grafting (Cheng et al., 2026)",
+      "metric": "平均基准评测分（avg_benchmark_score）",
+      "delta": "在 2.8B 等预算条件下：平均基准分由 51.95（MoE）/ 52.43（原版 Engram）提升至 53.86（Memory Grafting）；在 0.92B 规模上所有嫁接模型均击败基线，其中以 Qwen3.5-35B-A3B 嫁接效果最强",
+      "notes": "嫁接模型严格仅在离线阶段遍历高频局部 n-gram；精确最长匹配后缀查表相对记忆库大小具有期望 O(1) 的时间复杂度，并对未命中上下文提供基于哈希的 Engram 回退。"
+    }
+  ],
+  "body": "## 机制\n\n诸如 `engram-and-hashed-ngram-memory` 之类的条件记忆架构利用庞大的 n-gram 查表将静态事实/词汇容量与激活 FLOPs 解耦，但**从零开始**在预训练期间学习这些巨表会消耗大量优化预算，并且稀有短语仍可能训练不足。\n\n**记忆嫁接（Memory Grafting）** 严格在离线阶段复用一个**冻结的预训练嫁接模型（grafting model）**来构建条件记忆库：\n\n1. **离线记忆库构建**：从预训练语料中收集高频局部 n-gram，**离线一次性**送入冻结的嫁接模型前向计算，将每个 n-gram 的**末尾 token 隐藏表征**存入键值查表记忆库。\n2. **精确最长匹配后缀查表（期望 `O(1)`）**：在受体（recipient）模型的预训练与推理期间，利用哈希表后缀索引查找终止于 token 位置 $t$ 的最长匹配后缀（期望查表复杂度为 `O(1)`，与总记忆库规模无关）。\n3. **轻量级适配 + Engram 回退**：通过小巧的可训练适配器将检索到的冻结潜状态投影并门控注入受体的残差流；每当离线记忆库中未命中任何 n-gram 时，回退到可训练的哈希 Engram 条目，确保覆盖率保持 100%。\n\n由于嫁接模型在训练和推理服务期间永远不需要在线运行，Memory Grafting 以极低的计算开销向目标模型注入了前沿级别的潜空间容量（例如来自 `Qwen3.5-35B-A3B`）。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass MemoryGraftingAdapter(nn.Module):\n    \"\"\"Minimal adapter injecting frozen offline n-gram states with fallback.\"\"\"\n\n    def __init__(self, d_graft: int, d_model: int, fallback_buckets: int = 1024):\n        super().__init__()\n        self.proj = nn.Linear(d_graft, d_model, bias=False)\n        self.gate = nn.Linear(d_model * 2, d_model)\n        self.fallback = nn.Embedding(fallback_buckets, d_graft)\n        nn.init.zeros_(self.gate.weight)\n        nn.init.constant_(self.gate.bias, -2.0)  # Gentle initial injection\n\n    def forward(\n        self,\n        h: torch.Tensor,              # [B, T, d_model] recipient hidden state\n        graft_vec: torch.Tensor,      # [B, T, d_graft] offline lookup (zeros on miss)\n        hit_mask: torch.Tensor,       # [B, T] bool: True where exact suffix hit\n        fallback_ids: torch.Tensor,   # [B, T] hash bucket ids for Engram fallback\n    ) -> torch.Tensor:\n        fb = self.fallback(fallback_ids).to(graft_vec.dtype)\n        mem_raw = torch.where(hit_mask.unsqueeze(-1), graft_vec, fb)\n        mem = self.proj(mem_raw)\n        g = torch.sigmoid(self.gate(torch.cat([h, mem], dim=-1)))\n        return h + g * mem\n```\n\n## 超参数旋钮与安全默认值\n\n- **嫁接模型质量**：更强的嫁接模型会产出更强的受体模型（在 `0.92B` 规模上，`Qwen3.5-35B-A3B` 明显优于更小的嫁接变体）。\n- **门控初始化**：将适配器门控的偏置初始化为负值（如 `-2.0`），让受体模型先平稳地从正常残差流起步，再平滑地引入嫁接记忆。\n- **回退覆盖**：始终保持可训练的哈希 Engram 回退路径处于启用状态，以兜底稀有或库外上下文。\n\n## 100 步冒烟测试\n\n- 在采样训练批次上验证**精确查表命中率**（高频 n-gram 应具备健康覆盖率，同时回退路径处理未见后缀时无 NaN 或除零错误）。\n- 确认门控激活均值从初始偏置平稳上升，且在第 100 步关闭嫁接状态会在高频词汇上下文上导致验证集 loss 可测量地上升。\n- 断言流向离线记忆库张量的梯度严格为**零**（只有轻量适配器与回退表接收梯度更新）。\n\n## 权衡、失效模式与规模表现\n\n- **存储与 I/O**：为数百万高频 n-gram 存储 float16/bf16 末尾 token 隐藏状态，需要与数据加载严格对齐的高速 CPU/NVMe/主机内存预取流水线。\n- **跨分词器对齐**：若使用不同分词器的嫁接模型，必须在建索引前先在离线阶段对齐字节/字符串后缀键。\n- **规模视野**：已在 `0.92B` 和 `2.8B` 等预算下相对 MoE 和原版 Engram 得到验证（`51.95` MoE / `52.43` Engram → `53.86` 平均基准分）；`10B–100B+` 前沿规模的验证仍属开放课题。"
+}

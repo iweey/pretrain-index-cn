@@ -1,0 +1,25 @@
+{
+  "source_sha": "a22653d9b79e4e48",
+  "name": "共享上下文离散多模态词元化（UniAR 与 Emu3.5）",
+  "summary": "通过将预训练视觉编码器经由多层特征融合与无查表按位量化改编为单一离散视觉词元化器（UniAR），取代割裂的双视觉词元化器，从而支持带并行按位预测和扩散视觉解码器的共享上下文统一多模态自回归建模——并与超过 10T Token 的交错下一状态世界预训练（Emu3.5）相辅相成。",
+  "ai_guide": {
+    "tldr": "用一套同时揉合浅层细节和深层语义的“二进制比特编码”统一图像的看与画，让模型自己生成的图片编码无需转回像素再重看，就能直接留在对话上下文里继续推理和编辑。",
+    "pain_point": "双视觉编码器方案（看图用 ViT、画图用 VQGAN）就像两个人说两种方言：模型刚画出一张图，如果要接着对这张图进行推理或二次修改，就得先把画渲染成像素文件，再重新塞回理解编码器里“翻译”一遍，既费时又丢信息。UniAR 用一套无查表按位离散编码把理解和生成拉回同一个上下文空间，再用扩散解码器负责最终高清出图，而 Emu3.5 进一步用离散扩散适配（DiDA）把逐词出图提速约 20 倍。",
+    "when_to_care": "当你希望在纯自回归多模态架构中实现真正无缝的多轮图文交错推理、自我反思式图像编辑或视频下一状态世界建模，同时想避开传统 VQ 码本坍塌与超长逐 Token 解码延迟时，值得重点关注这一方向。"
+  },
+  "observations": [
+    {
+      "source_label": "UniAR: Shared Context-Visual Tokenizer (Peng et al., 2026)",
+      "metric": "unified_understanding_and_generation",
+      "delta": "采用单一离散词元化器（多层特征融合 + 无查表按位量化）配合并行按位预测，在无需重新编码已生成 Token 的前提下实现了强劲的图像生成/编辑表现，同时在多模态理解上保持竞争力",
+      "notes": "直接解决了双词元化器统一 VLM 的表征割裂瓶颈。"
+    },
+    {
+      "source_label": "Emu3.5: Native Multimodal Models are World Learners (BAAI, 2025)",
+      "metric": "multimodal_next_state_and_dida_speedup",
+      "delta": "在超过 10T 交错 Token（主要为视频帧 + 字幕文本）上进行统一预测下一词元预训练，并结合离散扩散适配（DiDA）在不牺牲性能的情况下将单图解码加速约 ~20x",
+      "notes": "验证了基于统一离散 Token 序列进行可扩展原生多模态世界建模的可行性。"
+    }
+  ],
+  "body": "## 核心机制\n\n此前的统一多模态模型往往维护**两套独立的视觉接口**——用于理解的连续语义 ViT 和用于生成的离散 VQ 词元化器——这破坏了共享上下文，并在交错推理/编辑过程中迫使系统进行昂贵的“像素解码 + 重新编码”往返。\n\n**`UniAR`** 在**单一离散视觉词元化器**下统一了两项任务：\n\n1. **多层特征融合 + 无查表按位量化（Lookup-Free Bitwise Quantization）：** 通过融合预训练视觉编码器的中层与深层视觉特征对其进行适配，随后将其量化为二进制比特码，而无需维护庞大的可学习嵌入码本——以极低成本扩展有效视觉词表，同时避免码本坍塌。\n2. **并行按位预测（Parallel-Bitwise-Prediction）：** 自回归主干不必按顺序逐个吐出每一个比特/层级的 Token，而是并行预测按空间分组的多层按位编码，从而缩短有效视觉序列长度并加速生成。\n3. **扩散视觉解码器：** 将生成的离散视觉码映射为高保真 RGB 输出，同时让**同一套离散码**能够直接保留在共享的自回归上下文中，供后续轮次的理解或编辑直接读取。\n\n作为这一词元化进展的补充，**`Emu3.5`** 将统一离散下一词元预测扩展到了 **>10T 交错视觉-语言 Token**（主要是连续视频帧和对应文本记录），并引入**离散扩散适配（`DiDA`）**，把逐 Token 图像解码转化为双向并行预测（单图提速约 ~20×）。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass LookupFreeBitwiseQuantizer(nn.Module):\n    \"\"\"UniAR-style lookup-free bitwise quantization with straight-through estimator.\"\"\"\n    def __init__(self, in_dim: int, num_bits: int = 12):\n        super().__init__()\n        self.proj = nn.Linear(in_dim, num_bits)\n\n    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:\n        logits = self.proj(x)\n        bits_soft = torch.sigmoid(logits)\n        bits_hard = (logits >= 0).to(logits.dtype)\n        # Straight-through binary codes in {0, 1}\n        bits = bits_soft + (bits_hard - bits_soft).detach()\n        weights = (2 ** torch.arange(logits.size(-1), device=logits.device)).to(torch.long)\n        codes = (bits_hard.to(torch.long) * weights).sum(dim=-1)\n        return bits, codes\n```\n\n## 超参数旋钮与安全默认值\n\n- **比特宽度（`num_bits`）：** 在词表容量（$2^B$）与并行预测难度之间做权衡；将比特分组到因式分解的输出头中可避免巨大的扁平 Softmax 矩阵。\n- **多层融合提取层：** 结合较浅的高分辨率空间特征（边缘、排版、纹理）与较深的语义层，使单一离散编码序列能够同时服务于 OCR/VQA 和图像生成。\n- **推理加速：** 将离散生成与并行按位预测头（`UniAR`）或双向并行适配（`Emu3.5` 中的 `DiDA`）配对使用，以规避朴素逐 Token 视觉解码的高延迟。\n\n## 100 步冒烟测试\n\n- 验证所有 `num_bits` 通道上的**比特熵平衡**：每个比特都应保持在约 ~50% 激活率附近（`mean ∈ [0.35, 0.65]`），不能出现恒定不变的死比特；死比特会造成指数级的词表容量浪费。\n- 确认往返上下文一致性：将图像编码一次后，直接把离散码送回理解提示词通路，验证在不经过像素解码的情况下理解输出依然保持完好。\n\n## 权衡、失效模式与规模行为\n\n- **扩散解码器延迟：** 添加基于扩散的视觉解码器能比浅层 VQ 解码器给出清晰得多的像素，但会在最终图像渲染阶段增加额外的推理步数。\n- **极致理解与生成的平衡：** 在 >10B–100B VLM 规模下，单一离散按位词元化器能否在密集 OCR/文档基准上彻底消除双编码器税（dual-encoder tax），仍然是一个悬而未决的活跃问题。"
+}

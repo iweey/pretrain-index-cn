@@ -1,0 +1,25 @@
+{
+  "source_sha": "e5993c57d4eae6f6",
+  "name": "ALiBi：线性距离偏置注意力",
+  "summary": "彻底移除位置嵌入向量，改为在 Softmax 前的注意力 Logits 上直接叠加静态、按头定制的负线性距离惩罚（`-m_h * |i - j|`），在短训长测的困惑度基准上实现出色的零样本长度外推（被 BLOOM、MPT 等模型采用）。",
+  "ai_guide": {
+    "tldr": "不用给词加位置向量，直接规定“两个词离得越远，注意力打分扣得越多”，而且不同注意力头扣分坡度不同，有的只看眼前、有的兼顾远处。",
+    "pain_point": "早期绝对位置编码一超过训练长度就直接崩盘。ALiBi 像给每个注意力头按距离衰减音量：离得越远听得越轻，哪怕文章变长 10 倍也不会爆表。但缺点是距离几万字时扣分太狠，会压死超长文的大海捞针精确检索。",
+    "when_to_care": "适合需要极简实现、零额外参数且以局部困惑度外推为主的场景；但如果你的目标是 32K–1M 长上下文精准检索或代码库推理，现代前沿普遍改用 RoPE（配 ABF/YaRN）或混合 NoPE。"
+  },
+  "observations": [
+    {
+      "source_label": "短训长测：ALiBi 实现输入长度外推（Press 等，ICLR 2022）",
+      "metric": "外推长度困惑度",
+      "delta": "在 1024 长度训练的 1.3B 模型外推到更长序列时追平或超越在 2048 长度训练的正弦位置编码模型，且零额外参数、训练吞吐更快",
+      "notes": "被 2022–2023 年多款代表模型（BLOOM-176B、MPT-7B/30B）采用；后期被 RoPE + YaRN/ABF 取代，因静态线性衰减会压制超远距离精确检索。"
+    },
+    {
+      "source_label": "BLOOM：176B 开源多语言大语言模型（BigScience，2022）",
+      "metric": "前沿生产实装与多语言建模",
+      "delta": "在 ROOTS 多语言语料（46 种自然语言与 13 种编程语言）训练的 176B 参数模型上全量采用 ALiBi，验证了零参数位置偏置在 2022 年前沿规模下的可用性",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n早期采用绝对正弦或可学习位置嵌入的 Transformer，只要评测序列长度超过训练长度 `L_train`，困惑度就会立刻灾难性爆炸。可学习相对偏置表（`t5-relative-position-bias`）虽改善了平移不变性，但会增加参数、拖慢注意力算子，且把所有远距离截断塞进同一个桶里。\n\n**ALiBi（带线性偏置的注意力，Attention with Linear Biases）**从网络中彻底移除所有位置嵌入，直接在 Softmax 前的注意力分数上加上一条简单、无参数的线性距离惩罚，使注意力无论面对多长的绝对序列都能稳稳锚定在当前词元附近。\n\n## 机制与从零架构\n\n为每个注意力头 `h in {1, ..., H}` 按等比数列分配一个固定的正斜率 `m_h`：\n- 若头数 `H` 为 2 的幂：`m_h = 2^{-8h / H}`（例如 `H = 8` 时斜率为 `1/2, 1/4, ..., 1/256`）。\n- 若 `H` 非 2 的幂：先取不超过 `H` 的最大 2 的幂 `n = 2^{floor(log2(H))}`（公比 `2^{-8/n}`），再从 `2n` 头序列的偶数下标（`0::2`）中**追加**前 `H - n` 个斜率（起点为 `2^{-4/n}`，有效公比同样为 `2^{-8/n}`）。\n\n对所有因果词对 `j <= i` 的 Softmax 前 Logits `(q_i . k_j) / sqrt(d)` 加上 `-m_h * (i - j)`（双向编码器中加 `-m_h * |i - j|`）。不同斜率自然促使注意力头分工：陡斜率专注局部句法，缓斜率负责远距语义聚合。\n\n```python\nimport math\nimport torch\n\ndef build_alibi_slopes(num_heads: int, device: torch.device | None = None) -> torch.Tensor:\n    \"\"\"Exact ALiBi geometric slope schedule handling both power-of-2 and general head counts.\"\"\"\n    def get_slopes_power_of_2(n: int) -> list[float]:\n        start = 2.0 ** (-(2.0 ** -(math.log2(n) - 3.0)))\n        ratio = start\n        return [start * (ratio ** i) for i in range(n)]\n\n    if math.log2(num_heads).is_integer():\n        slopes = get_slopes_power_of_2(num_heads)\n    else:\n        closest_pow2 = 2 ** math.floor(math.log2(num_heads))\n        slopes = get_slopes_power_of_2(closest_pow2)\n        extra = build_alibi_slopes(2 * closest_pow2).tolist()[0::2][: num_heads - closest_pow2]\n        slopes.extend(extra)\n    return torch.tensor(slopes, dtype=torch.float32, device=device)\n\ndef alibi_attention_ref(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, slopes: torch.Tensor):\n    # q, k, v: [B, H, T, D], slopes: [H]\n    # In production ALWAYS pass alibi_slopes directly into FlashAttention to avoid [H, T, T] HBM!\n    B, H, T, D = q.shape\n    logits = torch.matmul(q, k.transpose(-2, -1)).float() * (D ** -0.5)\n    pos = torch.arange(T, device=q.device)\n    rel_dist = pos.unsqueeze(0) - pos.unsqueeze(1)          # j - i (<= 0 for causal)\n    bias = slopes.view(1, H, 1, 1) * rel_dist.view(1, 1, T, T).float()\n    logits = logits + bias\n    causal = pos.unsqueeze(1) < pos.unsqueeze(0)\n    logits = logits.masked_fill(causal.view(1, 1, T, T), float(\"-inf\"))\n    probs = torch.softmax(logits, dim=-1).to(v.dtype)\n    return torch.matmul(probs, v)\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **张量并行（TP）切分 Bug：** 生产中一个臭名昭著的错误是在每张 TP 卡上独立调用 `build_alibi_slopes(local_num_heads)`，而不是切分全局斜率 `build_alibi_slopes(global_num_heads)[rank * local_h : (rank + 1) * local_h]`。这会导致每张卡拿到完全重复的陡/缓斜率，悄悄破坏全局等比分布！\n- **因果偏置符号与偏移陷阱：** 由于 Softmax 具平移不变性，加 `-m_h * (i - j)` 与加 `+m_h * j` 在数学上给出完全相同的*因果*概率——但加 `+m_h * j` 会让原始 Logits 数值随 `j` 线性暴涨，在 BF16/FP16 下直接精度崩坏！务必使用以相对距离为中心的 `-m_h * (i - j)`（或直接调用 FlashAttention 原生 `alibi_slopes` 算子）。\n- **物化 `(H, T, T)` 矩阵撑爆 HBM：** 长序列下绝不可把显式构造的 ALiBi `attn_mask` 传给 PyTorch SDPA——这会直接退回慢速路径并引发 `O(H T^2)` 显存爆炸。\n- **大海捞针检索盲区：** 哪怕最缓的斜率 `m_min = 1/256`，在距离 `|i - j| = 65,536` 处惩罚也高达 `-256` Logits——除非搭配无偏置（NoPE）全局头，否则超过几千 Token 后精确检索会被彻底碾碎。\n- **文档打包（Document Packing）：** 在变长打包序列（`cu_seqlens`）下，确保 FlashAttention 算子在文档边界外屏蔽跨文档位置，使文档内相对距离干净生效。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 典型值 | 常见范围 | 说明 |\n| --- | --- | --- | --- |\n| 最大斜率指数 | `8`（`2^{-8h/H}`） | `4` 到 `12` | 指数越大衰减越快（近邻偏置越强） |\n| 斜率总数 | 全局 `H` | 按 TP Rank 切片 | 绝不可基于 `local_H` 单独生成！ |\n| 数值精度 | `fp32` 斜率 | `fp32` | 防止 `1/256` 等极小斜率发生舍入坍缩 |\n| 算子后端 | FlashAttn 原生 `alibi_slopes` | `T >= 4K` 必需 | 避免 `O(T^2)` 偏置矩阵物化 |\n\n## 100 步冒烟测试\n\n1. **TP 跨卡斜率审计：** 打印 TP rank 0 与 rank 1 的 `slopes`（若 TP > 1），确认全局严格单调递减且零重复。\n2. **平移不变性一致性：** 将 FlashAttention `alibi_slopes` 输出与上述 FP32 参考实现（`rel_dist = j - i <= 0`）比对，BF16 下最大误差应 `< 1e-3`。\n3. **长上下文外推检查：** 快速评测一批 `2x * L_train` 长度的困惑度：区别于绝对位置编码，Loss 应保持有限且平滑而非暴涨。\n\n## 何时不该使用\n\n- 需要 32K–1M+ 精确大海捞针检索、代码仓级推理或多针问答的前沿 LLM——请使用 `rope-and-context-extension`（配 ABF/YaRN）或 `nope-and-hybrid-irope`。\n- 你的目标 GPU（尤其是 Hopper/Blackwell FP8）上缺乏原生融合 `alibi_slopes` 算子支持的代码栈。"
+}

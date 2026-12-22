@@ -1,0 +1,25 @@
+{
+  "source_sha": "f3214cfef00d9710",
+  "name": "LongRoPE 与 LongRoPE2（基于进化搜索的非均匀 RoPE 扩展）",
+  "summary": "用进化搜索直接优化逐维度的非均匀 RoPE 缩放系数（保护关键高频维度同时非对称拉伸其余维度），替代统一的 NTK/YaRN 公式；LongRoPE2 进一步引入针驱动困惑度搜索与混合窗口训练，以极少微调代价扩展至 128K–2M+ 上下文并几乎零损失保留短文本能力。",
+  "ai_guide": {
+    "tldr": "不再对所有位置编码维度一刀切按统一公式拉伸，而是用进化算法给每一对频率维度量身定制专属拉伸系数，保住短文精度的同时把上下文撑到百万级。",
+    "pain_point": "统一公式拉伸 RoPE 时，往往顾此失彼：拉太狠把短文逻辑拉坏了，拉不够又撑不到 128K/2M 长文。LongRoPE 就像给 64 根琴弦逐根精准微调松紧，LongRoPE2 更直接用“大海捞针答案位置的困惑度”做指挥棒，并混合短长窗口一起练，避免遗忘短文。",
+    "when_to_care": "当你手里已有一个短上下文训好的模型（如 4K/8K），想用极低算力预算快速扩展到 128K–2M 长上下文且不能掉短文基准分时非常有效；从零大预算训练时通常改用更简单的 ABF 调大 `rope_theta`。"
+  },
+  "observations": [
+    {
+      "source_label": "LongRoPE：将 LLM 上下文窗口扩展至 200 万 Token 以上（Ding 等，Microsoft，ICML 2024）",
+      "metric": "外推困惑度与密钥检索（Passkey）",
+      "delta": "在 7B（Mistral / LLaMA-2）上借助进化非均匀 RoPE 缩放，仅用极少微调步数（约 1K 步渐进扩展）将上下文从 4K 扩至 2048K，并通过独立短上下文系数保住短窗口性能",
+      "notes": ""
+    },
+    {
+      "source_label": "LongRoPE2：近无损 LLM 上下文窗口扩展（Shang 等，Microsoft，2025）",
+      "metric": "短上下文保留率与长上下文有效长度",
+      "delta": "在 LLaMA3-8B / Phi3 上借助针驱动困惑度进化搜索与混合窗口训练，将上下文从 8K 扩至 128K 且保留 >98.5% 的原始短上下文基准分，消耗 Token 数远低于朴素长文本中训",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n均匀 RoPE 扩展方法（位置插值 PI、基础 NTK 缩放，甚至手工三段 YaRN 斜坡）都假设所有频率维度整齐地落入平滑的参数化分区。但实证表明，预训练模型的各个注意力头在不同频率维度上的分工极不均匀——统一缩放要么过度拉伸了关键局部高频维度（拖累短文本 MMLU/代码表现），要么对低频维度训练不足（导致有效上下文远短于名义窗口，例如在 128K 窗口里大海捞针失效）。\n\n**LongRoPE / LongRoPE2** 洞察到 RoPE 缩放系数其实只是一个极小的向量 `lambda in R^{d/2}`（对于 `d_head = 128` 仅有 `d/2 = 64` 个浮点数！），可以直接用长上下文困惑度引导的进化搜索来精准寻优。\n\n## 机制与从零架构\n\n不再使用标量 `s`，而是为每一对 RoPE 频率 `i in {0, ..., d/2 - 1}` 分配专属缩放因子 `lambda_i`：\n`theta_i' = theta_i / lambda_i`，并施加两条经实证总结的归纳约束：\n1. **初始位置保留（`n_hat`）：** 保持前 `n_hat` 个 Token（及/或高频维度）不做插值，守护局部位置精度最关键的区域。\n2. **单调性约束：** 强制 `1 <= lambda_0 <= lambda_1 <= ... <= lambda_{d/2 - 1} <= s`（高频拉伸最少、低频拉伸最多），大幅压缩搜索空间并杜绝破坏性的频率倒置。\n\n**LongRoPE2 相比 LongRoPE 的三大升级：**\n- **针驱动困惑度目标（Needle-Driven Perplexity）：** 不在泛化背景文本上算整体困惑度，而是*专门针对埋在超长上下文中的“针答案词元”*计算困惑度来评估候选 `lambda`，避免被大量简单背景正文稀释信号。\n- **混合窗口训练：** 同步混训短窗口批次（`L_short`，采用 `short_factor = 1` 或未缩放 RoPE）与长窗口批次（`L_long`，采用搜出的 `long_factor`），彻底省去脆弱的独立短文本恢复阶段。\n- **注意力温度缩放（`mscale`）：** 将 `cos/sin` 嵌入乘以 `sqrt(1 + log(s) / log(L_orig))`（与 YaRN 相同），稳定超长序列的注意力 Logit 熵。\n\n```python\nimport math\nimport torch\n\ndef build_longrope_cos_sin(\n    positions: torch.Tensor,          # [B, T]\n    d_head: int,\n    base_theta: float,\n    rescale_factors: torch.Tensor,    # [d_head // 2], monotonic >= 1.0\n    original_max_pos: int,\n    target_max_pos: int,\n) -> tuple[torch.Tensor, torch.Tensor]:\n    \"\"\"Computes FP32 cos/sin tables using per-dimension LongRoPE factors + YaRN-style mscale.\"\"\"\n    idx = torch.arange(0, d_head, 2, dtype=torch.float32, device=positions.device)\n    inv_freq = 1.0 / (rescale_factors.float() * (base_theta ** (idx / d_head)))\n    freqs = positions.float().unsqueeze(-1) * inv_freq.view(1, 1, -1)  # [B, T, d/2]\n\n    scale = target_max_pos / original_max_pos\n    mscale = 1.0 if scale <= 1.0 else math.sqrt(1.0 + math.log(scale) / math.log(original_max_pos))\n    return torch.cos(freqs) * mscale, torch.sin(freqs) * mscale\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **推理期双系数切换失配（`short_factor` vs `long_factor`）：** HuggingFace 的 `rope_scaling={\"type\": \"longrope\", ...}` 在 `seq_len <= original_max_position_embeddings` 时用 `short_factor`，超过时切到 `long_factor`。若推理引擎忽略 `short_factor`，或在解码跨越 `original_max_pos` 边界时动态切换却**未重新旋转已缓存的 Keys**，缓存的 Key 与新 Query 立刻失配导致输出瞬间乱码！（LongRoPE2 让 `short_factor` 接近 `1.0` 或采用统一混合窗口缩放，大幅缓解了这一痛点。）\n- **普通困惑度搜索过拟合：** 在通用维基百科/PG-19 困惑度上搜索容易挑出讨好局部流畅度却伤害长距检索的因子；搜索时请务必改用 **针驱动困惑度**（LongRoPE2）。\n- **遗漏 `mscale`：** 仅拉伸 `rescale_factors` 而不乘 `mscale` 会使 128K–2M 下的注意力熵略微平坦；务必保证训练与推理使用一模一样的 `mscale` 公式（注意：`cos*mscale, sin*mscale` 同时缩放 `Q` 和 `K`，点积上等价于 `mscale^2`！）。\n- **破坏单调性约束：** 进化搜索中若放开 `lambda_0 <= lambda_1 <= ...` 约束，变异会搜出脆弱的非单调向量，过拟合验证集并在分布外任务崩坏。\n- **精确 FP32 存储：** 将 `long_factor` / `short_factor` 以完整 JSON 浮点精度保存，并在 FP32 下构造 `inv_freq`。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 典型值 | 常见范围 | 说明 |\n| --- | --- | --- | --- |\n| `scale = L_target / L_orig` | `16` 到 `256` | `4` 到 `512` | 例如 `8K -> 128K`（`16x`），`4K -> 2M`（`512x`） |\n| `rescale_factors` 数量 | `d_head // 2`（`64`） | `d_head // 2` | 严格强制 `1.0 <= f_0 <= ... <= f_{d/2-1} <= scale` |\n| 搜索目标（v2） | 针驱动困惑度 | Needle PPL | 避免被简单背景正文稀释 |\n| 混合窗口配比 | 短批次 + 长批次 | 每步混合 | 防止遗忘短上下文能力（LongRoPE2） |\n| `mscale` | `sqrt(1 + log(s)/log(L_orig))` | 训练与推理严格一致 | 同步乘在 `cos` 和 `sin` 上 |\n\n## 100 步冒烟测试\n\n1. **边界切换连续性测试：** 在推理/评测代码中验证 `seq_len = original_max_pos` 与 `original_max_pos + 1` 的输出连续性（第一时间捕获解码跨界 KV 缓存错位）。\n2. **短上下文保留检查：** 开启长文本训练前先跑一遍零样本短文本（`4K`）验证 Loss，确认未明显劣化。\n3. **单调性与 NaN 断言：** 断言 `torch.all(factors >= 1.0)` 且 `torch.all(factors[1:] >= factors[:-1])`。\n\n## 何时不该使用\n\n- 拥有充裕中训预算从零预训练时，直接用 ABF（提高 `rope_theta` 至 500K–10M + 渐进长度课程）只需维护单个标量 `theta`，在各推理引擎中更简洁省心。\n- 仅做轻微长度扩展（`1.5x–2x`）时，标准 YaRN 或基础 ABF 既快又零搜索开销。"
+}

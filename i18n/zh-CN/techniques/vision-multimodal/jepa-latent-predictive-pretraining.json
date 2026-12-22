@@ -1,0 +1,25 @@
+{
+  "source_sha": "ac5ed842a3ba1563",
+  "name": "联合嵌入预测架构（I-JEPA 与 V-JEPA 2 潜空间世界预测）",
+  "summary": "通过轻量级条件预测器，严格在 EMA 编码器的抽象表征空间（而非原始像素空间）内预测被掩码的时空目标区域，避免在不可预测的像素噪声上浪费模型容量，从而高效习得强大的语义与物理动力学表征。",
+  "ai_guide": {
+    "tldr": "不让模型去死磕复原被遮住的每一个像素点，而是让它直接在“抽象概念空间”里猜出被遮挡区域大概是什么物体或下一秒会怎么动。",
+    "pain_point": "传统像素重建模型（如 MAE 或像素视频扩散）就像让一个研究交通规律的人去背诵马路边每一根草在风中晃动的精确像素位置——大量算力和脑容量都被毫无规律的细枝末节浪费掉了。JEPA 只预测高层抽象表征，把精力全放在真正重要的物体语义和物理运动规律上。",
+    "when_to_care": "当你需要用更低算力预训练强大的视觉/视频通用编码器、做冻结特征线性评估，或者构建面向机器人运动规划（MPC）的高效世界模型且不需要直接渲染出高清画面时，JEPA 是极具优势的路线。"
+  },
+  "observations": [
+    {
+      "source_label": "I-JEPA (Assran et al., Meta FAIR, CVPR 2023)",
+      "metric": "linear_probe_and_training_compute",
+      "delta": "在少用 2.5x-10x GPU 小时的情况下达到或超越了基于像素的 MAE，同时无需依赖人工设计的多裁剪色彩数据增强，就习得了强得多的冻结线性探测语义特征",
+      "notes": "关键设计细节：掩码必须使用大块连续的语义区域（占图像面积 15%-20%），而不能用零散的小块随机掩码，否则局部插值会让预测变得过于简单。"
+    },
+    {
+      "source_label": "V-JEPA 2: Self-Supervised Video Models Enable Understanding, Prediction and Planning (Assran et al., Meta FAIR)",
+      "metric": "video_understanding_and_zero_shot_robot_planning",
+      "delta": "仅通过在超过 100 万小时视频上进行潜空间掩码视频预测（L1 损失）预训练，随后用不到 62 小时的无标注机器人轨迹进行后训练（V-JEPA 2-AC），便能在全新实验室环境中零样本执行抓取放置 MPC 规划！",
+      "notes": "证明了纯粹的潜空间预测预训练无需像素生成即可直接迁移到物理机器人世界模型规划中。"
+    }
+  ],
+  "body": "## 核心机制\n\n*（关于完整的视频规模架构、V-JEPA 2-AC 机器人规划以及 V-JEPA 2.1 稠密/深层监督细节，请参见 `v-jepa-2-latent-video-world-models`。）*\n\n生成式像素模型（`masked-autoencoders-mae`、像素视频扩散）必须去预测草叶的精确抖动和相机传感器噪声——这些信息对物理理解或规划毫无用处。**JEPA** 则**严格在抽象表征空间内**预测缺失区块：\n1. **上下文编码器 `f_θ`：** 仅对可见的上下文图像块 `x_ctx` 进行编码。\n2. **目标编码器 `f_bar`（`f_θ` 的停止梯度 EMA 版本）：** 对完整的未掩码图像/视频编码一次，输出经过 LayerNorm 归一化的目标块潜变量 `y_tgt`（永不直接接收梯度——这种 EMA 非对称结构防止了平凡常量坍塌！）。\n3. **轻量级预测器 `g_φ`：** 接收 `f_θ(x_ctx)` 以及对应被掩码目标区域的位置掩码 Token（在 V-JEPA 2-AC 中还会加入可选的机器人动作 `a_t`！），输出预测 `y_hat = g_φ(...)`，并严格在被掩码目标区块上最小化 **L1（或平滑 L1）** 距离 `||y_hat - LayerNorm(y_tgt)||_1`。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef jepa_latent_loss(pred_latents: torch.Tensor, ema_target_latents: torch.Tensor) -> torch.Tensor:\n    # Always LayerNorm target latents (prevents trivial scale collapse!) and use L1 loss (V-JEPA)\n    target = F.layer_norm(ema_target_latents.detach().float(), (ema_target_latents.size(-1),))\n    return F.l1_loss(pred_latents.float(), target)\n```\n\n## 超参数旋钮与安全默认值\n\n- **多块掩码几何形状（至关重要！）：** 采样 `4` 个大面积连续空间块（占图像面积的 `15%–20%`，长宽比 `0.75–1.5`）或完整的时空管（`V-JEPA`），而不是零散的随机块——小而分散的掩码会让预测器通过简单插值蒙混过关，学不到语义或物理规律！\n- **L1 与 L2 损失：** V-JEPA 表明，对经过 LayerNorm 的 EMA 目标使用 **L1 损失** 比 L2 MSE 更干净，且对不可预测的运动异常值更具鲁棒性。\n- **无需重度色彩抖动：** 与 SimCLR/DINO 不同，JEPA 只需极简的空间裁剪增强即可干净地工作，从而完整保留机器人和物理任务所需的精确色彩与光照线索。\n\n## 100 步冒烟测试\n\n- 监控**跨批次的特征有效秩 / 标准差**（`std(y_tgt, dim=0).mean()`）：健康的 JEPA 在 LayerNorm 后应保持 `std ~ 0.8–1.0`；如果损失跌到 `0.000` 的同时目标标准差坍塌趋近 `0.0`，说明 EMA 动量过低，或者目标编码器的停止梯度（stop-gradient）被破坏了！\n\n## 权衡、失效模式与规模行为\n\n- 由于 JEPA 在潜空间进行预测（没有像素解码器），它**无法直接渲染出视觉画面**供人类检视（与 `diffusion-forcing-and-causal-world-rollout` 不同）；作为交换，它在视频问答和机器人 MPC 任务中作为高速、语义纯净的**编码器与规划世界模型**表现极为出色。"
+}

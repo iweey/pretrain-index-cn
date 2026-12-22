@@ -1,0 +1,25 @@
+{
+  "source_sha": "f35127e90039f2a1",
+  "name": "上下文并行（Context Parallelism：Ring Attention 与 DeepSpeed Ulysses）",
+  "summary": "将超长序列（32K–1M+ tokens）沿序列维度切分到多张 GPU 上，使注意力激活能装进 HBM：既可以通过环形传递 KV 块并与 FlashAttention 计算重叠（Ring Attention），也可以通过 All-to-All 在序列切分与注意力头切分之间转置（Ulysses / USP 混合模式）。",
+  "ai_guide": {
+    "tldr": "当一篇文本长到几十万上百万字、单张显卡根本装不下时，把这篇文章按段落分给多张显卡一起读，只在算注意力（Attention）时互相交换信息。",
+    "pain_point": "训练 128K 甚至 1M 长度的超长上下文模型时，哪怕做了张量并行和激活重计算，单条长文本的中间激活依然会撑爆显存（OOM）。就像一个人无法一次性记住一本厚百科全书的所有交叉引用：Ring Attention 像几个人围成一圈，每人手里拿一章笔记，轮流把笔记传给下一个人边传边对照；Ulysses 则是把整本书拆成不同的主题角度（注意力头），每人负责几个主题通读全书，读完再拼回原顺序。",
+    "when_to_care": "当你把模型上下文长度扩展到 32K、128K 甚至 1M tokens（无论是长文本预训练还是长视频/多模态训练），单卡显存被长序列激活撑爆时，Context Parallelism 是必选方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Ring Attention with Blockwise Transformers（Liu et al., ICLR 2024）",
+      "metric": "最大序列长度与通信重叠（max_sequence_length_and_overlap）",
+      "delta": "通过将点对点（P2P）KV 环形传输与分块 FlashAttention 重叠，零近似地将精确因果注意力随设备数线性扩展至 >1M tokens",
+      "notes": "朴素的连续序列分块会造成 2 倍的因果负载均衡失衡（rank 0 只需关注自己，而 rank P-1 要关注前面所有块）；采用 Zig-Zag / 条带式（striped）token 分配可恢复完美的负载均衡。"
+    },
+    {
+      "source_label": "DeepSpeed Ulysses（Jacobs et al., Microsoft）",
+      "metric": "通信量与吞吐量（communication_volume_and_throughput）",
+      "delta": "通过两次 All-to-All 头/序列维转置将单卡注意力通信量降至 O(S*d / P)，在 n_kv_heads >= CP_degree 时性能优于 Ring Attention",
+      "notes": "受限于 CP_degree <= n_kv_heads（除非复制 KV 头）；现代前沿训练（如 Llama 3、USP）将节点内 Ulysses 与节点间 Ring 结合使用。"
+    }
+  ],
+  "body": "## 核心机制\n\n在 `128K–1M` 上下文长度下，即便同时启用 `tensor-sequence-parallelism` 和 `selective-activation-checkpointing`，单条序列的激活值仍然会撑爆 GPU HBM。上下文并行（Context Parallelism，CP）将每一层的激活沿序列长度 `S` 切分到 `P` 张 GPU 上，并且**仅在注意力层内部**需要通信：\n\n- **Ring Attention（KV 环形传递）：** 每张 GPU 固定持有 `S/P` 份 Query，并将其 `S/P` 份 KV 分片沿点对点（P2P）环形拓扑传递（共 `P - 1` 跳），在利用 FlashAttention 在线 softmax 的 log-sum-exp 统计量进行精确累加的同时，将 `send/recv` 通信与当前块的 FlashAttention GEMM 重叠。**关键修复——Zig-Zag 切分：** 对于因果掩码（causal masking），让 rank `r` 同时持有靠前的第 `r` 块与镜像靠后的第 `(2P - 1 - r)` 块，从而使每张卡计算的未掩码注意力 FLOPs 完全相等！\n- **DeepSpeed Ulysses（All-to-All 转置）：** 在进入注意力前执行一次 `All-to-All`，将张量布局从 `[S/P, H]` 转换为 `[S, H/P]`，随后在 `H/P` 个头上对完整序列运行完全标准的本地 FlashAttention，最后再执行第二次 `All-to-All` 转回 `[S/P, H]`。\n\n## 极简洁净室伪代码\n\n```python\n# Zig-Zag causal token index assignment for CP degree P (eliminates 2x causal straggler!)\ndef zigzag_chunks(seq_len: int, cp_size: int, cp_rank: int):\n    # Split sequence into 2*P equal chunks; rank r gets chunk r and mirror chunk (2*P - 1 - r)\n    chunk = seq_len // (2 * cp_size)\n    first = slice(cp_rank * chunk, (cp_rank + 1) * chunk)\n    second = slice((2 * cp_size - 1 - cp_rank) * chunk, (2 * cp_size - cp_rank) * chunk)\n    return first, second\n```\n\n## 超参数旋钮与安全默认值\n\n- **经验法则（Ulysses vs Ring vs 混合 USP）：**\n  - 若节点内 NVLink 域满足 `CP <= n_kv_heads`：**Ulysses** 胜出（总通信量更低，且可无缝兼容任意原生 FlashAttention-3 或自定义注意力掩码！）。\n  - 若 `CP > n_kv_heads`（例如 `GQA-8` 在跨节点使用 `CP = 16`）：使用 **Zig-Zag Ring Attention**（或 **Hybrid USP**：节点内跑 Ulysses，节点间跑 Ring）。\n- **文档打包（Document Packing）+ CP：** 必须确保 RoPE 位置 ID 以及文档内部 `cu_seqlens` 掩码在跨 CP 分块时被精确切分与追踪（例如 Llama 3 采用的 CP All-Gather 配合 varlen FlashAttention）。\n\n## 100 步冒烟测试\n\n- 在完全相同的 `S = 16K` 输入上，以 FP32/BF16 运行 1 步前向+反向对比 `CP = 4` 与 `CP = 1`：输出 logits 和参数梯度必须在 `< 1e-3` 误差内一致（这一步能立刻抓出 Zig-Zag 因果掩码 bug 和在线 log-sum-exp 符号错误！）。\n\n## 权衡、失效模式与规模表现\n\n- Ring Attention 只有在 `S / P` 足够大（`>= 4K–8K` tokens/GPU）、使 FlashAttention 计算时间超过 P2P KV 传输时间时，才能有效重叠通信；如果在较短的 `4K` 序列上强行开 `CP = 8`，会严重拉低 MFU。"
+}

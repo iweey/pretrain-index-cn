@@ -1,0 +1,31 @@
+{
+  "source_sha": "58f89c144b847e7d",
+  "name": "Gated DeltaNet（带 Delta-Rule 状态更新的门控线性注意力）",
+  "summary": "将 Mamba-2 的数据依赖指数遗忘门与 DeltaNet 的 Householder / delta-rule 定向键值覆写结合起来，使循环矩阵状态既能迅速清除过时上下文，又能干净地精准修改特定记忆关联。",
+  "ai_guide": {
+    "tldr": "给线性注意力的固定大小“笔记本”同时装上“一键全局橡皮擦”（遗忘门）和“定点涂改液”（Delta-Rule 覆写），让它在保持线性复杂度高速推理的同时，记得住、改得准。",
+    "pain_point": "普通线性注意力和 Mamba-2 往记忆矩阵里记东西只能“整体变淡 + 往里叠加”，就像在同一页纸上不断叠着写字，旧内容擦不干净、同义词还互相撞车糊成噪声；而原版 DeltaNet 虽然能“先擦掉旧值再写新值”，却没法在换章节时一键清空整页废话。Gated DeltaNet 把两者合二为一，成了 2025–2026 年 Qwen3-Next 等前沿混合架构最核心的线性注意力底座。",
+    "when_to_care": "当你设计 128K–256K+ 超长上下文混合模型（如按 3 层 GDN : 1 层 Full Softmax Attention 交替排布），希望大幅压缩 KV Cache 显存、提升吞吐量，同时又不想牺牲精确检索、状态追踪和推理能力时，Gated DeltaNet 是当前首选的线性原语。"
+  },
+  "observations": [
+    {
+      "source_label": "Gated Delta Networks（Yang、Kautz & Hatamizadeh，ICLR 2025）",
+      "metric": "perplexity_and_in_context_recall",
+      "delta": "在语言建模、常识推理以及合成 MQAR/回忆基准上同时超越了 Mamba-2 与原版 DeltaNet；Gated DeltaNet + 选择性注意力的混合架构在长上下文回忆任务上击败了纯 Transformer",
+      "notes": "借助 WY 表示分块并行算法（已在 fla-org/flash-linear-attention 开源）在 Tensor Cores 上高效运行。"
+    },
+    {
+      "source_label": "Qwen3-Next（Alibaba Qwen，2025）",
+      "metric": "frontier_production_adoption_and_throughput",
+      "delta": "在 15T token 预训练、原生支持 256K 上下文的 80B-A3B MoE 模型中，采用 Gated DeltaNet 与门控全注意力 3:1 混合架构",
+      "notes": ""
+    },
+    {
+      "source_label": "Minima：为何 Gated DeltaNet 能扛住 4-Bit 量化（Kozyrev & Maiboroda，2026）",
+      "metric": "quantization_resilience_and_prefill",
+      "delta": "在 4K/32K 困惑度、MMLU-Pro、GSM8K、AIME'25、GPQA-Diamond、LiveCodeBench 以及 64K RULER（5 项任务均值 -0.52）上在随机种子噪声范围内持平 BF16，显存仅占 17.5 GiB 且 Prefill 加速 +14–19%",
+      "notes": "Delta-rule 覆写机制使注入噪声在 32K token 内保持平坦平台期并在数百步内遗忘状态脉冲；softplus/exp 与 sigmoid 将约 11% 的门控 GEMM 误差压缩至约 2% 的输出误差。另见 kda-plus-symmetric-delta-gates 中针对 GDN-2 长上下文不稳定性的修复。"
+    }
+  ],
+  "body": "## 机制\n\n加性线性注意力与 `mamba-2-structured-state-space` 只能对矩阵状态进行*衰减*与*累加*（`S_t = alpha_t S_{t-1} + v_t k_t^T`），导致键冲突不断堆积成噪声。原版 DeltaNet 通过在线纠错写入（`S_t = S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T`）解决了键冲突，但无法快速清空过时的文档段落。**Gated DeltaNet** 将两种机制融合为一个简洁的递推公式（下文采用 `S_t in R^{D_v x D_k}` 写法；参考代码则使用等价的转置布局 `S_t^T in R^{D_k x D_v}`）：\n\n```\nS_t = S_{t-1} * (alpha_t * (I - beta_t * k_t k_t^T)) + beta_t * v_t k_t^T\n```\n\n其中 `alpha_t ∈ (0, 1)` 执行快速的全局记忆擦除，而 `beta_t ∈ (0, 1)` 与 L2 归一化的键向量 `k_t` 沿方向 `k_t` 执行定向的“擦除旧值、写入新值”更新。借助 Householder 矩阵乘积的 **WY 表示（WY representation）**，训练阶段可在 Tensor Cores 上按块 cleanly 并行计算。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef gated_deltanet_step(S: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor):\n    # S: [B, H, D_k, D_v] (transpose of the S_t in R^{D_v x D_k} equation above: (I - beta k k^T)(alpha S) + beta k v^T)\n    # L2-normalize q, k for Householder stability (||k|| = 1)\n    q = F.normalize(q.float(), p=2, dim=-1)\n    k = F.normalize(k.float(), p=2, dim=-1)\n    S = S * alpha[..., None, None]                         # Global decay\n    old_v = torch.einsum(\"bhkv,bhk->bhv\", S, k)            # Read current association for key k\n    delta_v = (v.float() - old_v) * beta[..., None]        # Targeted error-correcting write\n    S = S + torch.einsum(\"bhk,bhv->bhkv\", k, delta_v)\n    y = torch.einsum(\"bhkv,bhk->bhv\", S, q)\n    return y.to(v.dtype), S\n```\n\n## 关键超参数与安全默认值\n\n- **强制 L2 键归一化：** 在 delta 更新前务必对 `k_t` 做 L2 归一化（`||k_t||_2 = 1`）；若 `||k_t|| > 1` 且 `beta_t > 0`，Householder 因子 `(I - beta k k^T)` 将丧失稳定性并导致循环状态爆炸！\n- **短深度可分离一维卷积（`kernel_size=4`）：** 在线性递推之前对 `Q, K, V` 投影施加轻量级因果 conv1d + SiLU（Mamba-2 / GDN / Qwen3-Next 标配），以捕获局部 n-gram 位移。\n- **生产级交替配比：** 采用 **3 层 Gated DeltaNet : 1 层 Full Softmax Attention**（`Qwen3-Next` 混合比例），兼顾线性时间吞吐量与精确长距离复制/检索能力。\n\n## 100 步冒烟测试\n\n- 验证 `||k_t||_2 == 1.0`、`alpha_t ∈ (0, 1)`、`beta_t ∈ (0, 1)`，并在 `S = 512` token 上对比分块 Triton 核函数（`fla.ops.gated_delta_rule`）与逐步递推结果（误差必须控制在 `<1e-3` 以内）。\n\n## 权衡、失效模式与规模行为\n\n- 由于每个分块内部涉及下三角 WY 矩阵求逆，分块训练时的单 token FLOP 略高于 Mamba-2，但在检索、状态追踪与推理任务上具备压倒性优势——使其成为 2025–2026 年前沿混合架构中占统治地位的线性注意力原语。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "ae2da6ece75ea5ba",
+  "name": "无辅助损失 MoE 负载均衡（动态偏置更新 / DeepSeek-V3）",
+  "summary": "为每个专家维护一个不可微的路由偏置项，每步根据实测 batch 负载用极小符号步长动态微调，而不再向主损失添加辅助梯度惩罚，从而在不干扰语言建模 loss 的前提下实现专家负载均衡。",
+  "ai_guide": {
+    "tldr": "不用在训练 loss 里硬塞会“打架”的负载均衡惩罚项，而是给每个专家设一个不传梯度的动态门槛偏置：谁活太多就调低它的被选门槛，谁太闲就调高门槛，既管住均衡又不干扰主模型学知识。",
+    "pain_point": "传统 MoE 为了防止所有 token 都扎堆去某两个热门专家，会在总 loss 里强加一项辅助均衡损失（aux loss）。但这就像一边要求厨师把菜做到极致（主 LM loss），一边硬逼着每道菜不管合不合适都必须平均分给所有灶台（aux loss），两股梯度互相拉扯，调大了损精度、调小了照样坍塌。无辅助损失均衡就像餐厅领位员手里的小账本：只用来决定“这一批客人往哪张桌领”（仅加在 top-k 挑选分数上），哪桌爆满就给它减 `0.001` 优先分、哪桌空着就加 `0.001`，绝不干涉大厨做菜的配方权重（最终加权仍用原始无偏置分数）。",
+    "when_to_care": "只要你在从零预训练或继续预训练任何现代稀疏 MoE 模型（尤其是 64–256 细粒度专家架构），这几乎已经成为替代传统 Switch 辅助均衡损失的行业默认首选方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Auxiliary-Loss-Free Load Balancing Strategy for MoE (Wang et al., DeepSeek)",
+      "metric": "val_loss",
+      "delta": "在 1B 与 3B MoE 消融实验中，相比精心调优的 Switch 辅助均衡损失，持续实现了更低的困惑度与更优的负载均衡",
+      "notes": "偏置项仅用于 top-k 专家挑选；对专家输出进行加权时仍使用未加偏置的原始亲和度分数。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告",
+      "metric": "production_stability",
+      "delta": "在 14.8T tokens 上成功均衡了 256 个路由专家（671B 总参数 / 37B 活跃参数，FP8），全程零不可恢复 loss spike；仅保留了极小的序列级辅助损失（1e-4）以防单条序列内的极端倾斜",
+      "notes": "前 14.3T tokens 将偏置更新速率 gamma 设为 0.001，最后 500B tokens 冻结为 0.0。"
+    }
+  ],
+  "body": "## 机制\n\n不再使用辅助损失（`moe-aux-load-balance-loss`）去扰动路由器梯度，而是为每个专家 `i` 维护一个标量偏置 `b_i`，并**仅在**挑选 top-k 专家时将其加上（`topk(s_t + b)`）。而最终乘在每个被选中专家输出上的实际门控权重，依然使用原始未加偏置的分数 `s_{t,i}`。每执行完一个训练步，如果专家 `i` 过载就将 `b_i` 向下微调 `gamma`，如果欠载就向上微调 `gamma`——对语言建模主目标实现零梯度干扰。\n\n## 精简伪代码实现\n\n```python\nimport torch\n\ndef route_loss_free(scores: torch.Tensor, bias: torch.Tensor, top_k: int):\n    # scores: [T, E] (e.g. sigmoid(router_logits)), bias: [E] (no grad)\n    selection_scores = scores + bias.unsqueeze(0)\n    topk_idx = torch.topk(selection_scores, k=top_k, dim=-1).indices\n    # Gather UN-BIASED scores for expert weighting\n    topk_weights = scores.gather(-1, topk_idx)\n    topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-9)\n    return topk_idx, topk_weights\n\n@torch.no_grad()\ndef update_expert_bias(bias: torch.Tensor, expert_counts: torch.Tensor, gamma: float = 1e-3):\n    avg_load = expert_counts.float().mean()\n    # Positive sign if underloaded, negative if overloaded\n    bias.add_(gamma * torch.sign(avg_load - expert_counts.float()))\n```\n\n## 超参数旋钮与安全默认值\n\n- `gamma`（偏置更新速率）：主预训练阶段设为 `1e-3`；在最终冷却/退火阶段（约最后 3–5% tokens）冻结为 `gamma = 0.0`。\n- 保持路由器 logit 以及 sigmoid/偏置更新全程在 **FP32** 精度下计算。\n\n## 100 步冒烟测试\n\n- 验证 `bias.requires_grad` 为 `False`，确认门控权重来自 `scores`（而非 `scores + bias`），并检查全局专家负载的 `max/mean` 比值在约 ~150 步内降至 `1.15` 以下。\n\n## 权衡、失效模式与规模行为\n\n- 对*批次级（batch-level）*均衡控制得极为出色，但单条序列内部仍可能严重倾斜到少数几个专家上；DeepSeek-V3 额外保留了一项极小的互补序列级均衡损失（`alpha = 1e-4`）以防止单序列推理瓶颈。\n"
+}

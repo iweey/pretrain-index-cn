@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -13,27 +13,19 @@
     } catch {}
   </script>
   <meta name="text-scale" content="scale" />
-  <title>pretrain-index · Foundation Model Pre-Training Knowledge &amp; Lite-Graph</title>
-  <meta name="description" content="Markdown-first, agent-optimized index and lite-graph of foundation model pre-training techniques across all eras, scales, and modalities." />
+  <title>pretrain-index · 基础模型预训练知识库与轻量图谱</title>
+  <meta name="description" content="面向深度学习工程师、新手学习者与 AI Agent 的基础模型预训练技术知识库与关系图谱，支持中英文切换与 AI 术语讲解。" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="pretrain-index · Foundation Model Pre-Training Knowledge &amp; Lite-Graph" />
   <meta property="og:description" content="354 primary-source pre-training specs, 1,450 typed lite-graph edges, 24 frontier lab hardware fleets, 39 recipes, 1,104 verified sources, Scalar OpenAPI docs &amp; MCP." />
-  <meta property="og:url" content="https://pretrain-index.pages.dev/" />
-  <meta property="og:image" content="https://pretrain-index.pages.dev/og.png" />
-  <meta property="og:image:width" content="1280" />
-  <meta property="og:image:height" content="640" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="pretrain-index · Foundation Model Pre-Training Knowledge &amp; Lite-Graph" />
-  <meta name="twitter:description" content="354 pre-training specs, 1,450 lite-graph edges, 24 frontier lab fleets, 39 recipes, 1,104 verified sources, Scalar docs &amp; MCP." />
-  <meta name="twitter:image" content="https://pretrain-index.pages.dev/og.png" />
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" crossorigin="anonymous" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="./styles.css" />
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="./app.js"></script>
 </head>
 <body id="top">
-  <a class="skip" href="#workbench">Skip to workbench</a>
+  <a class="skip" href="#workbench" data-i18n="skip_to_workbench">跳转到工作台</a>
   <div class="shell">
     <header class="site-header">
       <a class="brand" href="#top" id="brand-home">
@@ -45,19 +37,27 @@
         <span>pretrain-index</span>
       </a>
       <nav aria-label="Primary">
-        <a href="#workbench" data-nav="techniques">index</a>
-        <a href="#stack" data-nav="stack">stack-check</a>
-        <a href="#recipes" data-nav="recipes">recipes</a>
-        <a href="#labs" data-nav="labs">labs</a>
-        <a href="#playbooks" data-nav="playbooks">playbooks</a>
-        <a href="#sources" data-nav="sources">sources</a>
-        <a href="/AGENTS.md">AGENTS.md</a>
-        <a href="/docs/">Scalar Docs ↗</a>
-        <a class="gh-star" id="gh-star" href="https://github.com/Sudhendra/pretrain-index" target="_blank" rel="noopener noreferrer" aria-label="Star Sudhendra/pretrain-index on GitHub">
+        <a href="#workbench" data-nav="techniques" data-i18n="nav_techniques">技术索引</a>
+        <a href="#stack" data-nav="stack" data-i18n="nav_stack">组合检查</a>
+        <a href="#recipes" data-nav="recipes" data-i18n="nav_recipes">训练配方</a>
+        <a href="#labs" data-nav="labs" data-i18n="nav_labs">前沿实验室</a>
+        <a href="#playbooks" data-nav="playbooks" data-i18n="nav_playbooks">排障手册</a>
+        <a href="#sources" data-nav="sources" data-i18n="nav_sources">一手文献</a>
+        <a href="./AGENTS.md">AGENTS.md</a>
+        <a href="./docs/" data-i18n="nav_docs">API 文档 ↗</a>
+        <a class="gh-star" id="gh-star" href="https://github.com/Sudhendra/pretrain-index" target="_blank" rel="noopener noreferrer" aria-label="Upstream Sudhendra/pretrain-index on GitHub">
           <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
           <span>Star</span>
           <span class="gh-star-count" id="gh-star-count" hidden>0</span>
         </a>
+        <div class="switch lang-switch" role="group" aria-label="Language">
+          <button type="button" data-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+        <button type="button" class="ai-guide-toggle" id="ai-guide-toggle" aria-pressed="true" title="开启或关闭面向深度学习新手的 AI 术语悬浮讲解与条目导读">
+          <span class="ai-dot" aria-hidden="true">✦</span>
+          <span data-i18n="ai_guide_toggle">AI 导读</span>
+        </button>
         <div class="switch" role="group" aria-label="Color theme">
           <button type="button" title="System" aria-label="System theme" data-theme="system" aria-pressed="true">
             <svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="11" rx="1"/><path d="M10 14v3m-4 0h8"/></svg>
@@ -75,16 +75,16 @@
     <section class="hero">
       <div class="hero-copy">
         <div class="meta-strip" id="meta-strip">
-          <span>REV <b id="m-rev">0.1.0</b></span>
-          <span>TECHNIQUES <b id="m-tech">—</b></span>
-          <span>EDGES <b id="m-edges">—</b></span>
-          <span>RECIPES <b id="m-recipes">—</b></span>
-          <span>LABS <b id="m-labs">—</b></span>
-          <span>SOURCES <b id="m-sources">—</b></span>
-          <span>LICENSE <b>CC0-1.0</b></span>
+          <span><span data-i18n="meta_rev">版本</span> <b id="m-rev">0.5.0</b></span>
+          <span><span data-i18n="meta_tech">技术条目</span> <b id="m-tech">—</b></span>
+          <span><span data-i18n="meta_edges">图谱关系</span> <b id="m-edges">—</b></span>
+          <span><span data-i18n="meta_recipes">训练配方</span> <b id="m-recipes">—</b></span>
+          <span><span data-i18n="meta_labs">前沿实验室</span> <b id="m-labs">—</b></span>
+          <span><span data-i18n="meta_sources">一手文献</span> <b id="m-sources">—</b></span>
+          <span><span data-i18n="meta_license">协议</span> <b>CC0-1.0</b></span>
         </div>
-        <h1>Pre-training techniques,<br/>indexed for engineers &amp; agents.</h1>
-        <p class="hero-lead">From classic foundations to bleeding-edge methods and practitioner lore—structured by scale regime, optimization axis, evidence tier, and a typed lite-graph.</p>
+        <h1 id="hero-title">大模型预训练技术图谱，<br/>为工程师、学习者与 Agent 而建。</h1>
+        <p class="hero-lead" id="hero-lead">从经典基石到前沿方法与工程实战——按模型规模、优化维度、证据可信度与关系图谱系统索引。悬停带虚线的专业术语可随时查看 AI 通俗讲解。</p>
       </div>
       <div class="dock">
         <div class="dock-tabs" role="group" aria-label="Agent quickstart commands">
@@ -93,77 +93,77 @@
           <button type="button" data-cmd="api" aria-pressed="false">API</button>
           <button type="button" data-cmd="jsonl" aria-pressed="false">Index JSONL</button>
           <button type="button" data-cmd="graph" aria-pressed="false">Graph Check</button>
-          <button type="button" data-cmd="contribute" aria-pressed="false">Contribute</button>
+          <button type="button" data-cmd="contribute" aria-pressed="false" data-i18n="dock_contribute">贡献</button>
         </div>
         <div class="command-bar">
           <span class="prompt" id="cmd-prompt">$</span>
           <code id="cmd-code">npm run mcp  # or connect remote MCP at /mcp</code>
-          <button type="button" class="copy-btn" id="copy-cmd" aria-label="Copy command">Copy</button>
+          <button type="button" class="copy-btn" id="copy-cmd" aria-label="Copy command" data-i18n="copy">复制</button>
         </div>
       </div>
     </section>
 
     <aside class="rail" aria-label="Filters and telemetry">
       <section class="rail-section">
-        <label class="kicker" for="q-input">Search corpus (FTS5)</label>
+        <label class="kicker" for="q-input" data-i18n="search_label">全文搜索（支持中英文）</label>
         <div class="search-box">
-          <input id="q-input" type="search" placeholder="muon, logit spike, fp8, 124M…" autocomplete="off" />
+          <input id="q-input" type="search" placeholder="搜中文或英文：注意力、量化、muon、fp8…" autocomplete="off" />
           <kbd>/</kbd>
         </div>
       </section>
 
       <section class="rail-section filters-grid">
         <div class="field">
-          <label class="kicker" for="f-modality">Modality</label>
-          <select id="f-modality"><option value="">All modalities</option></select>
+          <label class="kicker" for="f-modality" data-i18n="filter_modality">模态 (Modality)</label>
+          <select id="f-modality"><option value="">全部模态</option></select>
         </div>
         <div class="field">
-          <label class="kicker" for="f-scale">Scale Regime</label>
-          <select id="f-scale"><option value="">All scales</option></select>
+          <label class="kicker" for="f-scale" data-i18n="filter_scale">模型规模 (Scale)</label>
+          <select id="f-scale"><option value="">全部规模</option></select>
         </div>
         <div class="field">
-          <label class="kicker" for="f-axis">Optimizes</label>
-          <select id="f-axis"><option value="">Any axis</option></select>
+          <label class="kicker" for="f-axis" data-i18n="filter_axis">优化目标 (Optimizes)</label>
+          <select id="f-axis"><option value="">不限优化目标</option></select>
         </div>
         <div class="field">
-          <label class="kicker" for="f-tier">Evidence Tier</label>
-          <select id="f-tier"><option value="">All tiers (T1–T5)</option></select>
+          <label class="kicker" for="f-tier" data-i18n="filter_tier">证据等级 (Evidence Tier)</label>
+          <select id="f-tier"><option value="">全部等级 (T1–T5)</option></select>
         </div>
         <div class="field">
-          <label class="kicker" for="f-symptom">Diagnose Symptom</label>
-          <select id="f-symptom"><option value="">None selected</option></select>
+          <label class="kicker" for="f-symptom" data-i18n="filter_symptom">训练故障诊断 (Symptom)</label>
+          <select id="f-symptom"><option value="">未选择故障症状</option></select>
         </div>
         <div class="field">
-          <label class="kicker" for="f-category">Category</label>
-          <select id="f-category"><option value="">All categories</option></select>
+          <label class="kicker" for="f-category" data-i18n="filter_category">技术分类 (Category)</label>
+          <select id="f-category"><option value="">全部分类</option></select>
         </div>
         <div class="field">
-          <label class="kicker" for="f-sort">Sort Order</label>
+          <label class="kicker" for="f-sort" data-i18n="filter_sort">排序方式</label>
           <select id="f-sort">
-            <option value="tier">Evidence Tier (T1 first)</option>
-            <option value="newest">Newest Era</option>
-            <option value="oldest">Oldest Era</option>
-            <option value="name">Alphabetical</option>
-            <option value="relevance">FTS5 Relevance</option>
+            <option value="tier" data-i18n="sort_tier">证据等级（T1 优先）</option>
+            <option value="newest" data-i18n="sort_newest">最新年份优先</option>
+            <option value="oldest" data-i18n="sort_oldest">最早年份优先</option>
+            <option value="name" data-i18n="sort_name">按名称排序</option>
+            <option value="relevance" data-i18n="sort_relevance">搜索相关性</option>
           </select>
         </div>
-        <button type="button" class="reset-btn" id="reset-filters">Reset filters</button>
+        <button type="button" class="reset-btn" id="reset-filters" data-i18n="reset_filters">重置筛选条件</button>
       </section>
 
       <section class="rail-section">
-        <div class="kicker">Evidence Profile</div>
+        <div class="kicker" data-i18n="evidence_profile">证据分布概览</div>
         <div class="meter" data-tone="blue">
-          <span>T1–T2 Ablated</span>
+          <span data-i18n="meter_t12">T1–T2 消融验证</span>
           <div id="meter-t12"></div>
           <output id="meter-t12-val">0</output>
         </div>
         <div class="meter" data-tone="warm">
-          <span>T3–T4 Prod/Lore</span>
+          <span data-i18n="meter_t34">T3–T4 生产/经验</span>
           <div id="meter-t34"></div>
           <output id="meter-t34-val">0</output>
         </div>
         <div class="meter" data-tone="rust">
-          <span>T5 Hypothesis</span>
+          <span data-i18n="meter_t5">T5 未验证假说</span>
           <div id="meter-t5"></div>
           <output id="meter-t5-val">0</output>
         </div>
@@ -171,31 +171,31 @@
 
       <section class="rail-section">
         <div class="line">
-          <span class="kicker">Stack Tray</span>
-          <button type="button" class="link-btn" id="clear-stack">clear</button>
+          <span class="kicker" data-i18n="stack_tray">技术栈对比篮</span>
+          <button type="button" class="link-btn" id="clear-stack" data-i18n="clear">清空</button>
         </div>
         <div id="stack-tray" class="pill-tray">
-          <span class="muted-note">Click "+ stack" on any technique to test conflicts &amp; prerequisites.</span>
+          <span class="muted-note" data-i18n="stack_empty_hint">点击任意技术的「+ 加入组合」，测试彼此是否存在冲突或缺少前置依赖。</span>
         </div>
-        <button type="button" class="primary-btn" id="run-stack-btn" disabled>Run Lite-Graph Check →</button>
+        <button type="button" class="primary-btn" id="run-stack-btn" disabled data-i18n="run_stack_check">运行图谱兼容性检查 →</button>
       </section>
     </aside>
 
     <main id="workbench" class="workbench">
       <div class="view-tabs" role="tablist" aria-label="Workbench views">
-        <button type="button" role="tab" id="tab-techniques" aria-selected="true" data-view="techniques">Techniques</button>
-        <button type="button" role="tab" id="tab-stack" aria-selected="false" data-view="stack">Stack Check</button>
-        <button type="button" role="tab" id="tab-recipes" aria-selected="false" data-view="recipes">Recipes &amp; Diff</button>
-        <button type="button" role="tab" id="tab-labs" aria-selected="false" data-view="labs">Labs &amp; Hardware</button>
-        <button type="button" role="tab" id="tab-playbooks" aria-selected="false" data-view="playbooks">Playbooks</button>
-        <button type="button" role="tab" id="tab-problems" aria-selected="false" data-view="problems">Open Problems</button>
-        <button type="button" role="tab" id="tab-sources" aria-selected="false" data-view="sources">Sources</button>
+        <button type="button" role="tab" id="tab-techniques" aria-selected="true" data-view="techniques" data-i18n="tab_techniques">技术条目</button>
+        <button type="button" role="tab" id="tab-stack" aria-selected="false" data-view="stack" data-i18n="tab_stack">组合兼容性</button>
+        <button type="button" role="tab" id="tab-recipes" aria-selected="false" data-view="recipes" data-i18n="tab_recipes">训练配方与对比</button>
+        <button type="button" role="tab" id="tab-labs" aria-selected="false" data-view="labs" data-i18n="tab_labs">前沿实验室与算力</button>
+        <button type="button" role="tab" id="tab-playbooks" aria-selected="false" data-view="playbooks" data-i18n="tab_playbooks">排障手册</button>
+        <button type="button" role="tab" id="tab-problems" aria-selected="false" data-view="problems" data-i18n="tab_problems">开放问题</button>
+        <button type="button" role="tab" id="tab-sources" aria-selected="false" data-view="sources" data-i18n="tab_sources">一手文献</button>
       </div>
 
       <section id="panel-techniques" role="tabpanel" aria-labelledby="tab-techniques">
         <div class="toolbar">
-          <span id="results-count" class="mono muted">Loading corpus…</span>
-          <span class="mono muted">Fast paths: <a href="/mcp">/mcp</a> · <a href="/api/v1/manifest.json">manifest.json</a> · <a href="/api/v1/index.jsonl">index.jsonl</a> · <a href="/api/v1/graph.json">graph.json</a> · <a href="/llms.txt">llms.txt</a></span>
+          <span id="results-count" class="mono muted">加载语料中…</span>
+          <span class="mono muted"><span data-i18n="fast_paths">快捷接口：</span> <a href="./mcp">/mcp</a> · <a href="./api/v1/manifest.json">manifest.json</a> · <a href="./api/v1/index.jsonl">index.jsonl</a> · <a href="./api/v1/graph.json">graph.json</a> · <a href="./llms.txt">llms.txt</a></span>
         </div>
 
         <article id="detail-view" class="detail-panel" hidden></article>
@@ -205,13 +205,13 @@
             <caption id="tech-table-caption" class="sr-only">Pre-training techniques index</caption>
             <thead>
               <tr>
-                <th>Technique</th>
-                <th>Era</th>
-                <th>Category</th>
-                <th>Verdict</th>
-                <th>Tier</th>
-                <th>Graph</th>
-                <th>Action</th>
+                <th data-i18n="th_technique">技术名称</th>
+                <th data-i18n="th_era">年份</th>
+                <th data-i18n="th_category">分类</th>
+                <th data-i18n="th_verdict">缩放结论</th>
+                <th data-i18n="th_tier">证据</th>
+                <th data-i18n="th_graph">图谱</th>
+                <th data-i18n="th_action">操作</th>
               </tr>
             </thead>
             <tbody id="tech-tbody"></tbody>
@@ -221,11 +221,11 @@
 
       <section id="panel-stack" role="tabpanel" aria-labelledby="tab-stack" hidden>
         <div class="panel-inner">
-          <div class="kicker">Lite-Graph Stack Compatibility Checker</div>
-          <p class="panel-desc">Checks <code>conflicts_with</code>, missing <code>requires</code>, active <code>synergizes_with</code>, and scale/epistemic warnings across any set of techniques.</p>
+          <div class="kicker" data-i18n="stack_kicker">轻量图谱 · 技术组合兼容性检查器</div>
+          <p class="panel-desc" data-i18n="stack_desc">输入一组技术 ID，自动检查互斥冲突（conflicts_with）、缺失前置依赖（requires）、协同增效（synergizes_with）以及规模/证据预警。</p>
           <div class="inline-form">
-            <input id="stack-ids-input" type="text" placeholder="e.g. muon-optimizer, qk-norm, fp8-blockwise-training" />
-            <button type="button" class="primary-btn" id="stack-check-submit">Check Stack</button>
+            <input id="stack-ids-input" type="text" placeholder="例如：muon-optimizer, qk-norm, fp8-blockwise-training" />
+            <button type="button" class="primary-btn" id="stack-check-submit" data-i18n="stack_submit">检查组合</button>
           </div>
           <div id="stack-result" class="stack-result"></div>
         </div>
@@ -233,25 +233,25 @@
 
       <section id="panel-recipes" role="tabpanel" aria-labelledby="tab-recipes" hidden>
         <div class="panel-inner">
-          <div class="kicker">Compare Composed Recipes</div>
+          <div class="kicker" data-i18n="recipes_diff_kicker">对比两个端到端训练配方</div>
           <div class="diff-controls">
             <select id="diff-a" aria-label="Recipe A"></select>
             <span class="mono muted">vs</span>
             <select id="diff-b" aria-label="Recipe B"></select>
-            <button type="button" class="primary-btn" id="diff-run">Diff Stacks</button>
+            <button type="button" class="primary-btn" id="diff-run" data-i18n="recipes_diff_btn">对比差异</button>
           </div>
           <div id="diff-output" class="diff-output"></div>
-          <div class="kicker" style="margin-top:24px">All Recipes</div>
+          <div class="kicker" style="margin-top:24px" data-i18n="recipes_all_kicker">全部代表性训练配方</div>
           <div id="recipes-list" class="card-stack"></div>
         </div>
       </section>
 
       <section id="panel-labs" role="tabpanel" aria-labelledby="tab-labs" hidden>
         <div class="panel-inner">
-          <div class="kicker">Frontier Labs — Pre-Training Hardware Fleets &amp; Niche Methods</div>
-          <p class="panel-desc">Track how frontier AI labs pre-train models across NVIDIA GPUs, Google TPUs, AWS Trainium, AMD Instinct, and Grace Hopper fleets—including interconnects, cluster topologies, failure ops, and lab-specific architectural alchemy.</p>
+          <div class="kicker" data-i18n="labs_kicker">前沿实验室 —— 预训练算力集群与独家工程方法</div>
+          <p class="panel-desc" data-i18n="labs_desc">追踪全球前沿 AI 实验室如何在 NVIDIA GPU、Google TPU、AWS Trainium、AMD Instinct 与 Grace Hopper 集群上完成大模型预训练，涵盖互联拓扑、故障运维与独家架构技巧。</p>
           <div class="inline-form">
-            <input id="labs-filter" type="search" placeholder="Filter by lab, chip (TPU, Trainium, GB200, GH200, H800, MI250X), interconnect (RoCEv2, Spectrum-X), model, or trick…" autocomplete="off" />
+            <input id="labs-filter" type="search" placeholder="按实验室、芯片（TPU、Trainium、GB200、H800）、互联（RoCEv2、InfiniBand）或模型筛选…" autocomplete="off" />
           </div>
           <div id="labs-hw-chips" class="pill-tray" style="margin-bottom:14px"></div>
           <div id="labs-count" class="mono muted" style="font-size:12px;margin-bottom:10px"></div>
@@ -261,31 +261,31 @@
 
       <section id="panel-playbooks" role="tabpanel" aria-labelledby="tab-playbooks" hidden>
         <div class="panel-inner">
-          <div class="kicker">Diagnostic &amp; Hill-Climbing Playbooks</div>
+          <div class="kicker" data-i18n="playbooks_kicker">训练故障诊断与提效实战手册</div>
           <div id="playbooks-list" class="card-stack"></div>
         </div>
       </section>
 
       <section id="panel-problems" role="tabpanel" aria-labelledby="tab-problems" hidden>
         <div class="panel-inner">
-          <div class="kicker">Open Problems &amp; Expired Bottlenecks</div>
+          <div class="kicker" data-i18n="problems_kicker">前沿开放问题与可能已过时的瓶颈假说</div>
           <div id="problems-list" class="card-stack"></div>
         </div>
       </section>
 
       <section id="panel-sources" role="tabpanel" aria-labelledby="tab-sources" hidden>
         <div class="panel-inner">
-          <div class="kicker">Primary Sources, Provenance &amp; Methodology</div>
+          <div class="kicker" data-i18n="sources_kicker">一手参考文献、溯源规范与方法论</div>
           <div class="info-card provenance-box">
-            <p class="panel-desc" style="margin-bottom:8px">
-              Every technique (<code>354/354</code>), frontier lab dossier (<code>24/24</code>), and empirical observation in <code>pretrain-index</code> is synthesized clean-room (CC0-1.0) from publicly accessible primary literature—peer-reviewed journals, arXiv preprints, frontier technical reports, and open-source training repos—with schema-enforced URLs, section/table locators, and explicit <code>T1–T5</code> epistemic tiers.
+            <p class="panel-desc" style="margin-bottom:8px" data-i18n="sources_desc">
+              本知识库中全部技术条目（354/354）、前沿实验室档案（24/24）与实验观测数据均基于公开可验证的一手文献（顶会论文、arXiv 预印本、前沿技术报告与开源训练代码库）整理，并强制要求提供可溯源 URL、章节/表格定位符及 T1–T5 证据等级。
             </p>
             <p class="muted-note" style="margin:0">
-              AI-assisted initial compilation verified against primary sources · Inspired by <a href="https://github.com/lxe/inference-optimization" target="_blank" rel="noopener noreferrer" class="blue">lxe/inference-optimization ↗</a> · <a href="https://github.com/Sudhendra/pretrain-index/blob/main/SOURCES.md" target="_blank" rel="noopener noreferrer" class="blue">Full SOURCES.md ↗</a> · <a href="https://github.com/Sudhendra/pretrain-index/issues/new?template=broken-citation.md" target="_blank" rel="noopener noreferrer" class="warm">Report a citation issue ↗</a>
+              <span data-i18n="sources_credit">灵感源自</span> <a href="https://github.com/lxe/inference-optimization" target="_blank" rel="noopener noreferrer" class="blue">lxe/inference-optimization ↗</a> · <a href="https://github.com/Sudhendra/pretrain-index/blob/main/SOURCES.md" target="_blank" rel="noopener noreferrer" class="blue">Full SOURCES.md ↗</a> · <a href="https://github.com/Sudhendra/pretrain-index/issues/new?template=broken-citation.md" target="_blank" rel="noopener noreferrer" class="warm" data-i18n="sources_report">反馈引用错误 ↗</a>
             </p>
           </div>
           <div class="inline-form" style="margin-top:14px">
-            <input id="sources-filter" type="search" placeholder="Filter sources by title, arXiv/DOI URL, host, or citing technique…" autocomplete="off" />
+            <input id="sources-filter" type="search" placeholder="按论文标题、arXiv/DOI 链接、域名或关联技术 ID 筛选…" autocomplete="off" />
           </div>
           <div id="sources-hosts" class="pill-tray" style="margin-bottom:14px"></div>
           <div id="sources-count" class="mono muted" style="font-size:12px;margin-bottom:10px"></div>
@@ -294,5 +294,8 @@
       </section>
     </main>
   </div>
+
+  <!-- Reusable top-layer AI glossary hovercard / toggletip -->
+  <div id="glossary-popover" popover="hint" role="tooltip" class="glossary-popover"></div>
 </body>
 </html>

@@ -1,0 +1,37 @@
+{
+  "source_sha": "b2b597d8c181a300",
+  "name": "长时域记忆与开放可扩展交互式世界模型（ReWorld、SolarWM、Genie 4 & Genie 4D）",
+  "summary": "通过带随机头路由的混合逐头局部/全局注意力，以及由位姿索引地标库支撑的固定 12 块 KV 缓存（ReWorld）来化解短期动作控制与无界空间记忆之间的矛盾；标准化跨视频主干的开放 143 万片段 5B–33B 训练范式（SolarWM）；并推进原生音视频与 4D 世界模拟（Genie 4、Genie 4D）。",
+  "ai_guide": {
+    "tldr": "给实时互动的“AI 虚拟世界”装上外置“空间地图相册”——平时只留很小一块近期记忆保流畅，等你走回一分钟前去过的房间时，立刻按位置和朝向调出当时的记忆，让房间摆设完好如初。",
+    "pain_point": "交互式世界模型既要秒级响应你的键盘/视角操作（依赖最近几帧），又要记住几分钟前走过的房间长什么样（需要长时空间记忆）。全记在显存里很快会爆，只记最近几秒则回头就“失忆”变样。这就像探险家背包空间有限（固定 12 块缓存），平时只把刚走过的路记在脑子里，同时把关键路口的坐标和照片存进外置相册（位姿索引地标库），重返旧地时按定位瞬间翻出原图。",
+    "when_to_care": "构建分钟级乃至小时级的实时交互式 3D/4D 世界模拟器、游戏环境生成或具身导航世界模型，且要求重访历史场景保持高度空间一致性时。"
+  },
+  "observations": [
+    {
+      "source_label": "ReWorld: An Interactive World Model with Long-Horizon Memory（Chen 等，2026）",
+      "metric": "rotation_error_and_revisit_consistency",
+      "delta": "在 6 款近期交互式世界模型中表现最佳：利用由位姿索引地标库支撑的固定 12 块 KV 缓存，在 64 秒（384 潜在帧）往返推演中实现 11.95 度旋转误差并完整重现起始视角",
+      "notes": "度量尺度对齐数据引擎将 8 个数据源（Unreal、游戏漫游、真实视频）统一到同一物理动作尺度，并构造回文往返重访轨迹。"
+    },
+    {
+      "source_label": "SolarWM: Open Data and Scalable Training（Huang 等，2026）",
+      "metric": "rollout_horizon_from_short_training",
+      "delta": "3 阶段配方（双向适配 → Teacher-Forced 自回归初始化 → DMD）使模型仅在 5 秒序列上训练即可实现分钟至小时级实时交互推演",
+      "notes": "完全开放数据引擎、统一的度量相机/字幕/溯源契约、训练配方与模型权重。"
+    },
+    {
+      "source_label": "Genie 4D: Semantic-Prior-Guided 4D Dynamic Scene Reconstruction（2026）",
+      "metric": "tracking_apd_and_feedforward_complexity",
+      "delta": "将实时视觉-惯性高斯泼溅（Gaussian Splatting）与冻结 DINOv3 正则化的前馈 4D 主干、扩散精修器及潜在动作头耦合，在 Point Odyssey 和 TUM-Dynamics 上保持 O(T) 时间复杂度",
+      "notes": "可将手持手机拍摄视频直接转化为动作可控的 4D 世界模型。"
+    },
+    {
+      "source_label": "Genie 4 官方发布公告（Google DeepMind，2026）",
+      "metric": "native_multimodal_world_simulation",
+      "delta": "将实时交互式世界模拟扩展至原生多模态音频（音乐、环境音、交互对话），并由 Gemini Omni 与 Gemini 推理能力提供语义锚定",
+      "notes": "闭源权重发布；精确参数量、训练预算与架构细节未公开披露。"
+    }
+  ],
+  "body": "## 机制\n\n交互式世界模型面临一种结构性张力：**灵敏控制**依赖于最近几帧，而**长时域空间恒常性（spatial permanence）**则要求重新唤起数十秒甚至数分钟前见过的场景证据。2026 年的架构将这两类关注点清晰地解耦：\n\n1. **混合逐头窗口 + 随机头路由（`ReWorld`）：** 将大多数注意力头限制在较短的局部窗口内，同时由一小部分全局头关注完整历史。在训练期间随机路由哪些头充当全局头，可避免控制能力与记忆能力死板地绑定在固定头上；随机丢弃历史分块（random chunk dropping）则使推理时稀疏检索回来的历史保持在训练分布之内。\n2. **有界 KV 缓存 + 位姿索引地标库（`ReWorld`）：** 推理时维持固定内存预算（`12` 块 KV 缓存），并由外部按位姿索引的历史地标块记忆库提供支撑，按当前相机位姿与观察方向检索最接近的地标。训练采用**度量尺度对齐数据（metric-scale-aligned data）**与**回文重访轨迹（palindrome revisit trajectories）**，随后用 LoRA DMD 将采样压缩至 `4` 步（`704×1280` 流式输出）。\n3. **统一开放多主干配方（`SolarWM`）：** 将来自 `10` 个数据集的 `1.43M` 条规范视频片段归一化为单一的度量相机/字幕/溯源契约，并在 `5B–33B` 主干模型（`Wan2.2`、`LTX-2.5`、`MiniMax-H3`）上应用 `3` 阶段流水线（`双向适配 → Teacher-Forced 自回归初始化 → DMD`），仅凭 `5 s` 训练序列即可产出分钟至小时级推演。\n4. **原生音视频与 4D 扩展：** `Genie 4` 为实时交互模拟加入了原生多模态音频（对话、环境声、音乐）以及推理驱动的连续性；而 `Genie 4D` 则将视觉-惯性高斯泼溅与冻结的 DINOv3 语义先验及 JEPA 风格的潜在动作推演头耦合起来。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef retrieve_pose_landmarks(\n    query_pos: torch.Tensor,\n    query_dir: torch.Tensor,\n    bank_pos: torch.Tensor,\n    bank_dir: torch.Tensor,\n    top_k: int = 4,\n    dist_scale: float = 1.0,\n) -> torch.Tensor:\n    \"\"\"ReWorld-style fixed-budget pose-indexed landmark retrieval by position + viewing direction.\"\"\"\n    dist = torch.norm(bank_pos.float() - query_pos.float().unsqueeze(0), dim=-1)\n    cos_sim = F.cosine_similarity(bank_dir.float(), query_dir.float().unsqueeze(0), dim=-1)\n    score = cos_sim - dist / max(dist_scale, 1e-6)\n    k = min(top_k, bank_pos.size(0))\n    return torch.topk(score, k=k).indices\n```\n\n## 超参数旋钮与安全默认值\n\n- **固定缓存预算：** 限制活跃推理 KV 显存上限（`ReWorld` 中为 `12` 块预算），从而使推演延迟与 VRAM 占用无论会话总时长多长都保持恒定。\n- **度量尺度对齐：** 在混合多源异构相机数据前，必须将其全部归一化到统一的物理位移尺度；否则同一个离散按键在不同域中会产生完全不同的移动距离。\n- **DMD 适配器隔离：** 将分布匹配蒸馏（`LoRA DMD`）限定在低秩适配器内，可让同一套主干权重同时胜任高保真多步模式与 `4` 步交互流式模式。\n\n## 100 步冒烟测试\n\n- **回文重访测试：** 运行一条合成的往返相机回路，验证在返回起始位姿时，`retrieve_pose_landmarks` 能准确召回初始视角块（`cos_sim` 达到峰值且欧氏距离最小）。\n- **稀疏历史不变性检查：** 在训练前向传播中随机丢弃中间历史分块，确认 Loss 保持有限且平滑，不会出现注意力掩码 NaN。\n\n## 权衡、失效模式与规模表现\n\n- **地标库的静态场景偏置：** 位姿索引检索极擅长静态建筑与房间几何结构，但对于动态移动物体或多智能体状态变化，需要额外引入时间戳/状态门控机制，以防重放过时快照。\n- **闭源与开源可见性：** 尽管 `ReWorld`、`SolarWM` 和 `Genie 4D` 公开了流水线与方法细节，`Genie 4` 的架构内部实现仍处于闭源状态。"
+}

@@ -1,0 +1,19 @@
+{
+  "source_sha": "500308a7b4126e09",
+  "name": "多阶段基准去污染与合成金丝雀探针（Multi-Stage Benchmark Decontamination & Synthetic Canary Probes）",
+  "summary": "在预训练前剔除训练集与留出评测基准之间的精确/模糊 13-gram 及向量嵌入重叠，并注入私有合成金丝雀（Canary）验证集的一套工程卫生规范，确保内部缩放阶梯（scaling-ladder）的指标提升反映真实泛化而非意外背下测试题。",
+  "ai_guide": {
+    "tldr": "在把网页数据喂给模型前，用“精确查重 + 语义改写查重 + 绝对保密的新考卷”三道防线把泄漏的考试真题筛干净，避免模型靠“偷看答案”骗过工程师。",
+    "pain_point": "互联网爬虫里早就充斥着 MMLU、GSM8K 等公开评测题的原题、讨论帖甚至被 AI 改写过的变体。如果不做去污染，你兴冲冲地换了一批新数据，看到榜单暴涨 6 分以为大获成功，其实模型只是把考题背下来了，上线后一问三不知。加入一份绝对没上过网的“私有金丝雀考卷”就像老师临时现出的押题之外的新卷子，真才实学还是死记硬背一测便知。",
+    "when_to_care": "在任何正式预训练（从 100M 实验到千亿级集群跑图）启动数据清洗流水线时都必须默认开启，尤其是引入新爬取数据源、高强度质量分类器筛选或大模型合成改写数据（Synthetic Rephrasing）时。"
+  },
+  "observations": [
+    {
+      "source_label": "FineWeb 数据集 / OLMo 2 / Llama 3 / GPT-3 去污染实践",
+      "metric": "eval_signal_integrity",
+      "delta": "标准的 13-gram 精确匹配 + 模糊 Jaccard/嵌入去污染，有效杜绝了 Common Crawl 中泄漏的 GitHub/HuggingFace 评测 JSON 引发的大幅虚假基准暴涨",
+      "notes": "实践者经验（T4）：现代 Common Crawl 快照包含大量基准试题讨论、改写版 MMLU/GSM8K 题目及 HuggingFace 数据集预览页——仅靠 13-gram 精确匹配会漏掉改写题！"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n让自动化预训练 Agent（或人类研发团队）自欺欺人并上线更差模型的最常见陷阱，就是**静默基准污染（silent benchmark contamination）**：引入一批新抓取的数据集或激进的 `model-based-quality-filtering` 质量分类器，结果无意间把网上抓取的 MMLU / GSM8K / HumanEval 测试题拉进了训练集！\n\n前沿数据团队在任何数据分片进入训练前，都会强制执行一套**三层去污染护盾（3-layer decontamination shield）**：\n1. **精确与归一化 N-Gram 子串剔除：** 去除标点、大小写与多余空白后，凡是与留出评测基准的题目或答案存在精确 `8-gram`（针对短问答题目）或 `13-gram`（标准 GPT-3/FineWeb 规则）重叠的训练文档，一律丢弃。\n2. **模糊与改写去污染（2024 年后至关重要）：** 针对留出评测集运行 MinHash 或向量嵌入最近邻检索（`cosine > 0.85`），*尤其*要覆盖 `synthetic-textbook-rephrasing` 合成教科书改写和 Q&A 语料——因为 LLM 改写会绕过精确的 13-gram 匹配，却完整保留了测试原题！\n3. **私有留出时间截止 / 金丝雀评测集（Canary Eval Split）：** 至少维护一套严格晚于数据截止时间或内部原创编写的验证集，确保它在 Common Crawl 中存在的概率为**零**——如果公开 MMLU 暴涨 `+6%` 而你的私有截止后评测集纹丝不动（`0.0%`），说明你的数据流水线刚刚泄题了！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\nimport re\n\ndef normalized_ngrams(text: str, n: int = 13) -> set[tuple[str, ...]]:\n    tokens = re.sub(r\"[^a-z0-9\\s]\", \" \", text.lower()).split()\n    return {tuple(tokens[i : i + n]) for i in range(max(0, len(tokens) - n + 1))}\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **针对短形式数学/问答/代码题（`GSM8K`、`HumanEval`、`ARC`）使用 `8-gram`（而不仅是 `13-gram`）**，因为许多测试问题归一化后长度不足 13 个词！\n- **切勿误杀常见英文套话：** 将出现在超过 `100` 个无关网页中的高频常见 13-gram 短语从黑名单中排除，以免误删干净的维基百科或教科书文档。\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 向包含 10,000 篇文档的测试分片中人为注入 10 道已知测试集原题（外加 10 道改写变体），运行你的去污染流水线，并断言 **100%** 的精确原题以及 `>= 90%` 的改写题都被成功标记并剔除，确认通过后再启动集群级 ETL！\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- 在 ETL 阶段仅消耗微乎其微的 CPU/Spark 算力（不到数据流水线总成本的 `<1%`），却守护了从 `100M` 到 `1T` 规模下每一次下游爬坡优化决策的全部有效性。\n"
+}

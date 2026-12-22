@@ -1,0 +1,31 @@
+{
+  "source_sha": "79385c3cedd05830",
+  "name": "机制性预训练遥测（更新-权重比、最大 Logits、注意力熵与有效秩）",
+  "summary": "每 10–50 步记录一组低开销内部训练动力学标量——更新-权重比 ||ΔW||/||W||、最大注意力 logits、输出 log-Z、逐层梯度范数、激活/路由器熵以及表征有效秩——从而在损失真正发散前的数千步提前察觉隐蔽不稳定性、僵死层或超参数缩放失调。",
+  "ai_guide": {
+    "tldr": "别只盯总 loss 一根线，给训练装上一套 7 项“飞机仪表盘”（更新步幅比、最大注意力分数、逐层梯度、有效秩等），在模型真正炸锅（Loss Spike）前的几千步就能精准定位哪一层先出毛病。",
+    "pain_point": "只看训练 loss 就像开车只看有没有撞墙——等 loss 突然从 2.1 飙到 8.5 时，注意力分数或某些层的权重早就悄悄失控漂移了几千步。加上这 7 个几乎零开销（<0.5%）的内部仪表，就像给引擎装上油温、水压和各缸转速表，既能分辨是单张坏卡还是全局学习率过大，也能第一时间发现 MoE 路由坍缩或某层冻死。",
+    "when_to_care": "在任何规模（从微型速通实验到万亿参数 MoE 前沿训练）从第 0 步起都应常驻开启；尤其适合自动化调参 Agent 在 200 步内提前掐掉注定失败的实验并自动定位根因。"
+  },
+  "observations": [
+    {
+      "source_label": "2 OLMo 2 Furious (Team OLMo / Walsh et al., AllenAI)",
+      "metric": "early_failure_prediction",
+      "delta": "追踪最大注意力 logits、输出 log-Z、逐层梯度范数与权重范数轨迹，可靠地预测了即将发生的 Loss Spike，并直接指导了稳定性修复（QK-Norm、Z-loss、归一化重排）",
+      "notes": "各大前沿实验室（OpenAI、DeepMind、AllenAI、Moonshot、Karpathy）广泛共享的实战经验（T4）：原始训练损失永远是最后一个告诉你出了问题的指标！"
+    },
+    {
+      "source_label": "Small-Scale Proxies for Large-Scale Transformer Training Instabilities (Wortsman et al., 2023)",
+      "metric": "instability_proxy_prediction",
+      "delta": "证明高学习率小模型可以复现大规模注意力 logit 增长与输出 logit 发散，验证了早期内部遥测指标（logit 范数、激活范数、梯度范数）作为预测性稳定性信号的有效性",
+      "notes": "确立了在消耗前沿算力之前，用高学习率小规模代理模型诊断不稳定性的经典方法论。"
+    },
+    {
+      "source_label": "Kimi K2 Technical Report (Per-Head Max Logit Telemetry)",
+      "metric": "logit_growth_visibility",
+      "delta": "实时逐头最大注意力 logit 追踪在早期就暴露了 Muon 在万亿规模下的不稳定性，并直接催生了 QK-Clip（tau=100）的设计",
+      "notes": "生动展示了仅仅一个低成本标量遥测钩子，如何撬动前沿架构/优化器的关键突破。"
+    }
+  ],
+  "body": "## 机制原理\n\n仅靠训练损失是一个**滞后指标**：等到损失从 `2.1` 突然飙升到 `8.5` 时，内部的注意力 logits、输出 `log Z` 或各层梯度比例通常早已呈指数级漂移了数千步！\n\n每一套严肃的预训练框架（以及自主研究 Agent 循环）都应每隔 `10–50` 步以 `<0.5%` 的极低开销记录这份 **7 信号极简遥测驾驶舱**：\n1. **逐层更新-权重比（`||ΔW_l||_2 / ||W_l||_2`）：** 健康训练在 warmup 之后，**单个优化器步**的更新比通常落在 `~1e-4` 至 `3e-3` 之间；`> 1e-2` 说明学习率高得危险或初始化过小；`< 1e-5` 说明该层处于冻结/惰性状态（经典的 `mup-and-completep` 或 BF16 舍入 Bug！）。若改为跨越 `k` 步间隔测量，切勿把原始的 `k` 步位移直接拿来对比单步阈值。\n2. **裁剪前全局与逐层梯度范数（且在 DP All-Reduce *之前*也单独记录！）：** 能立刻区分 `silent-data-corruption-and-straggler-mitigation`（单 rank 异常值）与全局优化器不稳定性，并精准锁定*哪个*模块（`embed`、`attn`、`mlp`、`router`、`lm_head`）最先爆炸。\n3. **最大注意力 Logit（`max(|Q K^T| / sqrt(d))`）与注意力熵：** 提前数千步预警 `logit-explosion`。\n4. **输出 Softmax `mean(logsumexp(logits)^2)`：** 检测 BF16 末层 logit 漂移（`z-loss`）。\n5. **激活最大绝对值与峰度（逐 block，尤其是 SwiGLU 之后、`W_down` 之前）：** 捕捉正在浮现的 FP8/FP4 离群通道（`fp8-blockwise-training`、`nvfp4-fp4-pretraining`）。\n6. **MoE 路由器负载偏斜（`max/mean`）与路由熵**（适用于稀疏 MoE）：第一时间发现 `moe-router-collapse`。\n7. **表征 / 权重有效秩（`erank = exp(H(σ / sum(σ)))`）：** 通过归一化奇异值的香农熵追踪隐藏激活或投影矩阵的维度坍缩——即便范数看起来完全正常，也能抓出僵死的子空间坍缩。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef compute_single_step_update_to_weight_ratios(named_params, weights_before_step: dict[str, torch.Tensor]) -> dict[str, float]:\n    # Capture `weights_before_step` immediately BEFORE a single optimizer.step() on your\n    # logging step (e.g. step % 100 == 0) so the ratio matches 1-step thresholds (~1e-4 to 3e-3).\n    ratios = {}\n    for name, p in named_params:\n        if name in weights_before_step:\n            w_prev = weights_before_step[name].float()\n            dw = (p.detach().float() - w_prev).norm()\n            w = w_prev.norm().clamp(min=1e-12)\n            ratios[name] = (dw / w).item()\n    return ratios\n\n@torch.no_grad()\ndef effective_rank(mat: torch.Tensor) -> float:\n    # Roy-Vetterli effective rank of a 2D representation/weight matrix [N, D]\n    s = torch.linalg.svdvals(mat.detach().float())\n    p = s / s.sum().clamp_min(1e-12)\n    entropy = -(p * p.clamp_min(1e-12).log()).sum()\n    return float(torch.exp(entropy).item())\n```\n\n## 超参数旋钮与安全默认值\n\n- **异步 / 稀疏记录（`每 25–100 步`）：** 每一步都在 200 个张量上调用 `.item()` 会强制触发 CPU-GPU CUDA 流同步并直接腰斩 MFU！应在 GPU 端累积标量，每 50 步一次性把打包后的单个张量拷回 CPU。\n\n## 100 步冒烟测试\n\n- 验证遥测记录增加的单步耗时 `< 1%`（对比开启与关闭日志时的 `ms/step`），并确认所有 7 类信号在启动任何数小时的长训练前均能向实验日志（WandB / JSONL）干净输出有限数值。\n\n## 权衡、失效模式与规模行为\n\n- 在**每一个**规模上都是刚需——对**自主研究 Agent** 尤其具有决定性价值：Agent 可以在 200 步后直接解析这 7 路 JSONL 遥测流，及早中止注定失败的实验并自动调用 `diagnose <symptom>`！"
+}

@@ -1,0 +1,43 @@
+{
+  "source_sha": "b7b14aab90b70931",
+  "name": "基于模型的质量分类器过滤（FineWeb-Edu、DCLM fastText 与 Nemotron-CC 集成）",
+  "summary": "用高速 CPU/GPU 质量分类器（基于 LLM 标注的教育/推理评分量表训练的 fastText 或 DeBERTa/BGE 回归器）取代脆弱的手工启发式规则，在下游基准测试上实现 2x–5x 的等效算力倍增。",
+  "ai_guide": {
+    "tldr": "先请顶级大模型当“特级教师”给 50 万篇网页打分，再把它的眼光蒸馏成一个极快的小裁判（fastText 或 100M 编码器）去全网海选好文章，直接让训练效率翻 2 到 5 倍。",
+    "pain_point": "传统字数/标点规则只能挡住乱码，却分不清“语法通顺的营销软文”和“含金量极高的大学讲义”。质量分类器就像把高考阅卷标准教给上千名高速阅卷小助手，能精准识别高密度知识与逻辑推理。不过到了十几万亿 Token 的超大规模训练时，只靠单一“教科书裁判”取前 10% 会把数据榨干且让模型变成书呆子，所以 Nemotron-CC 提出多裁判集成+分档留存，兼顾质量与广度。",
+    "when_to_care": "这是现代 LLM 预训练数据工程中杠杆率最高的单一技术！无论你在做 400M 小模型加速实验还是 15T 旗舰模型预训练，都应当引入模型质量打分与分档机制。"
+  },
+  "observations": [
+    {
+      "source_label": "DataComp-LM / DCLM（Li 等，NeurIPS 2024）",
+      "metric": "core_and_mmlu_accuracy",
+      "delta": "仅在 OpenHermes-2.5 + ELI5 正样本上训练的一个微型 fastText 二分类器，就击败了所有测试过的启发式和困惑度过滤器，将 7B 模型的 MMLU 拉升至 64%（追平 Mistral/Llama-3 级别的数据效率）",
+      "notes": "关键结论：基于模型的质量过滤是整个 DCLM 数据流水线中杠杆效应最高的单一干预手段。"
+    },
+    {
+      "source_label": "FineWeb 数据集 / FineWeb-Edu（HuggingFace，NeurIPS 2024）",
+      "metric": "mmlu_arc_openbookqa",
+      "delta": "将 Llama-3-70B 的 0–5 分教育量表标注蒸馏进轻量级 Snowflake-arctic-embed 回归器（保留分数 >= 3，约 1.3T Token），相比未过滤 FineWeb 将 MMLU 和 ARC 提升了 +4 到 +12 个百分点",
+      "notes": "证明 100M 级别的小型编码器分类器推理速度足够快，能以适中的 GPU 成本给 15T Token 打分。"
+    },
+    {
+      "source_label": "Nemotron-CC（Su 等，NVIDIA，ACL 2025）",
+      "metric": "long_horizon_mmlu_and_diversity",
+      "delta": "集成多个异构质量分类器（教育 + 通用质量 + DCLM）并将数据划分为 5 个质量档位，避免了单分类器激进取前 10% 在 15T Token 长周期训练中的窄领域过拟合",
+      "notes": "多万亿规模的核心洞察：只留单个分类器的前 10% 会迅速耗尽唯一 Token；多分类器集成能保住 4T–6T+ 唯一高质量 Token！"
+    },
+    {
+      "source_label": "Nemotron-CC-v2（NVIDIA，Hugging Face）",
+      "metric": "production_multi_tier_curation",
+      "delta": "第二代多档位 Common Crawl 语料库，在质量分桶基础上扩展了合成改写与翻译问答配置；被用于 Nemotron Nano 2、Nemotron 3 与 Nemotron 3.5 系列模型",
+      "notes": "遵循多档位分桶原则，在多万亿 Token 周期内维持多样性。"
+    },
+    {
+      "source_label": "propella-1 多属性文档标注（Idahl 等，2026）",
+      "metric": "schema_constrained_multi_property_agreement",
+      "delta": "用横跨 6 大类别、57 种语言的 18 项结构化 JSON 文档属性取代一维标量分数；其 4B 标注器与前沿参考模型的一致性超过了体量大得多的通用 LLM",
+      "notes": "完整机制与伪代码参见 propella-multilingual-annotation-filtering。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n基于规则的启发式过滤器（C4/Gopher 词数、标点比例、KenLM 困惑度）能清除明显垃圾，却无法把高密度推理/技术散文与流畅的 SEO 垃圾文区分开。**基于模型的质量过滤（Model-based quality filtering）**会训练一个极小且极快的评分器来预测文档质量：\n1. **合成评分量表蒸馏（FineWeb-Edu / Nemotron-CC）：** 提示强力前沿 LLM（例如 70B+）依据 `0–5` 分的教育/推理量表给 `500K` 篇多样化网页打分，再将这些标签蒸馏到一个高速的 `30M–110M` 嵌入编码器 + 线性头中（单张 GPU 每秒可打分 `~10K+` 篇文档）。\n2. **对比 fastText 过滤（DCLM）：** 训练一个 CPU 速度级别的 `fastText` n-gram 分类器，用于区分精选高信号正样本（例如指令/QA/ELI5/教科书散文）与随机 Common Crawl 负样本，随后保留得分前 `10%–20%` 的文档。\n3. **集成质量分档（Nemotron-CC / 长周期最佳实践）：** 将 2–3 个正交分类器集成并划分为多个质量档位（`high`、`medium-high`、`medium`、`low`），从而让你在退火冷却期重点采样顶层档位，同时在整个 15T 训练周期里保住宽广的 Token 多样性！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\n# Nemotron-CC style ensemble quality bucketing (avoids single-classifier blind spots)\ndef assign_quality_bucket(edu_score: float, dclm_prob: float, math_prob: float) -> str:\n    # Take max percentile rank across diverse scorers so strong code/math isn't dropped by an English-edu filter!\n    best_signal = max(edu_score / 5.0, dclm_prob, math_prob)\n    if best_signal >= 0.85:\n        return \"tier_high\"\n    if best_signal >= 0.60:\n        return \"tier_mid\"\n    return \"tier_low\"\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **单分类器管状视野陷阱：** 仅在 `FineWeb-Edu >= 3` 上训练在 `300B` Token 规模下能给 MMLU/ARC/STEM 带来巨大提升，但如果把它当作 `15T` 训练的 100% 数据来源，就会拉低对话流畅度、小说文学性与小众领域表现。务必**集成**多个量表评分器（教育 + 通用论述 + 代码/数学），并通过 `automated-domain-mixing-doremi-regmix` 混合各档位。\n- **净化分类器训练数据：** 绝不要把评测基准测试题（MMLU/GSM8K 题目）混进质量分类器的正样本训练集，否则分类器会在整个 Common Crawl 里悄无声息地专挑泄漏考题！\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 训练两个架构完全相同的 `300M` 模型各跑 `10B` Token，分别喂入（a）随机基线爬虫数据 与（b）分类器过滤后的爬虫数据，并对比 `bpb-and-scaling-ladder-evals`（MMLU/ARC/HellaSwag/C4 BPB）：干净的质量过滤器应当决定性地拉升下游任务分数，同时 C4 原始困惑度可能会显得*略微偏高*（这是典型的 `val-downstream-mismatch`——原始网页困惑度反而偏爱 SEO 样板文！）。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- 激进的 top-10% 过滤在算力受限（`<= 1T` Token）的训练中效果惊艳；但在**数据受限**（`10T–20T` Token）的大规模训练中，必须将集成质量分档与 `synthetic-textbook-rephrasing` 及 `data-constrained-epoch-scaling` 结合使用，避免把同一批 top-10% 数据硬生生重复 15 轮。\n"
+}

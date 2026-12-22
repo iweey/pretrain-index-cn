@@ -1,0 +1,31 @@
+{
+  "source_sha": "dae6331c509c2919",
+  "name": "Polar Express 正交化与 NorMuon 方差归一化",
+  "summary": "从两个正交维度升级 Muon：Polar Express 用逐次迭代极小极大最优（minimax-optimal）多项式取代固定的五次 Newton-Schulz 系数，加快 BF16 极分解收敛；NorMuon 则引入低显存的逐神经元（行/列）二阶矩归一化。",
+  "ai_guide": {
+    "tldr": "给 Muon 装上两个几乎白嫖的强力插件：Polar Express 换掉老旧的固定迭代系数让正交化更准更快，NorMuon 给每个输出神经元加一根极轻的“音量均衡器”补齐 Muon 缺失的逐神经元自适应缩放。",
+    "pain_point": "原版 Muon 有两个美中不足：一是 5 步正交化全用同一套死系数，小奇异值拉不齐、BF16 下还爱在 1 附近抖动；二是正交化只管拉平“谱方向”，不管具体的“神经元行”——有些 FFN/注意力神经元每步都被高频激活，更新幅度照样失衡。Polar Express 就像把五道打磨工序从“全程同一张砂纸”换成“从粗到细精准定制的五张砂纸”，同样 5 次矩阵乘法却磨得又快又平；NorMuon 则借鉴 Adafactor 只给每一行存 1 个方差数字（显存不到完整 AdamW 的 0.5%），把每个神经元的更新节奏调得恰到好处。",
+    "when_to_care": "Polar Express 与原版 Muon 算力完全相同，几乎可以无脑替换；NorMuon 在 124M 速通（8xH100 <40 秒）到 1B+ 预训练中均超越原版 Muon 和 AdamW，且成为 Dion3/NorDion2 的核心基石，非常值得作为默认 Muon 升级配方采用。"
+  },
+  "observations": [
+    {
+      "source_label": "The Polar Express（Amsel et al.）",
+      "metric": "val_loss_and_polar_error",
+      "delta": "在 5 步 BF16 迭代内达到比固定 Newton-Schulz 更低的最坏情况奇异值误差，并在多组 GPT 预训练实验中转化为更低的验证集 Loss",
+      "notes": "采用依赖迭代步数的 Remez/极小极大最优多项式系数，并留有安全缓冲因子以保证 BF16 舍入稳定性。"
+    },
+    {
+      "source_label": "NorMuon: Making Muon More Efficient and Scalable（Li et al.）",
+      "metric": "sample_efficiency_and_memory",
+      "delta": "在训练效率上同时超越 AdamW 与原版 Muon，同时通过逐行/逐神经元二阶矩使优化器状态显存远低于 AdamW",
+      "notes": "通过为每个输出神经元追踪单个方差标量，弥补了 Muon 缺乏逐神经元自适应步长缩放的短板（显存开销类似于 Adafactor 的分解二阶矩）。"
+    },
+    {
+      "source_label": "modded-nanogpt 速通",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "Polar Express 与 NorMuon 均被直接采纳进破纪录的 8xH100 <40 秒速通配方中",
+      "notes": "即便在极其严苛的 8xH100 运行耗时压力下仍展现出真实的端到端耗时胜出。"
+    }
+  ],
+  "body": "## 机制\n\n原版 `muon-optimizer` 存在两项数学局限：\n1. **次优的固定多项式：** 连续 5 步重复使用同一组 `(a, b, c)` 五次 Newton-Schulz 系数，在较小奇异值上收敛较慢，且在 BF16 下容易在 `1.0` 附近震荡。**Polar Express** 计算依赖迭代步数的极小极大最优奇次多项式 `(a_k, b_k, c_k)`（配合 `~1.01` 的 BF16 安全因子以吸收舍入误差），在 5 步内将整个谱区间 `[l, 1]` 紧密映射至 `1`。\n2. **缺乏逐神经元自适应缩放：** 正交化拉平的是*奇异值*，而不是单个*输出神经元*的更新范数（某些 FFN/注意力行仍然比其他行活跃得多）。**NorMuon** 对正交化更新 `O` 施加一个轻量级的**逐行 EMA 二阶矩** `v_row`，在保持全局更新范数不变的前提下归一化每个神经元的 RMS——仅以 `O(m)` 而非 `O(m * n)` 的显存获得了 Adam 的逐神经元自适应能力。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n# Iteration-specific Polar Express skeleton (replace coeffs with published Remez table for exact l_min)\ndef polar_express_step(G: torch.Tensor, coeffs: list[tuple[float, float, float]], eps: float = 1e-7) -> torch.Tensor:\n    X = G.bfloat16()\n    transposed = X.size(0) > X.size(1)\n    if transposed:\n        X = X.T\n    X = X / (X.norm() * 1.02 + eps)  # Safety factor prevents BF16 overshoot above 1.0\n    for a, b, c in coeffs:\n        A = X @ X.T\n        B = b * A + c * (A @ A)\n        X = a * X + B @ X\n    return X.T if transposed else X\n\ndef normuon_row_normalize(O: torch.Tensor, v_row: torch.Tensor, beta2: float = 0.95, eps: float = 1e-8):\n    # O: [out_dim, in_dim] orthogonalized update; v_row: [out_dim, 1]\n    row_mean_sq = O.float().pow(2).mean(dim=-1, keepdim=True)\n    v_row.mul_(beta2).add_(row_mean_sq, alpha=1.0 - beta2)\n    O_normed = O.float() * torch.rsqrt(v_row + eps)\n    # Rescale to preserve global Frobenius norm of O\n    scale = O.float().norm() / (O_normed.norm() + eps)\n    return (O_normed * scale).to(O.dtype)\n```\n\n## 超参数旋钮与安全默认值\n\n- **Polar Express 安全因子：** 在 BF16 中将初始 `X` 除以 `1.01–1.02 * norm` 至关重要，可确保奇异值永远不会越出多项式的稳定区间 `[0, 1]`。\n- **NorMuon `beta2`：** 逐行二阶矩缓冲区 `v_row` 取 `0.95`（将 `v_row` 保持在 FP32）。\n\n## 100 步冒烟测试\n\n- 在一个随机生成的病态 `[512, 512]` BF16 测试矩阵上检查奇异值展宽 `sigma_max(O) / sigma_min(O)`：Polar Express 应比原版 Newton-Schulz 明显更快地收紧奇异值谱，且全程零 `NaN`/`Inf` 输出。\n\n## 权衡、失效模式与规模表现\n\n- Polar Express 是原版 Muon Newton-Schulz 循环的近乎零成本即插即用替代品（同样的 5 次矩阵乘法，只是每次迭代的常数不同）。\n- NorMuon 的逐行 `v_row` 缓冲区相比完整 AdamW 仅增加 `< 0.5%` 的优化器显存，不过在 `100B+` 多万亿 Token MoE 训练上的公开消融目前仍在追赶 Moonlight/Kimi K2 的原版 Muon 基线。"
+}

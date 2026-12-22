@@ -1,0 +1,31 @@
+{
+  "source_sha": "9c48c693a83e4802",
+  "name": "下游任务与观测能力缩放定律（及可靠性警示）（Downstream Task & Observational Capability Scaling Laws）",
+  "summary": "通过受控过训练缩放阶梯（Gadre 等人）或在约 100 个开源模型上拟合的零训练低秩 PCA 能力轴（Ruan 等人），将预训练交叉熵损失与下游基准测试性能联系起来。同时结合 EMNLP 2025 的实证研究（Lourie 等人）进行平衡校准——该研究表明，清晰可靠的线性下游缩放定律仅在少数（约 39%）真实基准测试场景中成立。",
+  "ai_guide": {
+    "tldr": "它试图回答“预训练时的 Loss 降到多少，大模型在考试（下游任务）中就能考多少分”，但同时也提醒大家：直接外推单个榜单分数超过六成时间会翻车。",
+    "pain_point": "预训练工程师每天盯着交叉熵 Loss 看，老板和用户却只关心 MMLU、写代码、做数学题的得分；但真要从头训练一整套不同规模的模型去测榜单关系又太烧钱。这就像想知道“刷题正确率”和“高考总分”的换算公式——你可以花大钱自己做模拟考阶梯，也可以直接收集网上已有的 100 名考生成绩，用降维（PCA）提炼出“文科综合/理科综合”等核心能力轴来推算；但千万别因为某一道怪题的规律就盲目押注高考总分。",
+    "when_to_care": "当你准备投入百万级算力、需要在开训前预估目标模型在综合基准套件上的表现，或想跨模型家族对比数据/架构效率时应当采用；但切忌把它当成押注单个窄基准或后训练/RLVR 推理能力的决定性闸门。"
+  },
+  "observations": [
+    {
+      "source_label": "Gadre 等人（过训练与下游缩放，Over-training & Downstream Scaling）",
+      "metric": "loss_to_downstream_error_predictability",
+      "delta": "证明了在激进过训练区间内，将预训练困惑度（perplexity）映射到聚合下游 Top-1 错误率的幂律关系具有高度可靠性",
+      "notes": "表明在受控模型家族内部，跨越不同 (N, D) 比例时，验证集困惑度依然是连接平均下游任务表现的强力桥梁。"
+    },
+    {
+      "source_label": "Ruan 等人（观测缩放定律，Observational Scaling Laws）",
+      "metric": "cross_family_benchmark_prediction",
+      "delta": "从约 100 个公开模型中提取出低维 PCA 能力空间，实现无需额外训练即可根据算力和模型家族预测看似“涌现”的基准表现",
+      "notes": "用跨现有开源权重检查点（覆盖不同家族、分词器和训练配方）的观测回归，替代昂贵的定制算力缩放阶梯。"
+    },
+    {
+      "source_label": "Lourie 等人（现实检验，Reality Check, EMNLP 2025 Findings）",
+      "metric": "fraction_of_reliable_downstream_scaling_laws",
+      "delta": "发现在分析的案例中，清晰、可靠的下游缩放定律仅在约 39% 的情况下成立；微小的实验变动、逆向缩放（inverse scaling）和任务噪声常常会打破朴素的外推预测",
+      "notes": "至关重要的校准警告：切勿仅凭单个基准上的线性/幂律外推去押注前沿级算力预算。"
+    }
+  ],
+  "body": "## 问题与动机\n\n预训练团队优化的是**验证集交叉熵（CE）/ BPB**，但产品和论文接受检验的却是**下游基准测试**（MMLU、GSM8K、代码生成、推理）。有两个问题割裂了二者之间的联系：\n1. 从零开始跨多种架构、跨越多个数量级的 FLOPs 构建受控缩放阶梯（scaling ladder）成本高到难以承受。\n2. 单个下游任务往往显得混乱无序（出现“涌现”式跳变、平台期、逆向缩放），使得直接从 FLOPs 进行预测极不可靠。\n\n三项里程碑式研究共同构建了现代从业者的工具箱——并划定了其严格的可靠性边界：\n- **Gadre 等人（2024）**：表明在受控的过训练阶梯内部，*平均*下游错误率与预训练困惑度之间呈现平滑的幂律映射关系。\n- **Ruan 等人（2024，Observational Scaling Laws）**：绕过了定制缩放阶梯，将约 `~100` 个现有公开模型的基准测试得分投影到一个低维 **PCA 能力空间**（`PC1, PC2, ...`）中；这些主成分随对数算力（log-compute）可预测地缩放，并能清晰区分不同模型家族的架构/数据效率。\n- **Lourie 等人（2025，EMNLP Reality Check）**：系统性地审计了下游缩放定律的各类声明，发现清晰可靠的下游缩放定律仅在 **`~39%` 的案例**中成立——要求从业者在采信任何外推结论之前保持严格的认知谦逊。\n\n## 机制与净室架构\n\n在 **Observational Scaling Laws（观测缩放定律）** 工作流中：\n1. 组装一个得分矩阵 `S`（`M` 个公开/内部模型 × `T` 个下游任务），并在完全一致的评测框架上做严格标准化。\n2. 对 `S` 进行中心化并计算截断 SVD / PCA（忽略缺失项或采用迭代矩阵补全）：`S ≈ U Σ V^T`，保留前 `r` 条潜在能力轴（`Z = U_r Σ_r`，通常取 `r = 2–5`）。\n3. 拟合平滑缩放定律，从 `log(C)`（以及可选的、反映更优数据或架构的家族专属效率偏移量 `δ_family`）预测每条潜在能力轴 `z_k`：`z_k(C, f) ≈ a_k * log(C) + b_k + δ_{k,f}`。\n4. 将预测出的未来能力坐标 `z_hat` 通过 PCA 载荷矩阵 `V_r^T`（以及针对有界 `[0, 1]` 准确率的可选 logistic/sigmoid 链接函数）映射回目标基准得分，从而完成预测。\n\n在 **Gadre 等人**的两步工作流中，先用标准的 Chinchilla 或过训练定律预测预训练验证损失 `L(N, D)`，再*针对聚合任务套件*（而非单一脆弱的基准）拟合 `Err_downstream(L) = a * exp(b * L)` 或带偏移的幂律函数。\n\n```python\nimport numpy as np\n\ndef fit_observational_pca_predictor(\n    scores: np.ndarray,\n    log_compute: np.ndarray,\n    rank: int = 3,\n):\n    \"\"\"Clean-room Observational Scaling Law PCA fit (single-family baseline).\n\n    Args:\n        scores: [M, T] matrix of standardized benchmark accuracies (M models, T tasks).\n        log_compute: [M] log10(FLOPs) for each model.\n        rank: Number of latent capability axes to retain.\n    \"\"\"\n    mu = scores.mean(axis=0, keepdims=True)\n    centered = scores - mu\n    U, S, Vt = np.linalg.svd(centered, full_matrices=False)\n    Z = U[:, :rank] * S[:rank]         # [M, rank] capability coordinates\n    loadings = Vt[:rank, :]            # [rank, T]\n\n    # Fit linear scaling law z_k ~ a_k * log10(C) + b_k per capability axis\n    X = np.stack([log_compute, np.ones_like(log_compute)], axis=1)\n    coeffs, _, _, _ = np.linalg.lstsq(X, Z, rcond=None)  # [2, rank]\n\n    def predict(target_log_compute: np.ndarray) -> np.ndarray:\n        Xt = np.stack([target_log_compute, np.ones_like(target_log_compute)], axis=1)\n        Z_pred = Xt @ coeffs\n        return np.clip(mu + Z_pred @ loadings, 0.0, 1.0)\n\n    return predict, coeffs, loadings\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **切勿盲目外推单一基准（`~39%` 现实检验）**：Lourie 等人（`arXiv:2507.00885`）证明，超参数、评测模板、数据配比或随机种子的微小变动，就会在超过 60% 的情况下把“看似可靠”的下游幂律变成糟糕的预测。务必只预测**聚合指标 / PCA 能力轴**，并给出宽泛的预测置信区间！\n- **基准数据污染会破坏观测拟合**：纳入观测矩阵的公开模型在去污染严谨度上参差不齐。一个存在数据污染的模型会抬高主成分载荷，制造出虚假的“缩放突破”，而这种突破在干净的留出评测集上会瞬间消失。\n- **离散生成指标 vs 对数概率指标**：生成式的 pass@1 / 精确匹配（exact-match）指标在跨过某个阈值前往往表现平平（需要结合 `broken-neural-scaling-laws` 或 logistic 链接函数建模），而连续的 BPB / bits-per-option 则在更小规模时就能平滑追踪算力增长。\n- **数据质量会混淆算力轴**：在 `10^{23}` 与 `10^{24}` FLOPs 上训练的公开模型，在语料清洗、合成数据和退火（annealing）策略上差异巨大——这意味着朴素的观测回归会把*纯粹的算力缩放*与*历史上的数据质量进步*混为一谈。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 备注 |\n|---|---|---|\n| `pca_rank` | `2–4` 条轴 | 需验证解释方差比与留出模型交叉验证；秩过高会过拟合噪声 |\n| `task_aggregation` | `>= 10–20` 个多样化任务 | 绝不要基于 1–2 个窄基准做出算力决策 |\n| `link_function` | 对数几率（log-odds）线性 / sigmoid | 防止预测出的准确率超出 `[0, 1]` 范围 |\n| `family_intercept` | 按家族设置的截距偏移 `δ_f` | 将数据/配方效率与原始 FLOP 缩放解耦 |\n| `eval_metric_type` | 尽可能使用连续 NLL / Brier 分数 | 在小规模下比二值精确匹配具有更低的方差 |\n\n## 100 步冒烟测试\n\n- 执行**留出未来验证（leave-future-out validation）**：隐藏矩阵中最大的前 20% 模型，严格仅在较小的 80% 模型上拟合 PCA + 算力缩放定律，然后在留出的前沿模型上度量 MAE 和秩相关性（rank-correlation）。\n- 与朴素基线（按单任务对 `log(C)` 做线性回归）对比，并检验在随机剔除任意单个基准或注入与典型评测标准误相当的高斯噪声时，预测结果的敏感度。\n\n## 何时不应使用\n\n- 不应将其作为单一窄能力或全新后训练/RLVR 技能的未经校验决策闸门（预训练观测轴无法预测后训练带来的推理跃升）。\n- 在 `< 500M` 规模下评估微小架构微调（`< 0.005` BPB 差异）时不应使用——此时下游基准噪声会彻底淹没微小信号；应直接使用 `bpb-and-scaling-ladder-evals`。\n"
+}

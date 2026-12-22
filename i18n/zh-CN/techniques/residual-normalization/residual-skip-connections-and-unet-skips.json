@@ -1,0 +1,25 @@
+{
+  "source_sha": "4a730d554e495f64",
+  "name": "恒等残差连接（ResNet）与跨层 U-Net / x₀ 跳跃连接",
+  "summary": "确立了防止深层网络梯度消失的恒等快捷通道 x_{l+1} = x_l + F(x_l)（ResNet 2015），并在现代 LLM 速度竞赛中通过对称 U-Net 编码器-解码器跳跃连接及逐层 x_0 词嵌入残差注入进一步延伸。",
+  "ai_guide": {
+    "tldr": "在每一层旁边修一条“直通高架桥”（x + F(x)）让梯度一路畅通到底；在现代小模型速度竞赛里，还额外加了把初始词向量直接送到每一层（x_0 锚点）以及浅层直连深层的对称 U-Net 捷径。",
+    "pain_point": "没有残差连接时，反向传播的梯度要经过几十上百层连乘，就像传话游戏传到头不是彻底听不见（梯度消失）就是彻底失真（梯度爆炸），导致深层网络甚至不如浅层好练。ResNet 加了一个简单的 `+ x`，等于铺设了一条直达底层的恒等高速路；而 modded-nanogpt 等前沿实践进一步发现，把最原始的词嵌入 `x_0` 每层补一点进去、并在前半段与后半段之间架设对称 U-Net 长跳连，能让深层直接复用最清晰的底层词法特征、大幅加快收敛。",
+    "when_to_care": "基础的恒等残差连接是所有现代深度学习与 Transformer 的绝对地基；而 `x_0` 锚点与对称 U-Net 长跳连非常适合单节点、无流水线并行（PP=1）的小中型模型加速收敛，但如果是跨多机流水线并行的百亿级模型，长距离 U-Net 跳连会撞上跨阶段通信瓶颈，此时应改用局部多流残差（如 mHC）。"
+  },
+  "observations": [
+    {
+      "source_label": "Deep Residual Learning for Image Recognition (He et al., Microsoft, CVPR 2016)",
+      "metric": "deep_network_trainability",
+      "delta": "在 ResNet-50 / 152 / 1,202 层网络上通过加性恒等映射 x + F(x) 彻底解决了深层网络退化问题，使百层以上网络可干净训练，并成为一切现代 Transformer 的结构基石",
+      "notes": "Pre-LN、DeepNorm、Value Residuals 以及 DeepSeek mHC 的直接结构鼻祖。"
+    },
+    {
+      "source_label": "modded-nanogpt speedrun (U-Net Skips + x_0 Embedding Residuals)",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "在 124M（<330M tokens, BF16）规模上，将初始词嵌入 x_0 混入每个块（lambda_r * x + lambda_0 * x_0）并搭配来自编码器层的对称 U-Net 跳连（例如 block 3 -> block 6），可测量地加速了 FineWeb 3.28 验证集 loss 收敛",
+      "notes": "与 value-residual-learning 类似，长距离对称 U-Net 跳连在 PP=1 单机速度竞赛中几乎免费，但在 100B+ 规模若横跨流水线并行阶段则需要额外的点对点（P2P）通信。"
+    }
+  ],
+  "body": "## 机制\n\n如果没有加性恒等路径，深度复合函数 `F_L(...F_1(x))` 在反向传播时会连乘 `L` 个雅可比矩阵，引发指数级梯度消失或梯度爆炸。**恒等残差连接（Identity Residual Connections）**（`x_{l+1} = x_l + F_l(x_l)`）保证了一条从输出 loss 一路直达第 0 层的单位矩阵 `I` 梯度高速公路。\n\n现代速度竞赛与研究变体从两个正交方向扩展了单步残差：\n1. **逐层 `x_0` 残差锚点（`modded-nanogpt`）：** 将初始归一化后的词嵌入 `x_0` 重新混入每一个块 `x = lambda_r[l] * x + lambda_0[l] * x_0`，使深层始终保持清晰的原始 token 身份信息（初始化 `lambda_r = 1.0, lambda_0 = 0.0`）。\n2. **对称 U-Net 长跳跃连接：** 通过可学习标量门控将浅层 `i` 直接连接到镜像深层 `L - 1 - i`：`x += skip_weight[i] * saved_x[i]`——让深层解码器可以直接复用干净的底层词法特征！\n\n## 极简干净伪代码\n\n```python\n# Clean x_0 anchor + symmetric U-Net skip connection (PP=1 local-node pattern)\n# x0 = rmsnorm(token_embeddings)\n# x = x0\n# saved = []\n# for l, block in enumerate(layers):\n#     x = lam_r[l] * x + lam_0[l] * x0\n#     if l > (n_layers - 1) // 2 and saved:\n#         x = x + skip_w[l] * saved.pop()\n#     x = block(x)\n#     if l < n_layers // 2:\n#         saved.append(x)\n```\n\n## 超参数旋钮与安全默认值\n\n- 初始化 `lam_r = 1.0`、`lam_0 = 0.0`（或 `0.1`）以及 `skip_w = 0.0`，使第 0 步的行为与标准 Pre-LN Transformer 严格一致。\n- 将标量跳连权重放入 `no_decay` 的 AdamW 参数组中（绝不用 Muon，绝不施加权重衰减！）。\n\n## 100 步冒烟测试\n\n- 验证第 0 步 loss 等于标准 Transformer 基线（`ln(V)`），并在 500 步后检查学到的 `lam_0` 和 `skip_w` 幅值：它们应平滑脱离 `0.0`（通常落在 `0.05–0.3`）。\n\n## 权衡、失效模式与规模行为\n\n- **前沿流水线并行（PP）注意事项：** 横跨第 `1` 层到第 `79` 层的对称 U-Net 跳连在 `100B+` 集群上会与 `pipeline-parallelism-zero-bubble-dualpipe` 产生冲突；如果在 `100B+` 规模下追求遵守局部相邻层边界的多流残差表达能力，优先选择 `hyper-connections-mhc`！"
+}

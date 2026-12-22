@@ -1,0 +1,25 @@
+{
+  "source_sha": "cf5b4b8844c0b055",
+  "name": "级联蒸馏与多跳渐进剪枝（Cascade Distillation）",
+  "summary": "沿着多级阶梯（如 `24B -> 14B -> 8B -> 3B`）迭代地对大母模型执行剪枝与蒸馏，让每一级中间模型作为下一级更小目标模型的教师，避免激进单跳剪枝引发的严重“知识休克”，并仅用约 1–3T tokens 恢复每一级模型。",
+  "ai_guide": {
+    "tldr": "想把 24B 大模型压缩成 3B 别一刀猛砍，而是像下台阶一样 `24B -> 14B -> 8B -> 3B` 逐级瘦身、每瘦一档就让上一档模型手把手“传功”恢复，既保住知识又一口气造出全家桶模型。",
+    "pain_point": "如果要推出 14B、8B、3B 一整套模型，每个尺寸都从零练 10T+ token 太烧钱；但如果直接把 24B 一刀剪成 3B（8 倍压缩），网络结构伤筋动骨，会出现严重的“知识休克（knowledge shock）”，怎么微调都恢复不到最佳水平。级联蒸馏就像把一部鸿篇巨著先精编成中篇（24B→14B）、再由中篇精编成简本（14B→8B）、最后提炼成口袋本（8B→3B），每一级都是可直接发布的成品，又是最平滑的老师。",
+    "when_to_care": "当你手头已经有一个强大的预训练母模型，且产品规划需要同时交付一整套由大到小的模型家族（如 14B/8B/3B 端云全家桶），希望用远低于从零训练的算力批量产出高质量小模型时，这是工业界验证成熟的首选方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Ministral 3 (Mistral AI)",
+      "metric": "compressed_family_training_compute",
+      "delta": "从 Mistral Small 3.1（24B）出发，每阶段仅用 1–3T tokens 即产出极具竞争力的 14B、8B 与 3B 多模态模型，同时完整保留了视觉能力与 256K Base/Instruct（128K Reasoning）长上下文",
+      "notes": "于 2025 年 12 月以 Apache 2.0 协议开源（论文发表于 2026 年 1 月）。分步阶梯跳跃避免了直接 24B -> 3B 剪枝中观察到的严重“知识休克”。"
+    },
+    {
+      "source_label": "Minitron 基线（单跳参考）",
+      "metric": "tokens_to_recover",
+      "delta": "单跳激活值剪枝 + logit 知识蒸馏仅用不到从零训练 3% 的 token 量就恢复了压缩模型性能",
+      "notes": "级联蒸馏将这种单跳工作流泛化为连续多跳阶梯，以支持超过 3 倍的总压缩比。"
+    }
+  ],
+  "body": "## 机制\n\n当需要构建一整套稠密模型家族（例如 `14B`、`8B`、`3B`）时，将每个尺寸分别从零训练会浪费大量算力，在 `10T+` tokens 上一遍又一遍地重新学习同样的世界知识。反过来，若采用单跳剪枝直接从 `24B -> 3B`（`8x` 压缩），一次性削减过多深度与宽度会导致跨层残差对齐瞬间崩塌（即**知识休克，knowledge shock**），不仅需要昂贵的恢复训练，最终表现也依然落后于更优方案。\n\n**级联蒸馏（Cascade Distillation）**将剪枝与蒸馏改造成一条温和的**迭代阶梯下探路径**，每一跳大致移除当前模型约 `~40%–60%` 的参数：\n\n1. 从已经收敛的母模型 checkpoint `M_0`（例如 `Mistral Small 3.1`，`24B`）出发。\n2. 对每个阶段 `s = 1, ..., S`：\n   - **重要性打分：**在校准语料上评估 Transformer 各层的重要性（例如输入到输出余弦/L2 变化最小的层更冗余）以及宽度通道重要性（注意力头 / FFN 隐藏维度 / 嵌入宽度）。\n   - **结构化剪枝：**移除影响最小的层并收窄隐藏层/FFN 维度，得到学生模型 `M_s`（例如 `24B -> 14B`，再 `14B -> 8B`，最后 `8B -> 3B`）。\n   - **Logit 蒸馏恢复：**使用**紧邻的上一级模型** `M_{s-1}` 作为教师对 `M_s` 进行蒸馏（结合前向/反向 KL logit 损失与下一个 token 的交叉熵损失），持续 `1–3T` tokens，在进入下一跳之前完整恢复多模态适配器与长上下文能力。\n\n由于每一个中间模型既是**可直接发布的成品**，又是下一级更小台阶的**更平滑教师**，整个模型家族的总训练 FLOPs 相比独立过训练大幅下降。\n\n## 精简伪代码实现\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef score_layer_redundancy(hidden_inputs: list[torch.Tensor], hidden_outputs: list[torch.Tensor]) -> list[float]:\n    # Lower angular distance => layer changes representation less => safer to prune first\n    scores = []\n    for h_in, h_out in zip(hidden_inputs, hidden_outputs):\n        cos = F.cosine_similarity(h_in.float().flatten(0, -2), h_out.float().flatten(0, -2), dim=-1).mean()\n        scores.append(1.0 - cos.item())\n    return scores  # prune lowest scores\n\ndef cascade_kd_loss(\n    student_logits: torch.Tensor,  # [B, T, V]\n    teacher_logits: torch.Tensor,  # [B, T, V] (immediate parent M_{s-1})\n    targets: torch.Tensor,         # [B, T]\n    alpha_kd: float = 0.5,\n    temperature: float = 1.0,\n) -> torch.Tensor:\n    vocab = student_logits.size(-1)\n    ce = F.cross_entropy(student_logits.view(-1, vocab), targets.view(-1))\n    # Flatten [B, T, V] -> [B*T, V] so reduction=\"batchmean\" divides by B*T (matching ce)\n    s_logp = F.log_softmax(student_logits.view(-1, vocab).float() / temperature, dim=-1)\n    t_prob = F.softmax(teacher_logits.detach().view(-1, vocab).float() / temperature, dim=-1)\n    kd = F.kl_div(s_logp, t_prob, reduction=\"batchmean\") * (temperature ** 2)\n    return (1.0 - alpha_kd) * ce + alpha_kd * kd\n```\n\n## 超参数旋钮与安全默认值\n\n- **单跳压缩比：**将每一跳控制在当前教师参数量的 **`0.5x–0.65x`** 左右（`24B -> 14B -> 8B -> 3B` 大致落在 `0.38x–0.58x`）。跨度过大会显著加剧知识休克。\n- **恢复 token 预算：**每一跳使用 **`1T–3T` tokens** 的高质量精选混合语料（远低于小模型从零过训练所需的 `11T+` tokens）。\n- **教师配对：**每一级务必由**紧邻前驱** `M_{s-1}` 担任教师，而非直接跨级用 `M_0`，这样才能匹配表征几何结构并缩小容量鸿沟。\n- **多模态能力保留：**保持视觉编码器结构完整，并在恢复阶段持续混入多模态 batch，避免图像/文档对齐能力发生漂移。\n\n## 100 步冒烟测试\n\n- 结构化剪枝完成后（第 `0` 步、尚未开始 KD 恢复），立即检查前向 logit 是否全部有限（无 NaN/Inf），并测算相对 `M_{s-1}` 的困惑度退化幅度。如果 loss 直接飙升成乱码（`>10x` 交叉熵激增），应缩小单跳剪枝幅度或重新检查层重要性打分。\n- 在前 `100` 步 KD 恢复期间，确认 `kd_loss` 与 `ce_loss` **两者均单调下降**，并核验教师模型所有权重的 `requires_grad=False`。\n- 确认宽度切片后，长上下文 RoPE 缓冲区与视觉投影器（vision projector）的张量形状依然严格对齐。\n\n## 权衡、失效模式与规模行为\n\n- **串行依赖：**每一级台阶必须等待上一级恢复完成后才能启动，相比同时并行从零起跑 `14B`/`8B`/`3B` 任务会增加挂钟串行耗时。\n- **继承偏差与盲区：**所有子代模型都会完整继承 `M_0` 的分词器、架构瓶颈以及知识截止日期与盲区。\n- **教师前向开销：**对完整的 `[B, T, V]` logit 进行蒸馏会引入额外的教师前向算力与显存开销；当词表 `V` 较大（`>=128K`）时，应结合 top-`k` 或采样 logit 蒸馏（`pretraining-logit-distillation`）。\n"
+}

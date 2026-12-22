@@ -1,0 +1,25 @@
+{
+  "source_sha": "018a82b9ea80f56a",
+  "name": "折线神经缩放定律（BNSL：捕捉拐点与双重下降）",
+  "summary": "用带转折位置与锐度参数的平滑折线幂律函数替代僵硬的单调直线幂律，从而精准拟合与外推双重下降、算术/算法能力突现拐点以及零样本或微调阶段转变等非单调缩放曲线。",
+  "ai_guide": {
+    "tldr": "传统缩放定律在双对数坐标下只画一条直线；BNSL 允许这条线在特定规模处平滑拐弯甚至先升后降，用来描述“双重下降”和能力突然开窍的拐点。",
+    "pain_point": "普通幂律拟合语言模型 Loss 很准，但一遇到某些推理题“小模型一直乱猜、到某个规模突然开窍飙升”或“双重下降”就会彻底失灵。BNSL 就像把僵硬的直尺换成带柔和铰链的折叠尺，不过前提是数据点够密且已经跨进拐弯区。",
+    "when_to_care": "当你手头有 12 个以上干净密集的缩放阶梯数据点、且观测曲线出现明显拐弯或平台期时很有用；如果只有 4–6 个稀疏点，宁可坚持更简单的单调幂律以免过拟合编造假拐点。"
+  },
+  "observations": [
+    {
+      "source_label": "Caballero 等（Broken Neural Scaling Laws）",
+      "metric": "跨拐点缩放外推准确率",
+      "delta": "平滑折线幂律在视觉、语言、算术与强化学习等多领域准确捕捉并外推了单调幂律失效的非单调缩放行为（双重下降、尖锐能力拐点与饱和平台）",
+      "notes": "在横跨视觉、语言、算术与强化学习的多样基准上得到验证。"
+    },
+    {
+      "source_label": "ethancaballero/broken_neural_scaling_laws",
+      "metric": "开源参考拟合实现",
+      "delta": "提供了单折点与多折点 BNSL 曲线的参考拟合代码库",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n标准神经缩放定律将指标与算力、参数量或 Token 数拟合为一条无折点的单调幂律 `y(x) = a + b x^{-c}`。尽管这对中段规模的整体下一词交叉熵 Loss 极为精准，但一旦评测曲线发生弯曲、平台化、跃迁或反转，无折点幂律便会彻底失效：\n- **双重下降（Double Descent）：** 在插值阈值附近 Loss 先短暂反弹升高，随后再次下降。\n- **类涌现尖锐拐点：** 在算法、算术或多步推理任务上，误差长期停留在随机猜测水平，随后陡峭坠落。\n- **饱和平台期：** 逼近不可约熵或评测基准天花板时曲线趋平。\n\n**折线神经缩放定律（BNSL）**借用天体物理学中的平滑折线幂律函数形式，用一条统一公式涵盖直线幂律、单拐点、双重下降以及多阶段转折。\n\n## 机制与从零架构\n\n给定资源变量 `x`（算力 `C`、参数量 `N` 或词元数 `D`）与误差/损失指标 `y(x)`，含 `n` 个转折点的 BNSL 表达式为：\n\n$$\ny(x) = a + \\left(b x^{-c_0}\\right) \\prod_{i=1}^{n} \\left(1 + \\left(\\frac{x}{d_i}\\right)^{1/f_i}\\right)^{-c_i \\cdot f_i}\n$$\n\n- `a`：渐近不可约下界（`x -> ∞` 时的平台底线）。\n- `b, c_0`：第一个转折点之前的振幅与初始双对数斜率。\n- `d_i`：第 `i` 个转折点所在的规模位置 `x`。\n- `c_i`：跨过转折点 `i` 后的斜率变化量（可为负值，用来刻画双重下降中的短暂回升！）。\n- `f_i`：转折锐度（`f_i -> 0` 时在双对数图上趋近尖锐折角；`f_i` 越大过渡越圆滑）。\n\n当 `n = 0` 时，BNSL 严格退化为经典单调幂律。拟合应在**对数空间**（`log y` 对 `log x`）通过多起点非线性最小二乘（如 `scipy.optimize.curve_fit` 或带 Huber 损失的 L-BFGS / Adam）执行，并严格在留出的最大规模点上验证折点数 `n`。\n\n```python\nimport numpy as np\n\ndef bnsl_eval(x: np.ndarray, a: float, b: float, c0: float, breaks: list[tuple[float, float, float]]) -> np.ndarray:\n    \"\"\"Clean-room Broken Neural Scaling Law (BNSL) evaluation.\n\n    Args:\n        x: Positive resource values (compute, params, or tokens).\n        a: Asymptotic floor/offset.\n        b: Amplitude multiplier.\n        c0: Initial power-law decay exponent.\n        breaks: List of (d_i, c_i, f_i) tuples for break location, slope delta, sharpness.\n    \"\"\"\n    y = b * np.power(x, -c0)\n    for d_i, c_i, f_i in breaks:\n        # Compute in log-space for numerical stability across wide x/d_i ratios\n        ratio_log = np.log(np.maximum(x, 1e-30) / d_i) / max(f_i, 1e-4)\n        log_term = -c_i * f_i * np.logaddexp(0.0, ratio_log)\n        y = y * np.exp(log_term)\n    return a + y\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **无法在进入转折前凭空预言未知拐点：** BNSL 只有在*观测数据已经开始踏入过渡区*后才能拟合拐点——绝不可能只凭转折前平坦高原上的几个点就预测未来的突现跃迁！\n- **稀疏阶梯严重过拟合：** 用 `n = 2` 个折点（高达 `9` 个自由参数！）去拟合 `6–8` 个点可以让训练误差归零，但往外推 `10×` 规模时会狂飙发散。务必采用**留出最大规模交叉验证**并用 BIC/AIC 惩罚多余折点。\n- **`(x / d_i)^(1/f_i)` 数值上溢：** 当 `f_i` 较小（尖锐拐点）且 `x >> d_i` 时直接求幂会撑爆 `float64`。务必像上方代码一样用 `logaddexp(0, log(x/d_i)/f_i)` 在对数空间计算。\n- **极度依赖初始化：** 必须执行多起点拟合（在对数参数空间随机跑 `100+` 组初值）；单一起点梯度优化常塌陷进 `d_i` 漂出数据范围的劣质局部解。\n- **下游评测噪声耦合：** 结合 `observational-and-downstream-scaling-laws`——若底层下游基准本身方差很高，即便平滑折线拟合也可能误导算力决策。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 典型默认值 | 安全范围 / 说明 |\n|---|---|---|\n| `n_breaks` | `0` 或 `1` | 除非阶梯有 `> 12–15` 个干净观测点，否则优先 `n = 1` 而非 `n >= 2` |\n| `fit_space` | `log(y)` 配合 Huber/MSE 损失 | 防止大尺度低 Loss 点在拟合中被忽视 |\n| `f_i`（锐度） | 有界正数（如 `[0.05, 2.0]`） | 过小的 `f_i` 会把噪声拟合成虚假阶跃 |\n| `num_restarts` | `100–500` 次随机重启 | 对非凸转折位置 `d_i` 至关重要 |\n| `cv_scheme` | 留出最大规模验证 | 绝不单凭样本内 `R^2` 决定 `n_breaks` |\n\n## 100 步冒烟测试\n\n- 合成恢复验证：从已知单折点曲线生成含噪数据，确认拟合器准确恢复 `(a, b, c0, d_1, c_1, f_1)` 并在留出的右尾高规模点上击败无折点幂律。\n- 在真实缩放阶梯上对比 `n = 0`、`n = 1` 与 `n = 2`，严格依据**最大 20–30% 留出规模的预测误差**选型（切忌只看样本内残差）。\n\n## 何时不该使用\n\n- 缩放阶梯不足 `~8` 个观测点时——坚持受约束的无折点幂律或 Chinchilla 拟合更安全。\n- 处于光滑双对数线性区间内的标准下一词验证交叉熵——多塞 `3+` 个自由参数只会放大外推方差。\n- 试图为“转折后零观测点”的激进猜测性外推背书时。"
+}

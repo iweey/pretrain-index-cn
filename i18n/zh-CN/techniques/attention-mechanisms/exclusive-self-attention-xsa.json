@@ -1,0 +1,25 @@
+{
+  "source_sha": "535b7643907f6bc7",
+  "name": "可学习门控排他自注意力（Learnable Gated Exclusive Self-Attention / XSA）",
+  "summary": "为每个（层、头）引入一个零初始化的可学习标量门控，从注意力头的输出中减去沿自身 Value 向量 v_i 方向的投影分量，从而避免注意力头浪费容量去重复注入残差流 x_i 中已有的自身信息，同时在训练第 0 步严格保持与标准注意力基线等价。",
+  "ai_guide": {
+    "tldr": "在注意力算完之后，加一个可学习的小开关，把“自己看自己”带来的冗余成分减掉，逼着注意力头专心去收集其他词的信息。",
+    "pain_point": "Transformer 本身就有残差连接，当前词自己的特征已经稳稳留在主干道上了。但标准注意力还是会把大量注意力花在“看自己”上，相当于明明兜里揣着身份证，还花钱雇助手再复印一遍递给自己，浪费了跨词交流的容量。如果直接把对角线强行遮掉，第一个词又会无词可看导致 NaN；XSA 则巧妙地在注意力输出后，用可学习门控减去沿自身 v_i 方向的投影，既不改动 FlashAttention，又干净解决冗余问题。",
+    "when_to_care": "特别适合中小规模极速预训练（如 modded-nanogpt 竞速）或想在不改 FlashAttention 内核的前提下提升样本效率的实验；由于尚未在 10B–100B+ 前沿大模型上完成充分消融，超大规模生产环境应先做小规模验证再引入。"
+  },
+  "observations": [
+    {
+      "source_label": "modded-nanogpt PR #264 (Record #82, 2026)",
+      "metric": "steps_and_wall_clock_to_target_loss",
+      "delta": "达到 FineWeb 3.28 val_loss 目标减少了 30 个训练步（在 8xH200 上快 0.55s / 在 8xH100 上快 0.7s，Record #82）",
+      "notes": "在非配对注意力层上，使用零初始化的可学习 per-(layer, head) 标量门控，控制从注意力头输出中减去与 v_i 对齐的分量。"
+    },
+    {
+      "source_label": "modded-nanogpt PR #317 (Record #86, Remove Sparse Attention Gates & Improve XSA Lowering, 2026)",
+      "metric": "wall_clock_and_xsa_overhead_reduction",
+      "delta": "通过移除稀疏注意力门控并改进 XSA 代数降阶（lowering），刷新世界纪录 -2.17s（单卡 1xH100 快 17.33s，Record #86）",
+      "notes": "存在混淆变量：PR #317 同时打包了“移除稀疏注意力门控”与“改进代数 XSA 降阶”两项改动。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在带残差连接的 Transformer（`x_{l+1} = x_l + W_O Attn(x_l)`）中，Token `i` 当前的表征 `x_i` 已经存在于残差流里。然而标准因果自注意力在 softmax 中仍包含 `j = i`，因此注意力头常常把大量概率质量路由到自身的 Value 向量 `v_i` 上——充当了一个昂贵的冗余跳跃连接（或隐式汇聚点），压缩了用于*跨 Token* 信息混合的可用子空间。\n\n强行硬掩码屏蔽对角线 `j = i` 会破坏序列开头的 Token（位置 `0` 没有其他键可看！），还可能伤害那些确实需要自路由的注意力头。**可学习门控排他自注意力（Learnable Gated Exclusive Self-Attention, XSA）**采用了一种更优雅的几何方法：从注意力头的输出中，减去其在 `v_i` 单位方向上的**门控投影**。\n\n## 核心机制与净室架构\n\n在为 Token `i` 的第 `h` 个注意力头计算出标准 FlashAttention 输出 `y_i`（`v_i` 为同一个头在 Token `i` 处的 Value 向量）后，计算 `y_i` 沿 `v_i` 方向的分量并加以扣除：\n\n`v_hat_i = v_i / (||v_i||_2 + eps)`\n`y_i' = y_i - g_{l,h} * (y_i . v_hat_i) * v_hat_i`\n\n其中 `g_{l,h}` 是每个 `(layer, head)` 独立的可学习标量，**初始化为 `0.0`**（不同变体也可通过 sigmoid/tanh 限制范围；零初始化的线性门控 `g = 0` 在第 0 步与基线严格等价，随后允许优化器在需要纯排他性的头上将 `g -> 1`，而在需要保留自身信息的头上令 `g ~ 0`）。\n\n请注意，这一方案**完全无需修改 FlashAttention**！对角线 `j = i` 依然留在 FlashAttention 的因果核中，XSA 仅作为紧挨 `W_O` 之前作用于 `[B, T, H, D]` 的极小融合尾声算子（epilogue）运行。\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass GatedXSA(nn.Module):\n    \"\"\"Learnable per-head Exclusive Self-Attention epilogue (zero-init for step-0 parity).\"\"\"\n    def __init__(self, num_heads: int, eps: float = 1e-6):\n        super().__init__()\n        self.eps = eps\n        # Zero-init guarantees exact equivalence to standard attention at step 0\n        self.gate = nn.Parameter(torch.zeros(num_heads, dtype=torch.float32))\n\n    def forward(self, attn_out: torch.Tensor, v: torch.Tensor) -> torch.Tensor:\n        # attn_out, v: [B, T, H, D] (for GQA, expand/broadcast v to match query heads H)\n        y = attn_out.float()\n        v_f = v.float()\n        # Unit-normalize v_i along head dim; guard near-zero vectors with eps\n        v_norm_sq = (v_f * v_f).sum(dim=-1, keepdim=True).clamp_min(self.eps)\n        # Algebraic projection avoids an explicit sqrt/normalize tensor pass (PR #317 style)\n        proj_coeff = (y * v_f).sum(dim=-1, keepdim=True) / v_norm_sq\n        g = self.gate.view(1, 1, -1, 1)\n        return (y - g * proj_coeff * v_f).to(attn_out.dtype)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **零向量除零陷阱：** 务必在 FP32 下将 `v_norm_sq` 钳位至 `>= eps`！在激进的低精度训练中或 Value 投影接近零初始化时，`||v_i||^2 = 0` 会在反向传播中瞬间引发 `NaN`。\n- **避免单独物化 `v_hat`：** 直接使用 `(y . v) / (v . v + eps) * v`，而不是先算 `v_hat = normalize(v)` 再算 `(y . v_hat) * v_hat`，可以省去一次开方以及额外的中间张量读写（契合 PR #317 更快的代数重写思路）。\n- **勿在纯首 Token Value 头或退化 GQA 上误用：** 搭配 GQA 时，按 `kv_head_idx` 广播/扩展 `v` 以匹配每个查询头 `h`（切勿在同组其他查询头读取之前原地覆写 `v`）。\n- **豁免权重衰减：** 将 `self.gate` 排除在权重衰减之外，使优化器可以自由地为排他头维持 `g_{l,h} = 1.0`。\n- **与 `value-residual-learning` 的交互：** 当 `v` 与首层 Value `v_0` 混合时，确保 XSA 投影所针对的是*实际*送入注意力的 `v_i` 张量，而非残差混合前的原始投影。\n- **位置 0 的表现：** 与硬掩码 `j < i` 不同，当 `g = 1` 时在位置 `0` 减去 `proj(y_0, v_0)` 会干净地得到 `y_0' = 0`，而不会触发 `softmax(-inf) = NaN`！\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型值 | 取值范围 | 说明 |\n| --- | --- | --- | --- |\n| `gate` 初始化 | `0.0` | `0.0` | 确保第 0 步与标准基线严格等价 |\n| `gate` 粒度 | 每 `(layer, head)` | 每头 1 个标量 | 参数量极少（总计仅 `L * H`） |\n| `gate` 权重衰减 | `0.0` | 始终为 `0.0` | 与 RMSNorm 增益一同豁免权重衰减 |\n| `v_norm_sq` 的 `eps` | `1e-6` | `1e-6` 到 `1e-5` | FP32 除法安全防护 |\n| 目标层 | 非配对注意力层 | 全部或子集 | 按 `modded-nanogpt` PR #264 验证 |\n\n## 100 步冒烟测试\n\n1. **第 0 步恒等测试：** 当 `gate = 0.0` 时，断言输出与原生注意力逐比特一致（或误差 `< 1e-6`）。\n2. **`gate = 1.0` 正交性测试：** 手动设 `gate = 1.0`，验证 `(y_out * v).sum(dim=-1).abs().max() < 1e-4`。\n3. **门控轨迹监控：** 在第 1–100 步监控每个头的 `gate` 走势；确认梯度流非零且出现分化（部分头平稳攀升至 `0.3–1.0`，另一些头保持在 `0.0` 附近）。\n\n## 何时不要使用\n\n- 不带残差连接的微型模型（XSA 依赖于残差流中仍保留着 `x_i`）。\n- 未能在 `torch.compile`/Triton 中将每层额外的 FP32 归约尾声算子进行融合的流水线，否则显存带宽开销可能超过其样本效率收益。"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "8bed8d89d96e5cb3",
+  "name": "FlexAttention 与 torch.compile 区域分块编译",
+  "summary": "将纯 Python 编写的 score_mod 函数与稀疏 BlockMask 定义直接编译为 FlashAttention 级别的融合 Triton 内核（无需物化 S×S 矩阵即可支持滑动窗口、ALiBi、soft-capping 及打包文档掩码），同时结合逐块 torch.compile 区域编译，将重复堆叠的 Transformer 模型的 JIT 编译耗时缩短约 ~10×。",
+  "ai_guide": {
+    "tldr": "FlexAttention 让你用 10 行 Python 就能写出接近 FlashAttention 速度的任意自定义注意力（如滑窗、软截断、文档隔离）；而 Regional Compile 则告诉 PyTorch“80 层 Transformer 都长一样，只编译 1 层再复用”，省掉半小时编译等待。",
+    "pain_point": "过去你想给注意力加点新花样（比如 Gemma 的 soft-cap 或打包文档的防串台掩码），要么忍受显存暴涨、慢 10 倍的普通实现，要么花几周手写天书般的 CUDA 内核；另外直接对整个 80 层大模型调 torch.compile，光启动编译就要卡半小时。FlexAttention 就像“注意力乐高编译器”，把你的 Python 规则直接焊进高速 Triton 芯片指令里；区域编译则像印刷术——刻好一块印版，80 层直接复印。",
+    "when_to_care": "只要你在 PyTorch 2.5+ 上使用非标准注意力掩码或分数变换（滑动窗口、ALiBi、soft-capping、多模态掩码、文档打包），或者嫌整模型 torch.compile 冷启动太慢，就应该立刻用上这套组合。"
+  },
+  "observations": [
+    {
+      "source_label": "FlexAttention (Dong et al., PyTorch Team, 2024)",
+      "metric": "内核吞吐与表达力（kernel_throughput_and_expressivity）",
+      "delta": "仅用约 ~10 行 Python 且零 S×S 掩码显存占用，就在多种自定义注意力变体（soft-cap、ALiBi、滑动窗口、文档掩码）上达到手调 FlashAttention-2 吞吐的极高比例",
+      "notes": "BlockMask 会在前向与反向运行时直接完全跳过被掩码的 128×128 瓦片。"
+    },
+    {
+      "source_label": "PyTorch Regional Compilation 官方配方",
+      "metric": "JIT 编译耗时缩减（jit_compile_time_reduction）",
+      "delta": "仅编译单个重复的 TransformerBlock 而非展开编译整个模型，大幅降低了 torch.compile 的冷启动延迟，同时保持编译后的执行速度完全一致",
+      "notes": "已成为 TorchTitan 及现代纯 PyTorch 预训练循环的标准范式。"
+    },
+    {
+      "source_label": "TorchTitan (PyTorch 原生 LLM 预训练平台)",
+      "metric": "生产级采用（production_adoption）",
+      "delta": "将逐块 torch.compile + FlexAttention 作为默认可组合原语，与 FSDP2、TP 和 PP 协同使用",
+      "notes": "在迭代注意力掩码与序列打包布局时，无需维护自定义的 C++/CUDA 分支代码。"
+    }
+  ],
+  "body": "## 问题与动机\n\n每当研究者发明一种新的注意力偏置或稀疏模式——**logit soft-capping**（Gemma 2）、**滑动窗口 + 文档打包**、**ALiBi**、**prefix-LM**，或**树状/多模态因果掩码**——PyTorch 急切模式下物化 `S × S` 掩码矩阵都会瞬间撑爆 HBM 并使吞吐暴跌 3×–10×。然而从头手写一个专用的 FlashAttention CUDA/CUTLASS 反向内核又需要顶级专家耗费数周时间。\n\n与此同时，对一个 80 层 LLM 整体调用 `torch.compile(model)` 会让 TorchDynamo/Inductor 逐一展开并追踪每一层，将冷启动编译时间拉长到 **15–45 分钟**。**FlexAttention + 区域编译（Regional Compilation）** 在纯 PyTorch 生态内一举解决了这两大瓶颈。\n\n## 机制与净室架构\n\n1. **FlexAttention（`score_mod` + `BlockMask`）：**\n   - `score_mod(score, b, h, q_idx, kv_idx)` 是一个任意的纯 Python 标量变换函数，会被直接编译进 Triton 寄存器循环中——恰好位于 `QK^T` *之后*、在线 softmax *之前*，做到零 `S × S` HBM 写入！\n   - `create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN)` 会预先计算一份紧凑的稀疏块索引，标明哪些 `(128 × 128)` 瓦片是**完全被掩码的**（直接整块跳过）、哪些是**完全无掩码的**（走最快的无掩码瓦片路径），以及哪些是**部分掩码的**（逐元素求值 `mask_mod`）。\n2. **区域编译（Regional Compilation）：** 不再调用 `model.compile()`，而是对 `ModuleList` 中*每一个*结构相同的 `TransformerBlock` 实例单独调用 `layer.compile(...)`。TorchDynamo 会识别出全部 `L` 层共享完全相同的字节码与计算图签名，**只编译一次模块**，并将编译好的 Triton/C++ 内核复用到 `0..L-1` 层（即使嵌套在 `FSDP2` 或 `PP` 内部同样生效）。\n\n```python\nimport torch\nfrom torch.nn.attention.flex_attention import flex_attention, create_block_mask\n\n# 1. Compile FlexAttention once with custom soft-cap + sliding window + packed document isolation\ndef build_doc_sliding_mask_mod(doc_ids: torch.Tensor, window: int):\n    def mask_mod(b, h, q_idx, kv_idx):\n        causal = q_idx >= kv_idx\n        in_window = (q_idx - kv_idx) <= window\n        same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]\n        return causal & in_window & same_doc\n    return mask_mod\n\ndef make_softcap_score_mod(cap: float = 50.0):\n    def score_mod(score, b, h, q_idx, kv_idx):\n        return cap * torch.tanh(score / cap)\n    return score_mod\n\nflex_attn_compiled = torch.compile(flex_attention)\n\n# 2. Regional Compilation: compile per repeated TransformerBlock, NOT whole model\ndef apply_regional_compile(model: torch.nn.Module):\n    for layer_id, block in model.layers.items():\n        # Reuse cached compiled graph across identical TransformerBlocks\n        block.compile(fullgraph=True)\n```\n\n## 工程踩坑与代码/论文差异\n\n- **忘记对 `flex_attention` 施加 `torch.compile`**：在急切模式下直接调用 `flex_attention(...)` 会退回到极慢的矩阵物化路径（或在旧版 PyTorch 中直接报错）。务必编译它——或者编译包裹它的 `TransformerBlock`。\n- **`BlockMask` 重编译风暴**：如果 `mask_mod` 捕获了不断变化的 Python 标量（如动态 `step` 或序列长度）而非张量，Dynamo 会在**每次数值变化时从头重编译**。请将动态 `doc_ids` 作为张量传入，并保持 `S` 固定或分桶。\n- **区域编译中的隐性图中断（Graph Breaks）**：`TransformerBlock` 内部哪怕只有一处 `.item()`、`print()`、Python `dict` 原地修改或不受支持的自定义 autograd 函数，都会破坏 `fullgraph=True` 或静默把图切碎成一堆低效小块。务必先开启 `fullgraph=True` 测试以立刻抓出中断点。\n- **`BlockMask` 构建开销与跨层复用**：应在层循环外部**每个微批次仅构建一次 `BlockMask`**，然后传入全部 `L` 个 Transformer 块（在混合滑窗/全局模型中则每种掩码族构建一份）——切勿在每一层内部重复构建 `BlockMask`！\n- **与 FA3/FA4 的峰值 TFLOPs 差距**：在 Hopper/Blackwell 上，对于纯因果无自定义修饰的注意力，`FA3`/`FA4` 凭借手调的 `WGMMA`/`UMMA` 与 warp 专业化，依然比 FlexAttention 的 Triton 内核快约 10%–25%。建议在*自定义/稀疏*掩码层使用 `FlexAttention`，在标准因果/varlen 层使用 `FA3/FA4`。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型范围 | 作用与调优法则 |\n|---|---|---|\n| `BLOCK_SIZE` (`BlockMask`) | `128`（默认）或 `64` | 在窄滑动窗口或短打包文档中，更小的块（`64`）能跳过更多瓦片，但元数据开销略高。 |\n| `kernel_options` | `BLOCK_M/N`, `num_stages` | 若默认反向传播出现寄存器溢出，可针对头维度 `64/128/256` 进行自动调优或手动覆盖。 |\n| `fullgraph` | `True`（推荐） | 保证已编译的 Transformer 块内不存在任何静默图中断。 |\n| `dynamic` | `False`（固定打包长度 `S`） | 固定打包形状能跑出最高 Triton 速度；仅在序列长度连续变动时才设为 `True`。 |\n| `compile_cache_size_limit` | `>= 16–32` | 当混合模型存在多种块签名（如稠密 vs MoE、SWA vs 全局）时，防止缓存溢出导致静默退回急切模式。 |\n\n## 100 步冒烟测试\n\n1. 在随机打包的 `doc_ids` 上，将 `flex_attention` 的输出和梯度（`dQ, dK, dV`）与显式构造的 FP32 全量 `[S, S]` 参考掩码做比对；断言 `max_abs_diff < 1e-2`（BF16），并确保全被掩码的边缘行（如尾部填充 token）不产生任何 NaN。\n2. 开启 `TORCH_LOGS=\"recompiles,graph_breaks\"` 跑 20 步：确认第 2 步之后达到**零**图中断与**零**重编译。\n3. 实测区域编译与整模型 `torch.compile` 的冷启动编译挂钟耗时——预期提速约 5×–15×。\n\n## 何时不要使用\n\n- 在 Hopper/Blackwell 上针对标准因果或常规 `cu_seqlens` 变长注意力时，不要用 `FlexAttention`，直接用开箱即可跑满硬件峰值的 `FA3` / `FA4`。\n- 避免对包含频繁 CPU-GPU 同步、Python 侧动态专家路由或 `zero-offload-infinity-cpu-nvme` 层级激活卸载钩子的模块使用 `block.compile`。"
+}

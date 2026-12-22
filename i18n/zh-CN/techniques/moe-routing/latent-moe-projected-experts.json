@@ -1,0 +1,37 @@
+{
+  "source_sha": "44f6a24644321913",
+  "name": "潜空间混合专家（LatentMoE：投影空间专家路由与计算）",
+  "summary": "在 MoE 分发、专家 FFN 计算与合并之前，先将 Token 隐藏状态投影到低维潜空间（`d -> d/alpha`），把 all-to-all 通信量与专家权重显存带宽搬运缩减约 `alpha` 倍，使前沿模型能在同等服务成本下容纳更多细粒度专家。",
+  "ai_guide": {
+    "tldr": "先把每个 Token 的向量“打包压缩”到低维潜空间再跨卡送给专家算，算完合在一起再“解压还原”，通信和显存读写直接省下 2~4 倍，省下来的预算全拿去扩充更多专家。",
+    "pain_point": "当超大规模 MoE 拥有几百甚至上千个专家时，跨机跨卡传 Token（AllToAll 通信）以及推理时从 HBM 显存读取专家权重成了最大瓶颈，就像把几百个厚重的大纸箱在全国各地快递来快递去。LatentMoE 先用一个共享压缩机把厚纸箱压成 1/2 或 1/4 大小的紧凑真空包（低维潜向量），跨卡运输和专家加工全在紧凑空间里完成，最后再用共享解压机恢复原尺寸——快递费和搬运工时骤降，还能多请几倍专家来干活。",
+    "when_to_care": "在百亿到万亿参数规模（100B+）、多节点专家并行训练或高吞吐推理（尤其是搭配 FP4/FP8 低精度）时非常值得关注；小规模单卡实验里没有跨机 AllToAll 瓶颈，收益不明显甚至可能因额外投影略微变慢。"
+  },
+  "observations": [
+    {
+      "source_label": "LatentMoE (NVIDIA)",
+      "metric": "通信与专家带宽（comm_and_expert_bandwidth）",
+      "delta": "在压缩因子 alpha = d/l = 4 上完成验证（并探索了 alpha = 8），将 all-to-all 通信量与专家权重显存搬运缩减约 alpha 倍，在同等服务成本下支持扩展约 4 倍数量的专家或更高的 top-k",
+      "notes": "分发前通过共享下投影将 d -> l；专家 FFN 与合并均在潜空间中执行，最后经由共享上投影 l -> d 恢复。"
+    },
+    {
+      "source_label": "Nemotron 3 Super 技术报告（Nemotron 3 Super Technical Report）",
+      "metric": "推理服务吞吐（serving_throughput）",
+      "delta": "首个采用 NVFP4 原生预训练并结合 LatentMoE 与 MTP 的 Nemotron 3 模型；报告在特定服务配置下相比同级 120B 模型吞吐提升高达 2.2x–7.5x",
+      "notes": "1M 上下文混合 Mamba-2 + Attention + LatentMoE 骨干架构。"
+    },
+    {
+      "source_label": "Nemotron 3 Ultra 技术报告（Nemotron 3 Ultra Technical Report）",
+      "metric": "生产落地（production_adoption）",
+      "delta": "将 LatentMoE + 原生 NVFP4 扩展至 108 层 550B/55B 混合 Mamba-2 + Attention 骨干，并配备双 MTP 草稿头",
+      "notes": "证明了 LatentMoE 可干净地从 120B 迁移扩展至 550B+ 规模。"
+    },
+    {
+      "source_label": "Kimi K3 (Moonshot AI)",
+      "metric": "扩展效率（scaling_efficiency）",
+      "delta": "Stable LatentMoE（alpha=2 潜空间投影，896 个路由专家 / 激活 16 个 + 2 个共享专家）+ 上投影前 RMSNorm + SiTU-GLU + 分位数均衡（Quantile Balancing），报告相比 Kimi K2 取得约 2.5x 的扩展效率提升",
+      "notes": "采用 MXFP4 权重 / MXFP8 激活的 QAT，配合 BF16 主权重/通信/非 MoE 精度；用基于全局批次路由器得分分位数推导的动态专家偏置替代固定步长偏置微调。"
+    }
+  ],
+  "body": "## 机制\n\n在隐藏维度为 `d` 的传统稀疏 MoE 层中，每个被分发的 Token 在专家并行 `AllToAll` 分发与合并阶段都要支付 `O(k * d)` 字节的通信开销，且每个被激活的专家都要读取按完整宽度 `d` 构建的权重矩阵。**LatentMoE** 将模型的残差流宽度 `d` 与专家的通信/计算宽度 `l = d / alpha` 解耦（NVIDIA Nemotron 3 取 `alpha = 4`；Moonshot Kimi K3 取 `alpha = 2`）：\n\n1. **共享潜空间下投影（Shared Latent Down-Projection）：** 单一稠密投影 `W_down_lat in R^{d x l}` 将每个 Token `x` 压缩为紧凑的潜向量 `z = x W_down_lat`。\n2. **潜空间分发、专家 FFN 与合并：** 只有压缩后的 `l` 维向量在分发与合并阶段穿越 `AllToAll` 网络。所有路由专家 FFN 均严格在 `l` 维而非 `d` 维上运算，同时将通信量与单专家输入/输出权重读取量削减约 `alpha` 倍。\n3. **共享潜空间上投影（Shared Latent Up-Projection）：** 在潜空间内合并路由专家输出后，单一共享投影 `W_up_lat in R^{l x d}` 将其恢复至残差宽度 `d`（通常与全宽或潜空间共享专家支路相加）。\n4. **Kimi K3 Stable LatentMoE 与分位数均衡（Quantile Balancing）：** 在 `2.8T` 总参数（`896` 个路由专家，top-`16` + `2` 个共享专家）规模下，Moonshot 将 `alpha = 2` 潜空间路由与两项稳定性改进配对：\n   - **上投影前 RMSNorm** 与 **SiTU-GLU** 有界激活函数，防止极端稀疏下的数值溢出；\n   - **分位数均衡（Quantile Balancing）**，用根据全局批次路由器得分分位数设定的动态专家偏置替代固定步长的符号偏置微调（`aux-loss-free-moe-balancing`），从而按批次倾斜程度成比例地平滑抑制过载专家。\n\n## 极简干净参考伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass LatentMoELayer(nn.Module):\n    def __init__(self, d_model: int, alpha: int, num_experts: int, top_k: int, expert_ffn_dim: int):\n        super().__init__()\n        self.d_latent = d_model // alpha\n        self.num_experts = num_experts\n        self.top_k = top_k\n        # Shared projections compress residual width d -> d_latent and back\n        self.down_lat = nn.Linear(d_model, self.d_latent, bias=False)\n        self.up_lat = nn.Linear(self.d_latent, d_model, bias=False)\n        self.router = nn.Linear(d_model, num_experts, bias=False)\n        self.register_buffer(\"expert_bias\", torch.zeros(num_experts, dtype=torch.float32))\n        self.experts_gate_up = nn.Parameter(torch.empty(num_experts, self.d_latent, 2 * expert_ffn_dim))\n        self.experts_down = nn.Parameter(torch.empty(num_experts, expert_ffn_dim, self.d_latent))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        # x: [T, d_model]\n        scores = torch.sigmoid(self.router(x).float())  # FP32 router\n        topk_idx = torch.topk(scores + self.expert_bias, k=self.top_k, dim=-1).indices\n        topk_w = scores.gather(-1, topk_idx)\n        topk_w = (topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-9)).to(x.dtype)\n\n        z = self.down_lat(x)  # [T, d_latent] — ONLY this compact tensor crosses AllToAll\n        z_out = torch.zeros_like(z)\n        for e in range(self.num_experts):\n            mask = (topk_idx == e)\n            tok_idx, slot_idx = mask.nonzero(as_tuple=True)\n            if tok_idx.numel() == 0:\n                continue\n            ze = z[tok_idx]\n            g, u = (ze @ self.experts_gate_up[e]).chunk(2, dim=-1)\n            h = F.silu(g) * u  # Swap for SiTU-GLU in extreme-sparsity configs\n            ye = h @ self.experts_down[e]\n            z_out.index_add_(0, tok_idx, ye * topk_w[tok_idx, slot_idx].unsqueeze(-1))\n\n        return self.up_lat(z_out)  # [T, d_model]\n\n@torch.no_grad()\ndef update_quantile_bias(\n    bias: torch.Tensor,\n    router_scores: torch.Tensor,\n    target_frac: float,\n    blend: float = 0.1,\n) -> None:\n    # router_scores: [T_global, E] gathered/synced across DP ranks in FP32\n    # Shift each expert bias toward the negative score quantile matching target load.\n    # NOTE: torch.quantile() throws RuntimeError when input exceeds 2^24 (~16.7M) elements;\n    # for large frontier [T_global, E] batches, use a histogram/kthvalue/subsampling approximation.\n    q = torch.quantile(router_scores.float(), q=max(0.0, min(1.0, 1.0 - target_frac)), dim=0)\n    target_bias = -q\n    bias.lerp_(target_bias - target_bias.mean(), weight=blend)\n```\n\n## 超参数旋钮与安全默认值\n\n- **压缩比 `alpha = d / l`：** 从 `alpha = 2`（保守方案，Kimi K3 `2.8T`）到 `alpha = 4`（激进节省带宽，NVIDIA Nemotron 3 `16B–550B`）。`alpha = 8` 尚属探索区间，在密集知识任务上存在潜空间瓶颈风险。\n- **把省下的预算再投入：** 在压缩后的潜空间内将 `num_experts` 和/或 `top_k` 放大约 `2x–4x`，使激活 FLOPs 大致保持恒定。\n- **路由器与偏置精度：** 路由 logits、sigmoid 亲和度以及分位数偏置更新务必全程在 **FP32** 中计算。对于 `T_global * E > 2^24`（约 1670 万元素）的前沿大批次，避免直接调用原始 `torch.quantile()`（会抛出 `RuntimeError: quantile() input tensor is too large`），应改用直方图、`kthvalue` 或随机子采样估计器。\n- **共享专家支路：** 保留 1–2 个共享专家以吸收通用语法/路由信号，让潜空间内的路由专家能够干净地专精化。\n\n## 100 步冒烟测试\n\n- 验证跨 `AllToAll` 传输的载荷张量最后一维等于 `d_model // alpha`（而非 `d_model`）。\n- 检查 `expert_bias.requires_grad` 为 `False`，且在前 100 步内保持零均值、全有限值。\n- 记录 `z = down_lat(x)` 和 `up_lat(z_out)` 的奇异值谱 / 激活 RMS；确认相比标准 MoE 层没有突然的秩坍缩（rank collapse）或方差爆炸。\n\n## 权衡、失效模式与规模行为\n\n- **信息瓶颈风险：** 过度压缩（`alpha >= 8`）可能卡死单 Token 经由共享投影的信息通道，导致即使吞吐上升，重记忆/知识召回类基准依然掉点。\n- **小规模 vs 前沿规模：** 在 `<500M` 单卡实验中不存在 `AllToAll` 开销，额外的共享投影可能看起来持平甚至略慢；真正决定性的收益体现在多节点 `EP` 训练以及显存带宽受限的 MoE 解码（`100B+` 总参数）场景中。\n- **精度耦合：** 在高专家稀疏度叠加低精度（`NVFP4` / `FP8`）时，潜空间投影会放大离群值风险——应配合上投影前 RMSNorm 以及类似 `situ-glu-bounded-activation` 的有界激活函数。"
+}

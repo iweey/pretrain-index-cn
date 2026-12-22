@@ -1,0 +1,31 @@
+{
+  "source_sha": "77b0b6672856bed2",
+  "name": "图文对比预训练（CLIP InfoNCE → SigLIP / SigLIP 2 Sigmoid 损失）",
+  "summary": "在数十亿图文对上对齐视觉与文本编码器；SigLIP 用独立的成对二元 Sigmoid 损失取代 CLIP 的全局批次 Softmax InfoNCE，消除庞大的 All-Gather 归一化瓶颈，并从中小批量平滑扩展至百万级批量。",
+  "ai_guide": {
+    "tldr": "让视觉模型看图、文本模型读字，把配对的图文特征拉近、不配对的推远；SigLIP 把原来必须全集群凑齐算大账的 Softmax 换成了每对图文单独打勾/打叉的 Sigmoid，大幅省显存、提速度，SigLIP 2 还补齐了空间定位和识字短板。",
+    "pain_point": "CLIP 的 Softmax 损失就像全校 3 万人同时排大队算总排名，每张卡都得把全集群所有图片和文字特征汇总成一张巨大的 B×B 相似度矩阵，显存和通信开销呈平方级爆炸。SigLIP 改成“发卷子各自做判断题”：配对就答“对”，不配对就答“错”，每张卡只需轮流传一下小块文本特征就能算完，既省显存，小批量下也收敛得快得多。",
+    "when_to_care": "训练通用图文检索编码器或为多模态大模型（VLM，如 Gemma 3、LLaVA 等）挑选/预训练语言对齐视觉主干时的行业首选方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Learning Transferable Visual Models From Natural Language Supervision: CLIP（Radford 等，OpenAI）",
+      "metric": "zeroshot_imagenet_transfer",
+      "delta": "在无监督标注训练数据的情况下解锁 76.2% 的 ImageNet 零样本准确率，并确立了 VLM 预训练的标准视觉编码器主干",
+      "notes": "Softmax InfoNCE 需要计算完整的 B×B 跨设备相似度矩阵，导致显存复杂度为 O(B^2) 且不利于小批量效率。"
+    },
+    {
+      "source_label": "Sigmoid Loss for Language Image Pre-Training: SigLIP（Zhai 等，Google，ICCV 2023）",
+      "metric": "imagenet_zeroshot_and_batch_efficiency",
+      "delta": "在中等批量（4K–32K）下显著超越 CLIP InfoNCE，同时支持显存高效的分块环形计算并扩展至 1M 批量（在约 32K 批量附近趋于饱和！）",
+      "notes": "关键初始化细节：必须初始化温度 t=10.0 与负偏置 b=-10.0，避免第 0 步的损失被 B*(B-1) 个负样本对淹没！"
+    },
+    {
+      "source_label": "SigLIP 2（Tschannen 等，Google DeepMind）",
+      "metric": "dense_localization_ocr_and_vlm_transfer",
+      "delta": "在 SigLIP Sigmoid 损失之上加入解码器字幕生成（LocCa）、自蒸馏（DINO 风格）与在线数据筛选——消除了 CLIP/SigLIP 在稠密定位、计数与细粒度 OCR 上的传统短板",
+      "notes": "Gemma 3 及 2025–2026 年领先开源 VLM 的标准视觉编码器选择。"
+    }
+  ],
+  "body": "## 机制\n\nCLIP 在 `B × B` 余弦相似度矩阵 `S = exp(t) * (I @ T^T)` 上计算对称交叉熵，需要在所有 GPU 之间执行全局按行、按列的 `logsumexp`。**SigLIP** 将每一对 `(image_i, text_j)` 视为一个独立的二元逻辑回归分类问题（对角线上 `y_ij = +1`，非对角线上 `-1`）：\n\n```\nL_SigLIP = -(1 / B) * sum_{i,j} log( sigmoid( y_ij * (exp(t) * (v_i · u_j) + b) ) )\n```\n\n由于**没有全局 Softmax 分母**，每张 GPU 只需计算本地块，并通过廉价的环形通信交换文本嵌入（零 `O(B^2)` 全局 All-Gather！），且中小批量（`4K–16K`）的收敛速度远超 InfoNCE。**SigLIP 2** 将这一 Sigmoid 损失与生成式字幕描述 + 自蒸馏相融合，使稠密 Patch 特征追平 `dinov2-self-distillation-vision` 的同时保留完整的语言对齐能力。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef siglip_loss(img_emb: torch.Tensor, txt_emb: torch.Tensor, log_t: torch.Tensor, bias: torch.Tensor):\n    # img_emb, txt_emb: [B, D] L2-normalized; init log_t = log(10.0), bias = -10.0 (MANDATORY!)\n    logits = (img_emb.float() @ txt_emb.float().T) * log_t.float().exp().clamp(max=100.0) + bias.float()\n    B = logits.size(0)\n    labels = 2.0 * torch.eye(B, device=logits.device) - 1.0  # +1 diag, -1 off-diag\n    return -F.logsigmoid(labels * logits).sum() / B\n```\n\n## 超参数旋钮与安全默认值\n\n- **强制初始偏置 `b = -10.0` 与 `t = log(10.0)`：** 当 `B = 32,768` 时，负样本对数量是正样本对的 `32,767×`！如果初始化 `b = 0.0`，第 1 步就会爆发灾难性的负样本梯度冲击，永久毁掉收敛！\n- **截断 `exp(log_t) <= 100.0`：** 防止训练后期温度失控与 Logits 爆炸（与注意力 Logits 爆炸属于同一类失效模式！）。\n- **批量大小拐点：** SigLIP 在 **`B = 32,768`** 左右干净地趋于饱和（超过 32K 额外收益极小，这一点不同于依赖更大负样本池的 InfoNCE）。\n\n## 100 步冒烟测试\n\n- 验证第 0 步 `bias = -10.0` 且 `exp(log_t) = 10.0`，确认对角线余弦相似度平滑攀升至 `0.25–0.40` 以上而非对角线相似度维持在 `0.0` 附近，并检查 `exp(log_t)` 永远不会发散超过 `100`。\n\n## 权衡、失效模式与规模表现\n\n- 纯对比编码器（CLIP / SigLIP-1）表现得像“语义概念袋”——擅长零样本分类，但在精确空间几何、物体计数与细粒度定位上较弱，除非结合稠密自蒸馏 + 字幕生成（**SigLIP 2**）或与 `dinov2-self-distillation-vision` 特征融合！"
+}

@@ -1,0 +1,19 @@
+{
+  "source_sha": "2ed7f89bc5acb046",
+  "name": "细粒度分块/分瓦片 FP8 预训练（Blockwise / Tilewise FP8）",
+  "summary": "在 E4M3 FP8 中按 1×128 瓦片在线量化激活值、按 128×128 分块量化权重，并结合周期性 FP32 Wgrad/累加器提升，在前沿规模下抹平 BF16 到 FP8 的 Loss 差距，同时近乎翻倍 GEMM 吞吐量。",
+  "ai_guide": {
+    "tldr": "不再让一整张大矩阵共用一个缩放刻度，而是把激活按 1×128 小条、权重按 128×128 小方块各自单独缩放，再定期把累加器倒进 FP32，彻底根治 FP8 异常值“一颗老鼠屎毁全盘”的问题。",
+    "pain_point": "传统整张量（per-tensor）FP8 缩放有个致命伤：哪怕整张大矩阵里只有一个异常值飙到 500，为了不让它溢出，整张矩阵所有正常数值都得跟着缩小几百倍，结果绝大多数有效信息直接被压成 0，导致大模型训练发散。DeepSeek-V3 的细粒度分块 FP8 就像给照片分区曝光——把画面切成一个个 1×128 的小窗，窗外刺眼的太阳只影响它自己那一小格，室内暗部细节照样清清楚楚；再加上每算完 128 个点就把 Hopper GPU 精度有限的内部累加结果倒进 FP32 寄存器，让 671B 超大模型用 FP8 跑完 14.8T Token 依然稳如 BF16。",
+    "when_to_care": "在 Hopper（H100/H800/H200）等支持 FP8 的 GPU 上训练中大规模乃至万亿参数模型（尤其是带有 SwiGLU 和 MoE、容易长出激活异常值的模型）时，分块 FP8 是目前最成熟可靠、精度最接近 BF16 的高速低精度方案。"
+  },
+  "observations": [
+    {
+      "source_label": "DeepSeek-V3 Technical Report",
+      "metric": "相对 BF16 的 Loss 误差（relative_loss_error_vs_bf16）",
+      "delta": "在 16B 与 230B 消融实验中相对 BF16 基线的相对 Loss 差异 < 0.25%，并成功在 14.8T Token 上完成了 671B MoE 训练",
+      "notes": "关键硬件细节：Hopper Tensor Core 的 FP8 MMA 内部累加仅具备约 14 位尾数精度；每 4 个 MMA 瓦片（N_C=128）将其提升至 CUDA Core 的 FP32 寄存器中累加，彻底消除了残余精度漂移。"
+    }
+  ],
+  "body": "## 机制\n\n粗粒度的逐张量（per-tensor）FP8 缩放一旦遇到少数极端激活异常通道，就会拉垮整个张量的动态范围，把正常数值全部碾碎为零。细粒度分块 FP8 将异常值牢牢隔离在局部：\n1. **激活值（Activations）**：按 `1 x 128` Token 分组瓦片进行量化（在线 max-abs 缩放，无延迟缩放历史滞后）。\n2. **权重（Weights）**：按 `128 x 128` 块进行量化。\n3. **高精度孤岛**：将 Embedding、输出 `lm_head`、MoE 门控路由器、归一化层以及注意力算子保留在 BF16/FP32。\n4. **累加器提升（Accumulator promotion）**：在 Hopper（`sm_90`）上，每累加 128 个 K 维度元素就将 Tensor Core FP8 MMA 的部分和提升至 FP32 CUDA Core 寄存器，从而绕开 Hopper 有限的内部 FP8 WGMMA 累加精度限制。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef quantize_tile_1x128_e4m3(x: torch.Tensor, tile: int = 128, fp8_max: float = 448.0):\n    # x: [M, K], K divisible by 128\n    M, K = x.shape\n    x_t = x.view(M, K // tile, tile)\n    amax = x_t.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)\n    scale = amax / fp8_max\n    q = (x_t / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)\n    return q.view(M, K), scale.squeeze(-1)  # scales: [M, K // 128]\n```\n\n## 超参数旋钮与安全默认值\n\n- 前向激活、权重*以及*反向激活梯度统一使用 **E4M3**（得益于细粒度在线瓦片缩放，不再需要尾数更少的 E5M2）。\n- 将主权重与优化器动量保留在 BF16/FP32（DeepSeek-V3 将优化器状态存为 BF16，主权重存为 FP32）。\n\n## 100 步冒烟测试\n\n- 在完全相同的数据随机种子上相对 BF16 跑一次 200 步 A/B 对比：相对训练 Loss 偏差应保持在 `< 0.3%` 以内，且梯度范数应紧贴 BF16 曲线，无 NaN 或下溢。\n\n## 权衡、失效模式与规模行为\n\n- 需要定制融合的量化 + GEMM 尾声算子（如 DeepGEMM / TransformerEngine blockwise），以避免频繁写出缩放因子带来的显存带宽开销。\n- 在 Hopper 上如果不做周期性 FP32 提升（`N_C = 128`），长 K 维度 GEMM 可能会累积高达 2% 的相对误差——这是直接调用朴素 FP8 GEMM 时的隐蔽陷阱。\n"
+}

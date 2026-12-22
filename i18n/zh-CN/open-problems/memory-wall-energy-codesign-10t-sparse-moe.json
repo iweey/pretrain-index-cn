@@ -1,0 +1,11 @@
+{
+  "source_sha": "11d061668b3b8c92",
+  "name": "面向 10T+ 稀疏 MoE 模型的内存墙与能耗协同设计",
+  "summary": "稀疏 MoE 将总参数量与激活 FLOPs 解耦，解决了计算扩展瓶颈，却付出了容量墙与带宽/能耗墙的双重代价；可持续地训练与部署 10T+ 稀疏模型亟需彻底的存储层级协同设计。",
+  "ai_guide": {
+    "tldr": "用 MoE 把模型扩大到 10 万亿参数以上时，GPU 算力够用了，但“显存装不下”和“搬运参数比算乘法更费电（内存墙+能耗墙）”成了新的死结。",
+    "pain_point": "几十 TB 的专家权重和优化器状态全塞进昂贵的 HBM 显存，光为了装参数就得买海量机器；如果简单卸载到 CPU 内存或 NVMe 硬盘，不规则的 Token 路由又会导致传输卡死 GPU。想要突破 10T+，不能只靠硬件或只改算法，必须把分层冷热记忆、提前预测路由预取，以及按“每焦耳电量换取多少 Loss 下降”重新协同设计。",
+    "when_to_care": "这是迈向 10 万亿参数超稀疏模型的终极软硬件协同命题：如果你关注系统架构、存储层级（HBM/DRAM/高带宽闪存）、绿色 AI 能耗效率或单机跑万亿模型，这篇梳理了最核心的矛盾与突破思路。"
+  },
+  "body": "## 问题描述\n\n稀疏混合专家（`fine-grained-and-shared-experts-moe`、`aux-loss-free-moe-balancing`）以及超稀疏参数化记忆查表（`peer-product-key-million-experts`、`ultramem-sparse-memory-networks`、`memory-layers-at-scale`、`engram-and-hashed-ngram-memory`）打破了总参数容量与单 Token FLOPs 之间的强绑定。然而，当总容量跨越 `1T–10T+` 参数门槛时，系统会撞上两堵相互叠加的硬件高墙：\n\n1. **容量墙：** 将数十 TB 级的专家权重、主权重、优化器状态与长上下文 KV 缓存完全塞入高带宽 GPU 显存（HBM），会迫使集群规模由“字节容量”而非“FLOPs 算力”主导，节点数被迫大幅膨胀。\n2. **带宽与能耗墙：** 不规则且依赖输入数据的 Token-专家路由会产生算术强度极低的随机访存与繁重的 `AllToAll` 网络通信（`expert-parallelism-deepep`），导致每搬运一字节数据的能耗远远超过执行一次浮点运算的能耗。\n\n## 过往尝试为何停滞\n\n- **朴素卸载拖垮 MFU：** 将权重或优化器状态经由 PCIe 卸载到主机 DRAM 或 NVMe（`zero-offload-infinity-cpu-nvme`）虽可缓解 HBM 容量压力，但只要路由访问模式无法被精准预取，就会彻底阻塞同步反向传播。\n- **权重/KV 压缩只能换来线性常数因子：** 低精度训练（`nvfp4-fp4-pretraining`）、量化优化器状态（`quantized-optimizer-states-8bit`）和潜空间 KV 压缩（`multi-head-latent-attention`）虽然能大幅削减占用（通常 2×–8×），却无法消除稀疏总容量增速超过单封装 HBM 容量增速的渐近失配。\n- **不规则稀疏性克制稠密脉动阵列：** 从几十个大专家迈向成千上万乃至百万级细粒度专家/记忆槽，虽在 FLOP 归一化论文中提升了参数效率，却在 GPU Tensor Core 上剧烈拉低了缓存局部性与算术强度。\n- **硬件与算法设计各自为战：** 架构论文只优化“每 FLOP 损失”而忽视互联能耗与机架拓扑；系统论文只优化固定路由模式，却未能协同设计利于预取的可预测路由器。\n\n## 供研究智能体检验的候选假设\n\n1. **解耦的分层参数化记忆：** 将常驻 HBM 的紧凑稠密推理主干，与放置在分层闪存/DRAM 互联上的超大规模、低频更新冷记忆表彻底分离（延续 [Pretraining with Hierarchical Memories](https://arxiv.org/abs/2510.02375) 探索的思路），以“系统总成本-每单位损失”而非“FLOP-每单位损失”作为核心标尺。\n2. **预取感知的可预测路由：** 联合训练轻量级前瞻路由头（提前预测第 `l + k` 层的专家/记忆读取），使异步 RDMA 或高带宽闪存传输完全隐藏在中间稠密计算之后，重新审视 [Trillion-Parameter MoE in a Box](https://arxiv.org/abs/2609.15636) 等单节点/小机架稀疏部署构想。\n3. **能耗归一化缩放指标：** 在 `chinchilla` / IsoFLOP 曲线之外增补**每 BPB 焦耳能耗（Joules-per-BPB）**与**每 Token 搬运的 HBM+互联字节数**，横向对比稠密模型、粗粒度 MoE、细粒度 MoE 以及哈希/乘积键记忆层。\n4. **极限压缩的稀疏专家状态：** 测试将冷门专家权重以 4-bit 或亚 4-bit 格式存储并搭配稀疏/低秩优化器状态（`quantized-optimizer-states-8bit`），能否在不饿死低频专家特化能力的前提下守住前沿质量。"
+}

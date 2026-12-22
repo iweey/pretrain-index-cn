@@ -1,0 +1,29 @@
+{
+  "source_sha": "c5ada6593bd94baa",
+  "name": "RoPE 外推与长上下文缩放定律（RoPE Extrapolation & Long-Context Scaling Laws）",
+  "summary": "量化上下文长度、RoPE 基础频率与预训练算力如何共同支配长上下文损失及任务表现：Liu 等人识别出将 RoPE 基频与微调长度直接挂钩的“外推临界维度”，而 L²M 与上下文感知缩放定律则联合跨算力和序列长度外推长上下文建模与任务准确率。",
+  "ai_guide": {
+    "tldr": "揭示大模型处理超长文本（如 128K、1M）的数学规律：RoPE 的旋转频率决定了它能看多远而不崩溃，且必须用“分位置指标”而非平均 Loss 来衡量长文本真本事。",
+    "pain_point": "很多团队想把 4K 上下文模型扩展到 128K，结果一超过训练长度，困惑度就突然断崖式崩盘；或者只看全局平均 Loss 以为长文本变好了，一测大海捞针却完全找不到远处的细节。这就像用一只只有秒针和分针的手表（高频 RoPE 维度转完了圈，低频维度却几乎没动过）去计一整年的时间——指针一跨过没见过的刻度就会完全错乱；而且全局平均 Loss 里 90% 都在考你“刚才那句话”，根本考不出你记不记得十万字之前的内容。",
+    "when_to_care": "当你计划通过中期训练（mid-training）将模型上下文窗口扩展到 32K–1M+、选择分阶段 RoPE 基频（ABF 调度）或在更长上下文与更大模型之间分配算力预算时应当使用；若是纯 2K–4K 短上下文模型或 NoPE/SSM 混合架构则不适用。"
+  },
+  "observations": [
+    {
+      "source_label": "Liu 等人（基于 RoPE 外推的缩放定律，Scaling Laws of RoPE-based Extrapolation, ICLR 2024）",
+      "metric": "extrapolation_range_vs_rope_base",
+      "delta": "识别出“外推临界维度（critical dimension for extrapolation）”，将 RoPE 基础频率 θ 直接与稳定外推而不发生困惑度骤崩所需的上下文长度联系起来",
+      "notes": "解释了为何仅在短上下文上调优损失会使低频 RoPE 维度欠训练，并在超出训练窗口后突然失效。"
+    },
+    {
+      "source_label": "L^2M（长上下文语言建模的互信息缩放定律，Mutual Information Scaling Law for Long-Context LM）",
+      "metric": "long_context_loss_prediction",
+      "delta": "构建了基于互信息的缩放定律，将长程依赖衰减、上下文长度与语言建模损失联系在一起"
+    },
+    {
+      "source_label": "Context-Aware Scaling Laws（上下文感知缩放定律，2025）",
+      "metric": "task_performance_prediction_with_context",
+      "delta": "将下游任务准确率联合预测为训练算力与推理上下文长度的函数"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准 Chinchilla 缩放定律假设序列长度固定且较短（通常为 `2K–4K`）。当将模型扩展到 `32K–1M+` 上下文时，三类相互耦合的失效会击穿朴素的经验法则：\n1. **RoPE 外推陡崖**：使用 `base = 10,000` 训练的模型一旦刚越过其训练上下文窗口就会急剧崩溃，因为低频旋转维度对在训练期间从未完成过一个完整的相位旋转（或在外推时转入了训练分布之外的相位角）。\n2. **平缓的平均困惑度掩盖了长程失效**：自然文本中的大多数 token 主要依赖于最近的 `~512–2,048` 个 token，因此即使真正的长程检索或推理已经完全崩溃，短上下文主导的验证损失也几乎毫无变化。\n3. **算力与上下文的最优权衡**：更长的上下文会引入平方级的注意力 FLOPs（`O(L^2 d)`），从而改变模型规模、token 数量与上下文窗口长度之间的最优算力分配。\n\n## 机制与净室架构\n\n**1. RoPE 外推临界维度（`Liu 等人，ICLR 2024`）**：\n对于注意力头维度 `d` 和 RoPE 基频 `θ`，第 `i` 对维度的旋转波长为 `λ_i = 2π * θ^(2i / d)`。在长度为 `L_train` 的预训练中，满足 `λ_i <= L_train` 的维度对能够完整观测到 `2π` 周期并干净地外推；而满足 `λ_i >> L_train` 的维度对（超过**临界维度 `d_crit`**）在训练期间仅见过 `0` 度附近的一小段弧线，一旦外推到更长距离就会灾难性崩溃。\n- 为可靠支持目标上下文长度 `L_target`，缩放定律将最小安全 RoPE 基频 `θ` 随 `L_target` 向上绑定（以免问题维度对落入未见过的相位角——同时必须配以充足的长上下文微调/退火 token，因为*仅调大 `θ` 而不补充长上下文 token 会削弱短上下文的位置分辨率*）。\n\n**2. 联合长上下文缩放（`L²M` 与上下文感知定律）**：\n不再在固定长度 `T` 下拟合 `L(N, D)`，而是同时建模：\n- 随着上下文 `T` 扩展、按互信息加权的损失下降（刻画超过语料自然相关长度后的长程边际收益递减）。\n- 联合任务准确率 `Acc(C, T)`，将容量缩放（算力 `C`）与证据窗口缩放（上下文长度 `T`）分离，使规划者得以在“更长的检索/上下文窗口”与“更大的骨干模型”之间做出量化权衡。\n\n```python\nimport math\n\ndef rope_wavelengths_and_critical_dim(head_dim: int, base: float, train_len: int):\n    \"\"\"Compute RoPE wavelengths per pair and count dimensions completing >=1 cycle in train_len.\"\"\"\n    n_pairs = head_dim // 2\n    wavelengths = []\n    n_full_cycle = 0\n    for i in range(n_pairs):\n        wl = 2.0 * math.pi * (base ** (2.0 * i / head_dim))\n        wavelengths.append(wl)\n        if wl <= train_len:\n            n_full_cycle += 1\n    # Lower-frequency pairs beyond critical_dim only see partial rotations at train_len\n    return {\n        \"n_pairs\": n_pairs,\n        \"critical_pair_index\": n_full_cycle,\n        \"max_wavelength\": wavelengths[-1],\n        \"covered_fraction\": n_full_cycle / n_pairs,\n    }\n\ndef min_base_for_wavelength_coverage(head_dim: int, target_len: int) -> float:\n    \"\"\"Rough lower bound where the slowest RoPE pair reaches wavelength ~ target_len.\"\"\"\n    # 2*pi * base^((d-2)/d) >= target_len\n    exponent = head_dim / (head_dim - 2)\n    return (target_len / (2.0 * math.pi)) ** exponent\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **盲目抬高 RoPE 基频 `θ` 会损害短上下文质量**：在较短的 `4K` 训练长度下把 `θ` 设得极大（例如 `10M`），会把几乎所有旋转维度对都挤压到接近 `0` 的极小角度内，削弱局部位置锐度。务必将大 `θ` 与分阶段的**上下文长度课程**搭配使用（`sequence-length-curriculum` / ABF 调度：例如 `4K` 时用 `10K` → `32K` 时用 `500K` → `128K` 时用 `5M+`）。\n- **平均损失会掩盖长上下文健康状况**：务必同时度量**按位置分层的困惑度**（例如分别监控 `0–4K`、`16K–32K` 与 `100K–128K` 位置区间的 token 损失）*以及*大海捞针/多跳检索——全局损失平缓绝不代表模型真正利用了长程互信息。\n- **未隔离的随机文档拼接会使 `L²M` 诊断失效**：如果把短于 `L_train` 的无关文档直接拼在一起却不加跨文档掩码（或语料本身缺乏真实的长程依赖），测出来的缩放曲线反映的只是格式伪影而非真正的长上下文能力。\n- **注意力 FLOPs 核算**：在 `L >= 32K–128K` 拟合算力最优缩放时，不要再沿用 `6ND` 近似；必须显式加上平方级注意力计算项（对于因果全注意力，每个 token 约 `~12 * L_layers * H * d_head * T`，结合因果掩码减半）。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 备注 |\n|---|---|---|\n| `rope_base (θ)` | `10K`（`<=4K`），`500K–1M`（`32K–128K`），`5M–10M`（`1M`） | 在 `sequence-length-curriculum` 各阶段单调放大 |\n| `train_len` vs `eval_len` | 保持匹配或配合 YaRN/LongRoPE 缩放 | 未经缩放的外推在超过 `critical_pair_index` 后会急剧退化 |\n| `long_ctx_metric` | 按位置分桶 NLL + 合成检索任务 | 绝不要仅依赖全局平均 CE |\n| `attention_flops` | 在 `C` 中计入 `O(T^2)` 项 | 一旦 `T / d_model > ~1–2` 该项即变得举足轻重 |\n\n## 100 步冒烟测试\n\n- 在启动长上下文中期训练之前，对你的 `(head_dim, base, train_len)` 配置运行 `rope_wavelengths_and_critical_dim`，确认相位覆盖比例符合预期。\n- 在上下文扩展期间，每 200 步评估一次按 token 位置分桶的验证集 NLL（`[0..1K]`、`[4K..8K]`、`[16K..32K]`、`[target_len/2..target_len]`）：*远端*分桶的损失应当单调下降并低于纯短上下文基线，同时不能导致 `[0..1K]` 分桶出现损失飙升。\n\n## 何时不应使用\n\n- 适用于纯短上下文模型（`<= 2K–4K`）时无需使用，此时 RoPE 基频 `10K` 已稳稳落在标准 Chinchilla 区间内。\n- 对于 **NoPE** 或**混合局部/全局 / SSM** 架构（`nope-and-hybrid-irope`、`hybrid-ssm-transformer-interleaving`），其位置外推物理机制与纯全注意力 RoPE 存在根本差异，不应直接套用。\n"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "66945284562ff804",
+  "name": "内存级 P2P 检查点与并行拓扑无关统一重分片（Gemini & ByteCheckpoint）",
+  "summary": "通过零干扰网络调度将滚动训练检查点复制到对等主机的 CPU DRAM 中，无需触碰缓慢的并行文件系统即可实现约 13 倍的故障恢复加速（Gemini）；同时 ByteCheckpoint 将存储的分片布局与 TP/PP/DP 并行拓扑彻底解耦，实现跨异构集群规模的加载期无缝重分片。",
+  "ai_guide": {
+    "tldr": "把最新存档悄悄备份到不同机柜邻居服务器的 CPU 内存里，机器挂了直接跨网内存对传秒级复活（比读硬盘快 13 倍）；同时按“全局张量坐标”而非具体卡号存盘，哪怕重启后 GPU 数量或并行切分全变了也能直接秒加载。",
+    "pain_point": "即使用了异步写盘，万卡集群一旦有节点重启，全员同时去 Lustre/S3 拉取几 TB 的优化器存档还是会把存储打瘫，干等 10–30 分钟；而且老式按 rank_003.pt 存盘的方式一旦从 512 卡缩容到 496 卡，或者中途切换长上下文并行度，存档就完全读不进去，得写脚本离线重切。Gemini + ByteCheckpoint 就像把工作文件互备在异地同事的桌面内存里，且用通用乐高坐标编号，随时换桌换人都能立刻无缝拼接复工。",
+    "when_to_care": "当你运维数百至上万卡规模集群，经常遇到单机故障需要极速恢复，或训练中途需要弹性扩缩容、切换上下文并行（CP）/流水线并行（PP）拓扑时，应采用“高频跨机柜 P2P 内存快照 + 低频统一格式持久存储”的双层体系。"
+  },
+  "observations": [
+    {
+      "source_label": "GEMINI (Wang et al., Rice University, SOSP 2023)",
+      "metric": "failure_recovery_time",
+      "delta": "通过零干扰网络交错调度将快照复制到对等主机 CPU DRAM 中，相比远程持久化存储检查点实现了最高 13 倍的故障恢复加速",
+      "notes": "采用混合放置组（mixed placement groups），确保单节点故障后对等副本仍完好保存在存活主机内存中。"
+    },
+    {
+      "source_label": "ByteCheckpoint (Wan et al., ByteDance, 2024)",
+      "metric": "checkpoint_save_load_and_resharding",
+      "delta": "将持久化存储表示与 TP/PP/DP/ZeRO 并行拓扑解耦，实现了跨任意集群规模与框架的快速在线重分片，彻底省去离线转换任务",
+      "notes": "支持零停顿异步暂存、加载期分片规划以及跨框架互操作性。"
+    },
+    {
+      "source_label": "ByteCheckpoint Official Repository",
+      "metric": "production_adoption",
+      "delta": "开源了统一元数据 + 并行分片 I/O 原语，支持弹性扩缩容与训练中期并行配置重调",
+      "notes": "通过规范的全局张量坐标元数据抹平了 FSDP 与 Megatron 之间的布局差异。"
+    }
+  ],
+  "body": "## 问题与动机\n\n即便是异步磁盘检查点（`async-checkpointing-and-elastic-recovery`），在前沿规模下也会撞上两堵严峻的高墙：\n1. **缓慢的恢复带宽：** 16,000 张 GPU 同时从 Lustre/S3 拉回一个 4 TB 的优化器检查点，会瞬间打满共享存储服务器，让整个集群在每一次单节点重启时被迫停工 **10–30 分钟**！\n2. **僵硬的并行拓扑耦合：** 当某节点宕机需要从 `512` 张 GPU 缩容到 `496` 张——或者在训练中期从 `S=8K (CP=1)` 切换至 `S=128K (CP=8)` 时——传统的按 rank 分片检查点（`rank_003.pt`）会彻底失效，必须运行缓慢的离线 CPU 重分片脚本。\n\n**Gemini** 借助**对等主机 CPU DRAM 复制**消除了恢复时的存储停顿，而 **ByteCheckpoint** 则通过存储**与并行拓扑无关的规范张量块**实现了加载期瞬时重分片。\n\n## 机制与洁净室架构\n\n1. **内存级点对点检查点（Gemini）：**\n   - 阶段 1 将本地 GPU 分片 `S_r` 异步快照至本地主机 CPU 内存。\n   - 阶段 2 在空闲计算/非集合通信间隔内（确保训练网卡流量完全不受干扰！）将 `S_r` 跨网络复制到**故障域隔离的对等节点** `(r + rack_offset) % N` 的主机 DRAM 中。\n   - 当单节点崩溃时，替换节点直接经由 RDMA/以太网，以集群聚合对分带宽从健康对等节点的 DRAM 拉取缺失分片（**比远程并行文件系统快 13 倍**），而所有存活节点直接从各自本地内存恢复！\n2. **统一并行无关表示（ByteCheckpoint）：**\n   - 绝不以 `(tp_rank, pp_rank, dp_rank)` 为键持久化原始的框架特定扁平分片。\n   - 持久化**规范全局张量坐标**（`tensor_name`、`global_shape`、`offset`、`chunk_shape`）并配以紧凑的 JSON/Arrow 元数据索引。\n   - 在*新*的 `(TP', PP', CP', DP')` 拓扑下加载时，每个 rank 检查元数据索引并**只读取重叠的字节范围**（通过并行范围读 / P2P 混洗），在线精确重建本地分片，全程零离线转换。\n\n```python\nfrom dataclasses import dataclass\nfrom typing import Tuple, List\n\n@dataclass\nclass TensorChunkMeta:\n    name: str\n    global_shape: Tuple[int, ...]\n    offset: Tuple[int, ...]\n    length: Tuple[int, ...]\n    file_id: str\n    byte_offset: int\n    nbytes: int\n\ndef plan_resharded_load(local_name: str, local_slice: Tuple[slice, ...], index: List[TensorChunkMeta]):\n    \"\"\"Find exact saved byte slices overlapping a rank's new (TP', PP', DP') shard.\"\"\"\n    reads = []\n    for chunk in index:\n        if chunk.name != local_name:\n            continue\n        # Compute n-D bounding-box intersection between chunk and requested local slice\n        overlap = intersect_ranges(chunk.offset, chunk.length, local_slice)\n        if overlap is not None:\n            reads.append((chunk.file_id, chunk.byte_offset, overlap))\n    return reads\n\ndef p2p_peer_target(node_id: int, num_nodes: int, nodes_per_rack: int) -> int:\n    \"\"\"Place in-memory replica in a DIFFERENT rack/power domain than the primary copy.\"\"\"\n    return (node_id + nodes_per_rack) % num_nodes\n```\n\n## 实战踩坑与代码/论文差异\n\n- **机柜级关联故障：** 将对等副本放在同一个机柜或同一台架顶（ToR）交换机下，一旦交换机宕机或机柜跳闸就会同时抹掉*两份*拷贝！务必运行**双层检查点**：每 `50–100` 步做一次极速 P2P 内存快照 + 每 `500–2000` 步落盘至持久化对象存储（S3/Lustre）。\n- **主机内存耗尽：** 同时保存 `(本地暂存 + 活跃快照 + 对等副本)` 会占用单节点分片大小 `3×` 的 CPU DRAM。对于小 `DP` 的大型稠密模型，启用环形复制前务必核实总 DRAM 容量（例如每节点 `2 TB`）。\n- **部分异步提交偏斜：** 如果节点 12 在向对等节点 44 发送第 `1000` 步快照途中崩溃，对等节点必须保留一个**双缓冲的已提交槽位（`step 950`）**，直到*所有*节点都通过原子共识标志 ACK 第 `1000` 步——否则各 rank 恢复时会回滚到不一致的步数！\n- **优化器状态与融合 QKV 的重分片：** 统一元数据必须显式追踪扁平化的*融合*布局（例如 Megatron 交错式 `[Q, K, V]` 对比 HuggingFace 分离式 `q_proj, k_proj, v_proj`），否则加载期重分片会在无声无息中转置错乱注意力头！\n- **数据加载器游标耦合：** 如果检查点元数据丢掉了精确的数据加载器偏移量（`stateful-dataloader-resumption-bugs`），权重恢复再快也省不了时间。\n\n## 旋钮与超参数\n\n| 旋钮 | 典型范围 | 效果与调参规则 |\n|---|---|---|\n| `p2p_ckpt_interval` | `50 – 200` 步 | 廉价的内存到内存快照频率；封顶单节点故障损失的训练进度。 |\n| `durable_ckpt_interval` | `500 – 2000` 步 | 持久化 Lustre/S3 落盘间隔，抵御跨机柜关联性断电故障。 |\n| `replication_factor` | `1` 个对等副本（共 2 份） | 抵御任意单节点故障；仅当并发故障率超过 MTTR 时才需提高。 |\n| `replica_stride` | `>= nodes_per_rack` | 强制跨机柜放置，挺过单台 ToR/PDU 故障。 |\n| `reshard_io_threads` | 每 rank `8 – 16` 线程 | 在加载期重分片时并行化跨对象存储分片的范围读取。 |\n\n## 100 步冒烟测试\n\n1. 在 `(TP=2, PP=1, DP=2)` 配置下于第 50 步保存一份统一检查点。立即在一个全新的 `(TP=1, PP=2, DP=2)`（或 `(TP=4, DP=1)`）任务上加载它，断言第 51 步的损失与未重分片参考基线的误差 `< 1e-4`！\n2. 在第 60 步模拟单 rank 内存清空，触发从存活 rank 进行 P2P 对等注水，对比内存恢复与磁盘加载耗时。\n3. 验证原子代际 ID 能够拒收故意写了一半的第 70 步副本，并干净回退至第 60 步。\n\n## 何时不要使用\n\n- 绝**不要**为单机或 `< 12 小时` 的短任务构建 P2P DRAM 检查点——标准的异步磁盘检查点（`PyTorch DCP`）要简单得多。\n- 绝不要在缺乏定期远程持久化存储备份的情况下*单独*依赖内存级 P2P 检查点。"
+}

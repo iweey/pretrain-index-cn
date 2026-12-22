@@ -1,0 +1,25 @@
+{
+  "source_sha": "6a909f3b5ba9f042",
+  "name": "时间步路由 MoE 流匹配（高噪/低噪视频专家）",
+  "summary": "按信噪比（时间步边界）将扩散去噪轨迹切分给两个专职的全尺寸 DiT 专家——高噪专家负责全局构图与运动，低噪专家负责纹理与细节——在保持每步激活 FLOPs 不变的同时将总模型容量翻倍。",
+  "ai_guide": {
+    "tldr": "把视频去噪拆成“先找粗线条大导演画草图定动作、再换精修画师雕琢光影细节”两棒接力，总参数量翻倍（14B→27B），但每一步算力消耗完全不变，还省去了普通 MoE 的通信折腾。",
+    "pain_point": "视频生成早期全是雪花噪声，需要决定镜头怎么运镜、物体怎么动；后期画面成型了，只需要精修皮肤纹理和反光细节。让同一个 14B 模型两头兼顾会互相拉扯；而用传统 LLM 的逐 Token MoE 会带来沉重的跨卡 AllToAll 通信开销。因为去噪每一步所有像素的噪声等级完全相同，按“时间步阈值”切分两个专家，整条生成流程最多只换一次班，零路由通信开销！",
+    "when_to_care": "训练或部署大型视频流匹配模型（如 Wan 2.2 27B/A14B），想在不增加单步推理耗时与算力的前提下大幅拉高模型容量和画质上限时。"
+  },
+  "observations": [
+    {
+      "source_label": "Wan 2.2 官方代码库（阿里巴巴）",
+      "metric": "capacity_per_active_flop_in_video_flow_matching",
+      "delta": "通过按时间步将样本路由至高噪结构专家与低噪细节专家，在单步激活计算量保持完全一致（14B）的前提下，将视频 DiT 参数容量翻倍（14B → 27B 总参数）",
+      "notes": "切换边界锚定在约 50% 信噪比（SNR）附近；官方 sigma 边界为 T2V-A14B 0.875、I2V-A14B 0.900。"
+    },
+    {
+      "source_label": "Wan 2.1 技术报告（稠密前代）",
+      "metric": "dense_flow_matching_baseline",
+      "delta": "奠定了 Wan-VAE + UMT5 + 稠密 14B 流匹配 DiT 基础，Wan 2.2 正是在此基础上切分为两个时间步专职专家",
+      "notes": "Wan 2.2 的每步去噪计算量与 Wan 2.1 14B 保持一致。"
+    }
+  ],
+  "body": "## 机制\n\n与自回归 LLM（Token 级稀疏 MoE 在每一层内将单个 Token 路由给数百个 FFN 专家）不同，**视频扩散 / 流匹配（Flow Matching）**模型沿着**去噪时间步轴**解决的是截然不同的子任务：\n\n- **高噪区间（`sigma >= sigma_boundary`）：** 从近乎纯噪声中确立全局运镜、场景构图、物理规律与物体轨迹。\n- **低噪区间（`sigma < sigma_boundary`）：** 在结构固定之后，精修锐利的表面纹理、光照、边缘与身份一致性。\n\n强迫单个稠密 `14B` DiT 主干在两个区间共享权重，会因平衡相互冲突的低频与高频梯度而浪费容量。**时间步路由 MoE 流匹配（Timestep-Routed MoE Flow Matching）**（`Wan 2.2 A14B`）改为实例化**两个完整 DiT 专家**（总参数 `27B`，每步激活 `14B`），由单个基于 **SNR 推导的标量时间步边界 `t_moe`** 划分：\n\n- 满足 `sigma >= sigma_boundary` 的样本/步骤严格在**高噪专家**上执行。\n- 满足 `sigma < sigma_boundary` 的样本/步骤严格在**低噪专家**上执行。\n\n由于单个去噪步中的所有 Token 共享**相同的**噪声水平 `sigma`，路由过程需要**零 `AllToAll` Token 重排**、零辅助负载均衡损失，且在整个推理采样轨迹中**最多只切换一次专家**！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\nclass TimestepMoEVideoDiT:\n    def __init__(self, high_noise_expert, low_noise_expert, sigma_boundary: float = 0.875):\n        self.high_noise_expert = high_noise_expert\n        self.low_noise_expert = low_noise_expert\n        self.sigma_boundary = sigma_boundary  # T2V-A14B: 0.875 | I2V-A14B: 0.900\n\n    def train_step_forward(self, x_noisy: torch.Tensor, sigma: torch.Tensor, cond: dict):\n        # sigma: [B] scalar noise level per video clip in batch\n        high_mask = sigma >= self.sigma_boundary\n        low_mask = ~high_mask\n        out = torch.empty_like(x_noisy)\n        if high_mask.any():\n            out[high_mask] = self.high_noise_expert(x_noisy[high_mask], sigma[high_mask], {k: v[high_mask] for k, v in cond.items()})\n        if low_mask.any():\n            out[low_mask] = self.low_noise_expert(x_noisy[low_mask], sigma[low_mask], {k: v[low_mask] for k, v in cond.items()})\n        return out\n\n    @torch.no_grad()\n    def select_inference_expert(self, sigma_scalar: float):\n        # Switch model weights ONCE per video generation when sigma crosses sigma_boundary\n        return self.high_noise_expert if sigma_scalar >= self.sigma_boundary else self.low_noise_expert\n```\n\n## 超参数旋钮与安全默认值\n\n- **基于 SNR 推导的边界（`sigma_boundary`）：** 将切分点锚定在你的流调度表的 **`~50%` SNR** 附近。Wan 2.2 官方取值：`T2V-A14B` 为 **`0.875`**，`I2V-A14B` 为 **`0.900`**（I2V 更高是因为图像条件更早锁定了画面结构）。\n- **初始化：** 从**同一个**已收敛的稠密检查点（`Wan 2.1` 风格）同时初始化两个专家，再分别在各自的时间步区间上专化微调，可大幅节省专化算力。\n- **训练批次平衡：** 确保你的时间步采样器（`rectified-flow-and-logit-normal-sampling`）对 `>= sigma_boundary` 与 `< sigma_boundary` 两个区间都充分覆盖——或者将整个 Rank/微批次整体路由给单个专家，避免跨 DP Rank 出现掉队不均衡。\n- **单专家微调 / LoRA：** 分别在 `[sigma_boundary, 1.0]` 与 `[0.0, sigma_boundary)` 上微调或挂载独立 LoRA，且必须与预训练所使用的边界严格一致。\n\n## 100 步冒烟测试\n\n- 验证 `sigma == sigma_boundary` 处**零跨边界伪影**：对一段短视频跑完推理，记录从高噪专家切换到低噪专家那一步前后的速度预测范数 `||v_pred||`，不应出现突兀的跳变尖峰。\n- 确认训练期间**两个**专家都收到非零梯度范数，且单步总 FLOPs 与单个稠密 `14B` 模型一致。\n- 检查在递减的采样调度表中，专家切换**恰好只发生一次**。\n\n## 权衡、失效模式与规模表现\n\n- **2 倍显存占用：** 在线部署需要总共存放 `27B` 权重（或在跨越边界时在 CPU RAM 与 GPU HBM 之间换入换出一次 `14B` 权重，引入一次性 PCIe 停顿）。\n- **边界失配风险：** 评测或微调时若使用了偏移的流调度表或错误的 `sigma_boundary`，会将潜在状态送入分布外的专家，导致突发的纹理涂抹或运动闪烁。\n- **稠密模型已足够的情形：** 在小规模视频预算（`<=2B`）或参数显存吃紧的短步数场景下，配合 `min-snr-gamma-loss-weighting` 训练单个稠密 DiT 可免去权重换入换出的复杂度。"
+}

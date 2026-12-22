@@ -1,0 +1,40 @@
+{
+  "source_sha": "4c577dd0e76a83bf",
+  "name": "跨本体机器人预训练与异构数据金字塔（OXE / Octo / GR00T）（Cross-Embodiment Robotics Pre-training & Heterogeneous Data Pyramids）",
+  "summary": "利用本体条件化分词与均衡多源采样，在异构机器人形态、相机配置、动作空间、人类第一视角视频及合成仿真轨迹上预训练统一的通用机器人基础模型。",
+  "ai_guide": {
+    "tldr": "把单臂机械手、双臂机器人、人形机器人、仿真数据和海量人类做家务视频全装进一个统一大脑里训练，靠专属接口模块化解硬件差异，让机器人互相借鉴操作经验。",
+    "pain_point": "机器人领域最尴尬的事就是“数据极度碎片化且稀缺”：A 实验室是 6 轴单臂配 1 个摄像头，B 实验室是 28 自由度人形机器人配 4 个摄像头，坐标系和控制频率全乱套，强行塞进一个输出头会导致梯度互相打架；更要命的是全球真机遥操作数据加起来也比互联网视频少一千倍。跨本体预训练就像办一所“通用运动学院”：所有学员共享同一套“看世界、懂物理”的视觉语言大脑，再给每种体型配一套轻巧的“手脚翻译适配器”，底层拿海量人类视频打地基、中层用仿真数据扩多样性、顶层用真机遥操作定精准手感，练出给 100 条演示就能上手新机器人的通才。",
+    "when_to_care": "当你打造面向多种机型、多任务或新场景的通用 VLA（Vision-Language-Action）机器人基础模型且真机遥操作数据稀缺时，这是核心路线；但若是工厂固定工位且已有超过 5,000 条干净专有演示的单机型任务，或者纯盲走腿足运动控制（直接用 GPU 仿真 RL 更强），则没必要强上跨本体预训练。"
+  },
+  "observations": [
+    {
+      "source_label": "Open X-Embodiment RT-1-X 与 RT-2-X 跨本体联合训练",
+      "metric": "cross_robot_success_rate",
+      "delta": "在 5 个评测实验室中，RT-1-X 相比单本体基线将平均任务成功率相对提升了约 50%；RT-2-X 展现出约 3× 的跨本体涌现技能迁移能力。"
+    },
+    {
+      "source_label": "Octo 灵活观测/动作分词（27M / 93M）",
+      "metric": "few_shot_adaptation_success",
+      "delta": "结合分块注意力、模块化相机/语言/本体感知分词器与扩散动作头，仅需约 100 条演示即可快速微调适配未见过的机器人形态与相机布置。"
+    },
+    {
+      "source_label": "NVIDIA GR00T N1 双系统数据金字塔",
+      "metric": "humanoid_manipulation_success",
+      "delta": "在数据金字塔（通过潜在动作逆动力学标注的人类视频 + 合成仿真 + 真实多本体遥操作）上搭配本体专属 MLP 适配器进行预训练，在双臂人形机器人操作基准上超越了纯真机数据基线。"
+    },
+    {
+      "source_label": "X-VLA：面向跨本体 VLA 的软提示 Transformer（2025）",
+      "metric": "cross_embodiment_sim_and_real_sota",
+      "delta": "在标准流匹配仅编码器 Transformer 内部为每个数据源引入极少参数的可学习本体专属软提示（soft prompts）；X-VLA-0.9B 在 6 个仿真套件和 3 款真机机器人上取得 SOTA",
+      "notes": "相比完整的逐本体 MLP 适配器库更加轻量化。"
+    },
+    {
+      "source_label": "LingBot-VLA 2.0（Wu 等人，2026）",
+      "metric": "gm100_generalist_vla_and_whole_body_control",
+      "delta": "将跨本体预训练扩展至约 60K 小时，将动作空间拓展到全身自由度（头部、腰部、移动底盘、灵巧手），并加入预测动力学建模（视频表征 + 深度估计代理任务），在 GM-100 上得到验证",
+      "notes": "凸显了向全身控制与预测性几何/语义辅助任务演进的趋势。"
+    }
+  ],
+  "body": "## 问题与动机\n\n不同于文本或图像预训练中每条训练样本都共享统一的输入/输出接口，真实世界的机器人数据被割裂在数十种不同形态（单臂 Franka/WidowX、双臂 ALOHA、移动操作臂、28 自由度灵巧人形机器人）、相机机位（1–4 个未标定的 RGB/腕部相机）、控制频率（3 Hz 至 50 Hz）以及动作参数化方式（关节角、末端执行器增量、移动底盘速度）之中。\n\n此外，全球所有实验室的公开遥操作数据加在一起仍然微乎其微（百万级轨迹，比互联网视频小好几个数量级）。跨本体预训练通过构建统一表征同时攻克了**数据稀缺**与**形态碎片化**两大瓶颈，按三层金字塔吸收多源数据：\n1. **金字塔顶层（真实多本体机器人数据）：** 拥有真实本体感知与物理接触动力学，体量最小。\n2. **金字塔中层（仿真与神经增强轨迹）：** 提供多样化的物体位姿、光照与带精确动作标签的合成轨迹。\n3. **金字塔底层（人类第一视角与互联网视频）：** 蕴含海量操作先验知识，通过**潜在动作伪标签（latent action pseudo-labeling）**桥接（利用 VQ-VAE 逆动力学模型从观测对 $(o_t, o_{t+k})$ 预测离散潜在状态转移 $z_t$）。\n\n## 机制与净室架构\n\n### 1. 本体条件化的输入/输出路由（GR00T / Octo 模式）\n不再把 6 自由度机械臂和 28 自由度人形机器人硬塞进同一个线性投影层：\n- **统一的视觉-语言主干：** 所有本体共享同一套视觉编码器与 VLM/Transformer 主干，能够接纳可变数量的相机视频流（缺失相机直接丢弃/掩码，而非填零）。\n- **本体索引适配器（或带掩码的通用填充状态-动作空间）：**\n  - *适配器路线（GR00T N1）：* 维护一组按 `embodiment_id` 索引的轻量级状态编码器 MLP 与动作解码器 MLP。带潜在动作的人类视频只需当作又一个 `embodiment_id = \"human_latent\"` 处理即可。\n  - *通用填充空间（π₀）：* 将所有状态/动作向量填充至统一最大宽度（例如 32 维），配合显式二值掩码指明有效维度，再加上说明本体语义的文本/token 提示词。\n- **频率对齐（Frequency harmonization）：** 要么把轨迹重采样到统一的标准控制频率，要么以物理时间跨度 $\\Delta t$（例如 1.0 秒动作块而非原始步数）作为动作块的条件，防止 5 Hz 与 50 Hz 机器人向模型灌输相互冲突的速度尺度。\n\n### 2. 温度均衡混合采样（OXE 配方）\n由于某单个数据集（例如 BridgeData 或 RT-1）的帧数可能是某个专用灵巧手数据集的 100 倍，对规模为 $N_i$ 的数据集 $i$ 应采用平滑温度重加权（类比多语言 LLM 采样）并乘以人工质量系数 $w_i$ 来确定采样概率 $p_i$：\n\n$$\np_i \\propto w_i \\cdot N_i^{\\alpha}, \\quad \\alpha \\in [0.25, 0.5]\n$$\n\n调低单一场景重复度高的数据集权重，调高具备精准语言标注的多任务、多场景数据集权重。\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass EmbodimentRoutedAdapter(nn.Module):\n    \"\"\"Lightweight embodiment-specific state/action projections sharing one VLM/DiT trunk.\"\"\"\n    def __init__(self, hidden_dim: int, embodiment_specs: dict[str, tuple[int, int]]):\n        # embodiment_specs: {name: (state_dim, action_dim)}\n        super().__init__()\n        self.state_in = nn.ModuleDict({\n            k: nn.Sequential(nn.Linear(s_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))\n            for k, (s_dim, _) in embodiment_specs.items()\n        })\n        self.action_in = nn.ModuleDict({\n            k: nn.Sequential(nn.Linear(a_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))\n            for k, (_, a_dim) in embodiment_specs.items()\n        })\n        self.action_out = nn.ModuleDict({\n            k: nn.Linear(hidden_dim, a_dim)\n            for k, (_, a_dim) in embodiment_specs.items()\n        })\n\n    def encode(self, emb_id: str, state: torch.Tensor, noisy_action: torch.Tensor):\n        return self.state_in[emb_id](state), self.action_in[emb_id](noisy_action)\n\n    def decode(self, emb_id: str, h_action: torch.Tensor) -> torch.Tensor:\n        return self.action_out[emb_id](h_action)\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **坐标系与旋转表示地狱：** OXE 数据集混杂了右手系/左手系、基座坐标系/相机坐标系/末端坐标系，以及欧拉角（存在万向节死锁与 $\\pm\\pi$ 跳变不连续）、轴角和 6D 连续旋转。直接在未审计的原始 OXE 坐标系上训练会造成严重的梯度抵消；务必将所有姿态旋转统一转换为连续的 **6D 旋转表示**或四元数（统一规范半球符号），并为每个数据集严格登记坐标系定义。\n- **缺失相机补零会破坏视觉注意力：** 用纯黑零矩阵填充缺失的腕部相机，会教会视觉编码器去关注恒定的黑块。应当像 Octo 一样，从序列中彻底丢弃缺失相机的 token（或传入显式的可学习模态掩码）。\n- **静止帧主导陷阱：** 遥操作录制的轨迹往往在片段开头、停顿处和任务结尾包含 20–40% 的静止帧。必须在数据加载阶段过滤或限制连续近零动作帧（`||a_t|| < eps`），否则模型上线后会学会无限期“卡壳发呆”。\n- **语言标注泄漏 / 走捷径：** 许多机器人数据集每个任务只反复使用 5–10 条死板句式。必须混入网页 VQA / 图像描述数据联合训练（或用 LLM 改写任务指令），这样 VLA 才能真正理解新颖措辞，而非死记硬背模板前缀。\n- **微调时的训练/评测统计量失配：** 将跨本体检查点微调到一台全新机器人上时，必须在新机器人的数据集上重新计算动作归一化分位数——绝不要复用其他本体的分位数。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型范围 | 默认值 | 备注 |\n|---|---|---|---|\n| 数据集温度 `alpha` | `0.25–0.5` | `0.4` | 防止 1–2 个超大数据集垄断整个 batch |\n| 网页 VQA / 文本协同训练比例 | 占 batch 的 `10%–30%` | `20%` | 保持 VLM 的指令遵循与开放词汇定位能力 |\n| 人类视频潜在动作配比 | `20%–50%`（金字塔底层） | `30%` | 需要预先训练好的 VQ 逆动力学伪动作模型 |\n| 静止帧过滤阈值 | 范数 `1e-4` 至 `1e-3` | `5e-4` | 在切分动作块前剔除停滞的遥操作帧 |\n| 图像数据增强 | 颜色抖动 + 轻度随机裁剪 | 轻度裁剪（`0.9–1.0`） | **绝不要**在未同步镜像翻转左右动作和文本提示的情况下使用水平翻转！ |\n\n## 100 步冒烟测试\n\n1. **坐标系与符号审计（第 0 步）：** 对每个数据集随机可视化 5 条轨迹，将相机画面与叠加的动作箭头（`+x`、`+y`、`+z`、夹爪开合）一起画出来。在启动 GPU 训练*之前*揪出反向坐标轴或欧拉角跳变 bug。\n2. **逐本体损失均衡检查（第 1–100 步）：** **按本体 ID 分别**记录动作损失（同时区分金字塔层级：真机 vs 仿真 vs 人类潜在动作）。确认没有任何单一本体占据超过 40% 的总梯度范数，且所有本体的损失在 100 步内均单调下降。\n3. **翻转不变性陷阱检查：** 断言你的数据增强管线明确禁用了 `RandomHorizontalFlip`（除非配套实现了经过验证的运动学与语言指令镜像翻转）。\n\n## 何时不应使用\n\n- **单机型、固定工位且域内演示充足（>5,000 条干净轨迹）的工业自动化场景：** 直接从强大的 VLM 或视觉编码器微调专用单本体策略，既省去了跨本体适配器开销，又避免了负迁移风险。\n- **纯盲走本体感知运动控制（四足/双足行走）：** 在高速 GPU 物理仿真器（Isaac Lab / MuJoCo MJX）中配合域随机化做强化学习（RL），效果远胜基于离线视频的跨本体预训练。\n"
+}

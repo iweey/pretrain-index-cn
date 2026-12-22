@@ -1,0 +1,25 @@
+{
+  "source_sha": "dddfc24d04b23c39",
+  "name": "Engram 条件记忆与哈希 N-Gram 查表",
+  "summary": "通过将归一化后的局部 N-gram（bigram/trigram）哈希到庞大的片外/分片嵌入表中并经由上下文感知门控融合进残差流，为大模型新增一条与 MoE 互补的 O(1) 可扩展参数查表轴，从而解放浅层网络使其无需死记硬背，全面提升事实回忆与推理能力。",
+  "ai_guide": {
+    "tldr": "MoE 靠“按需选专家计算”扩展模型容量，而 DeepSeek 提出的 Engram 则开辟了第二条稀疏扩展路径——给模型配一本 O(1) 极速查词典（哈希 N-gram 记忆表），把死记硬背常见词组、人名地名的活交给查表，让神经网络省出精力专注深度推理！",
+    "pain_point": "普通 Transformer 没有查表原语，哪怕遇到“中华人民共和国”或常见编程短语，浅层注意力和 FFN 也得反复耗费大量算力和层数去“拼凑回忆”。Engram 就像给参加开卷考试的学生配了一本按词组首尾直接秒查的百科速查手册：看到常见固定搭配时，根据当前语境开关（上下文门控）一键调取记忆；而且因为查表索引只取决于输入文本 ID，压根不依赖中间计算，几百 GB 的大词典甚至可以直接放进便宜的 CPU 内存里异步预取，完全不卡 GPU！",
+    "when_to_care": "当你设计新一代稀疏大模型架构（例如结合 MoE，按约 20%–25% Engram + 75%–80% MoE 的 U 型缩放法则分配稀疏参数），希望在不增加激活 FLOPs 的前提下大幅提升知识容量、长文检索和推理分时。"
+  },
+  "observations": [
+    {
+      "source_label": "Conditional Memory via Scalable Lookup: Engram (DeepSeek-AI, ACL 2026)",
+      "metric": "下游基准评测与大海捞针（downstream_benchmarks_and_niah）",
+      "delta": "在严格等参数、等 FLOPs 的条件下，Engram-27B 在 MMLU（+3.4）、CMMLU（+4.0）、BBH（+5.0）、ARC-Challenge（+3.7）、HumanEval（+3.0）、MATH（+2.4）以及 Multi-Query NIAH（84.2 -> 97.0）上全面击败 MoE-27B",
+      "notes": "发现了支配 MoE 专家与 Engram 记忆表最优参数配比的 U 型稀疏分配缩放定律；确定性寻址使其支持主机 DRAM / NVMe 异步预取。"
+    },
+    {
+      "source_label": "modded-nanogpt speedrun (哈希 Bigram + Trigram 表)",
+      "metric": "达到 3.28 验证集损失的挂钟耗时（wall_clock_to_3.28_val_loss）",
+      "delta": "结合符号技巧与稀疏逐行嵌入更新的哈希 bigram + trigram 表（124M 激活参 + 65B 哈希表，84.6M 行分片于 8xH100），将 FineWeb 3.28 竞速压低至 40 秒以内",
+      "notes": "在极小竞速规模与 27B 前沿规模两个极端上均独立验证了大规模哈希 n-gram 记忆的有效性。"
+    }
+  ],
+  "body": "## 机制\n\n标准 Transformer 缺乏 `O(1)` 查表原语，迫使浅层注意力与 FFN 层消耗大量深度和 FLOPs 来死记硬背静态局部短语、习语和命名实体。**Engram** 在 MoE 的“条件计算（conditional computation）”之外引入了互补的**条件记忆（conditional memory）**：\n1. **分词归一化与多头 N-Gram 哈希**：对表面变体（空白字符/大小写）进行规范化处理，再将局部 `2-gram` / `3-gram` token 后缀 `(x_{t-1}, x_t)` 与 `(x_{t-2}, x_{t-1}, x_t)` 通过 `K` 个独立的素数取模哈希头映射到庞大的稀疏嵌入表中。\n2. **上下文感知门控（Context-Aware Gating）**：将查出的静态向量 `e_t` 拼接后，通过 `alpha_t = sigmoid(RMSNorm(h_t) · RMSNorm(W_K e_t) / sqrt(d))` 与实时上下文隐藏状态 `h_t` 进行门控融合，再经过一个轻量级深度可分离短卷积（depthwise short conv）后加回残差流。\n3. **确定性预取（Deterministic Prefetching）**：因为查表索引*仅*取决于输入 token ID（绝不依赖中间隐藏状态！），高达数百 GB 的记忆表可以直接存放在主机 CPU DRAM 中，并在前几层网络运行时通过 PCIe 异步提前预取。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass HashedNGramMemory(nn.Module):\n    def __init__(self, table_size: int, mem_dim: int, d_model: int, prime: int = 1315423911):\n        super().__init__()\n        self.table_size, self.prime = table_size, prime\n        self.table = nn.Embedding(table_size, mem_dim)\n        nn.init.zeros_(self.table.weight)\n        self.w_k = nn.Linear(mem_dim, d_model, bias=False)\n        self.w_v = nn.Linear(mem_dim, d_model, bias=False)\n        self.norm_h = nn.RMSNorm(d_model)\n        self.norm_k = nn.RMSNorm(d_model)\n\n    def forward(self, token_ids: torch.Tensor, h: torch.Tensor) -> torch.Tensor:\n        prev_ids = torch.nn.functional.pad(token_ids[:, :-1], (1, 0), value=0)\n        idx = ((prev_ids * self.prime) ^ token_ids).remainder(self.table_size)\n        e = self.table(idx)\n        gate = torch.sigmoid((self.norm_h(h) * self.norm_k(self.w_k(e))).sum(dim=-1, keepdim=True) / (h.size(-1) ** 0.5))\n        return h + gate * self.w_v(e)\n```\n\n## 超参数旋钮与安全默认值\n\n- **稀疏分配（U 型缩放定律）**：将总稀疏参数预算的约 **20%–25%** 分配给 Engram 记忆表，**75%–80%** 分配给 MoE 专家；过度向记忆表倾斜会饿死动态推理容量。\n- **注入层位**：将 Engram 注入到少数**浅层至中层**位置（例如 DeepSeek 27B 配置中的第 2 层和第 15 层）——只放在第 0 层缺乏用于门控的上下文信息，而每层都放又会浪费查表带宽。\n- **稀疏优化器更新**：仅更新当前 batch 实际触及到的行（`sparse` Adam 或按行分片且 `wd = 0` 的嵌入优化器），使优化器单步耗时维持在 `O(B*S)` 而非 `O(table_size)`。\n\n## 100 步冒烟测试\n\n- 验证对 `table` 或 `w_v` 的**零初始化**，使第 0 步 loss 与基线完全一致；在 1M-token 样本上确认哈希索引的冲突偏斜度较低；并核实优化器单步耗时不随总表行数增长（可立刻抓出稠密 AdamW 意外扫描 1 亿个未触及行的 bug！）。\n\n## 权衡、失效模式与规模表现\n\n- 在保持激活 FLOPs 几乎不变的同时大幅推高了磁盘/DRAM 上的总参数量；训练期间需要模型并行嵌入分片（`All-to-All` 查表），推理部署时需要异步主机 DRAM 预取。\n- 由于 `modded-nanogpt` 已经证明超大哈希表能在短期验证集 loss 基准上削减惊人耗时，因此务必在困惑度之外同步评测**推理与泛化基准**，确认查表并非仅仅在过拟合 n-gram 统计规律。"
+}

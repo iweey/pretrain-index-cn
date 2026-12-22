@@ -1,0 +1,25 @@
+{
+  "source_sha": "f91da93da68a8ab9",
+  "name": "通过检查点回滚与确定性数据批次跳过实现尖峰恢复",
+  "summary": "前沿大规模训练的标准运维应急规程：当训练中途突发不可恢复的 Loss Spike 时，向前回滚 100-500 步至上一个健康检查点，并让确定性数据加载器直接快进跳过引发事故的 200-500 个批次——在不中断数百万美元训练任务的前提下化解有毒的“权重状态 × 数据批次”共振碰撞。",
+  "ai_guide": {
+    "tldr": "大模型训练中途突然炸出救不回来的 Loss 尖峰时，读档退回几百步前的健康存档，然后让数据读取器跳过出事的那几百个批次接着训，保住整场昂贵训练。",
+    "pain_point": "在几百 B 规模、跑上几周的超大规模预训练中，偶尔会撞上一种极其离奇的“巧合”：模型此刻的权重状态刚好和某个怪异批次（比如满屏乱码或重复文本）产生了恶性共振，导致梯度炸穿、Adam 状态被永久毒化。有趣的是，Google 在 PaLM 540B 上发现单独重跑那批数据并不会出事，出事的是“特定权重 × 特定批次”的瞬间碰撞。回滚 + 跳批就像打游戏读档绕开那个触发卡死 Bug 的草丛，只舍弃不到 0.1% 的数据，却能救回价值数百万美元的训练进度。",
+    "when_to_care": "虽然现代 QK-Norm、Z-Loss、beta2=0.95 等技术已经大幅消灭了大多数尖峰，但在大中规模（特别是多机多周）训练启动前，依然必须把“滚动保留最近 3–5 个检查点 + 命令行指定 `--skip-data-steps`”作为安全带提前演练好，绝不要等半夜三点千卡告警时再现写代码。"
+  },
+  "observations": [
+    {
+      "source_label": "PaLM: Scaling Language Modeling with Pathways (Chowdhery et al., Google)",
+      "metric": "spike_recovery_success",
+      "delta": "在 540B 模型上通过回滚约 100 步并跳过约 200-500 个数据批次，成功从约 20 次重大 Loss Spike 中恢复；引人注目的是，单独重新评测被跳过的那批数据时并未复现尖峰——证明尖峰源于罕见的“权重状态 × 批次”交互",
+      "notes": "成为横跨 OPT-175B、Bloom、Llama 3 及各大前沿集群的经典应急操作手册。"
+    },
+    {
+      "source_label": "OPT-175B Logbook (Zhang et al., Meta)",
+      "metric": "manual_interventions",
+      "delta": "在前所未有的公开训练日志中记录了数十次实时重启、降学习率、调整 Adam beta/epsilon 以及跳批操作",
+      "notes": "表明如果不修复底层根本原因（如 FP16 下溢、缺少 QK-Norm 或学习率过高），反复回滚只能治标不能治本。"
+    }
+  ],
+  "body": "## 机制\n\n即便是稳定性配置完善的 `100B+` 规模训练，偶尔也会撞上当前模型权重轨迹与某个怪异微批次（例如连续 8K 个非 ASCII 词元、损坏的 base64 转储或极端复读内容）之间的罕见灾难性共振。一旦大尖峰将巨量梯度注入 Adam 的 `m_t` 和 `v_t`，硬着头皮继续训练往往会让模型陷入永久性退化（即“不可逆尖峰”）。\n\n**回滚 + 跳批操作规程：**\n1. 检测到不可逆尖峰（Loss 跳升超过 EMA 基线 `> 0.5–1.0` nats 且在 `~20–50` 步内无法回落，或跨 rank 传播出 NaN）。\n2. 首先检查 All-Reduce 前的各 rank 范数（参见 `silent-data-corruption-and-straggler-mitigation`），排除坏卡 GPU 故障！\n3. 恢复至最近一个干净的检查点 `T_safe`（通常在事故前 `100–500` 步，通过 `async-checkpointing-and-elastic-recovery` 低成本保存）。\n4. 将确定性数据加载器索引直接快进越过出事步数窗口（`skip_steps ≈ 200–500`），然后干净利落地恢复训练！\n\n## 极简从零实现伪代码\n\n```python\n# Deterministic dataloader resume with explicit bad-window skip offset\ndef resolve_resume_step(ckpt_step: int, skip_batches: int = 0) -> int:\n    # Model weights & LR schedule resume at ckpt_step; dataloader skips ahead by skip_batches\n    return ckpt_step + skip_batches\n```\n\n## 超参数旋钮与安全默认值\n\n- **检查点环形保留缓冲区：** 始终保留最近 `3–5` 个滚动检查点（每 `200–500` 步保存一次），而不要原地覆盖单一的 `latest`；这样哪怕尖峰在你察觉前 300 步就已开始悄悄毒化权重，你手里依然握着一份未受污染的尖峰前存档！\n- **跳过批次数：** 在总计 `500,000+` 步中跳过 `~200–500` 个批次，丢弃的 token 不到 `< 0.1%`（对最终质量毫无可测影响），却能干净利落地绕开有毒的轨迹共振。\n\n## 100 步冒烟测试\n\n- 在启动任何跨周训练任务之前，先在 100 步测试作业上实际演练一遍 `--resume-from ckpt_50 --skip-data-steps 10`——你绝对不想在凌晨三点烧着 1,024 张 GPU 的时候现场调试检查点跳批代码！\n\n## 权衡、失效模式与规模行为\n\n- **应急创可贴，而非根治良方：** 2024–2026 年的现代稳定架构（`qk-norm`、`z-loss`、`adam-beta2-095-eps-tuning`、`adaptive-grad-clipping-zclip`、`qk-clip-muonclip`）已经消除了当年困扰 2022 年 PaLM/OPT 训练的绝大多数尖峰（DeepSeek-V3 和 Kimi K2 均报告在 `14.8T–15.5T` token 训练中实现**零**不可恢复 Loss Spike！）。尽管如此，仍务必将回滚+跳批机制作为运维安全带接入集群调度器。\n"
+}

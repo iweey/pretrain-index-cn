@@ -1,0 +1,25 @@
+{
+  "source_sha": "db63fb3c01da4109",
+  "name": "滑动窗口注意力（SWA）与交错局部-全局注意力（5:1 / 1:1）",
+  "summary": "将大多数 Transformer 层限制在固定大小的局部滑动注意力窗口 W 内（如 512–4096 Token，O(1) KV Cache），同时周期性穿插全上下文全局注意力层（如 Gemma 3 的 5:1、Gemma 2 的 1:1），以极小的质量损失大幅削减 KV Cache 与长上下文训练 FLOPs。",
+  "ai_guide": {
+    "tldr": "不用每层都傻傻通读整本百万字长书，而是大部分层只瞄眼前 1024 字（滑动窗口），每隔 5 层才派一层做一次全局通览，把 128K 显存占用狠砍 83% 且几乎不掉点。",
+    "pain_point": "如果所有层都只用滑动窗口（像早期 Mistral 7B），虽然省显存，但远处的精确信息在层层接力传递中会越传越糊，长文本“大海捞针”很容易失败；反之每层全注意力又太吃显存和算力。Gemma 3 的 5:1 交错设计就像“5 层近视快读 + 1 层望远镜全局检索”，同时局部层用紧凑 RoPE 基频 10K、全局层用超宽 RoPE 基频 1M，兼顾了极速吞吐与超长精准检索。",
+    "when_to_care": "这是 128K+ 长上下文预训练中性价比最高、工程风险最低（原生支持 FlashAttention `window_size`，无需手写复杂稀疏核）的架构方案之一，强烈建议优先考虑 3:1 到 5:1 的局部-全局 SWA + GQA 组合。"
+  },
+  "observations": [
+    {
+      "source_label": "Longformer (Beltagy et al.) & Mistral 7B (Jiang et al.)",
+      "metric": "long_context_retrieval_vs_throughput",
+      "delta": "纯 SWA（每层窗口均为 W=4096）将 16K 速度翻倍并封顶了 KV Cache，但后续 Mistral 版本悄然放弃了纯 SWA，因为纯局部感受野会削弱精确的远距离大海捞针检索",
+      "notes": "重要教训：纯 SWA 在锐利的远距召回上很吃力；穿插显式的完整全局注意力层可彻底解决这一问题！"
+    },
+    {
+      "source_label": "Gemma 3 Technical Report (Google DeepMind — 5:1 Local:Global)",
+      "metric": "kv_cache_and_128k_perplexity",
+      "delta": "采用每 5 层局部 SWA（W=1024，RoPE base 10K）配 1 层全局全注意力（RoPE base 1M），相较 Gemma 2 的 1:1 比例将 128K KV Cache 开销削减约 5 倍，且困惑度几乎零回退",
+      "notes": "在局部层（10K）与全局层（1M）分别使用不同的 RoPE base 是一个干净且高杠杆的设计细节！"
+    }
+  ],
+  "body": "## 核心机制\n\n纯滑动窗口注意力（Sliding Window Attention, SWA）将每一层的感受野限制在 `[t - W, t]` 内，理论上跨越 `L` 层能将信息传播 `L × W` 个 Token——但实践中信息在多跳局部传递过程中会逐渐模糊弥散，损害精确的 64K–128K 复制与检索表现。\n\n**交错局部-全局注意力（Interleaved Local-Global Attention）**将廉价的局部 SWA 层与周期性的全上下文全局注意力层配对使用：\n- **Gemma 2（`1:1`）：** 1 层局部（`W = 4096`）与 1 层全局交替排列（约削减 `50%` KV Cache）。\n- **Gemma 3（`5:1`）：** 每 5 层局部（`W = 1024`，RoPE base `10K`）搭配 1 层全局（完整 `128K`，RoPE base `1M`）——将 128K 下的 KV Cache 削减**约 83%**，同时完整保留 128K 大海捞针检索能力！\n- **`modded-nanogpt` 竞速：** 直接在 FlashAttention-3 内采用长短滑动窗口模式，并结合渐进窗口预热（训练初期用小 `W` → 后期逐步放大 `W`）！\n\n## 极简净室伪代码\n\n```python\n# FlashAttention native sliding window (zero extra mask memory, true O(S * W) compute!)\n# from flash_attn import flash_attn_func\ndef local_or_global_attn(q, k, v, is_global: bool, window: int = 1024):\n    window_size = (-1, -1) if is_global else (window - 1, 0)\n    return flash_attn_func(q, k, v, causal=True, window_size=window_size)\n```\n\n## 超参数旋钮与安全默认值\n\n- **甜点配比：** `3:1` 到 `5:1` 的局部:全局层比例，配合 `W = 1024` 或 `4096`（Gemma 3 消融了 `1:1`、`3:1`、`5:1`、`7:1`，发现 `5:1` 搭配 `W = 1024` 正好落在帕累托拐点！）。\n- **双 RoPE 基频（Gemma 3 细节）：** 在 SWA 局部层保持紧凑的局部 RoPE `base = 10,000`（局部位置分辨率更锐利），在全局层采用宽基频 `base = 1,000,000`（或者 `nope-and-hybrid-irope`！）。\n- **务必使用 FlashAttention 原生 `window_size` 或 `flex_attention`：** 切勿物化带状的 `[S, S]` 布尔掩码张量，那样会彻底摧毁 `O(S * W)` 的加速收益。\n\n## 100 步冒烟测试\n\n- 验证在 `S = 32K` 时单步耗时相比全全局注意力大幅下降（证明 FlashAttention 确实跳过了窗口外的计算瓦片！），并确认 `128K` 合成检索探针依然能够经由全局层顺利通过。\n\n## 权衡、失效模式与尺度表现\n\n- 实现与推理部署都比 `native-sparse-attention-nsa` 或 `hybrid-ssm-transformer-interleaving` 简单得多，使 `3:1`–`5:1` 局部-全局 SWA + GQA 成为 128K+ 预训练中投资回报率最高、工程爆炸半径最低的配方之一。"
+}

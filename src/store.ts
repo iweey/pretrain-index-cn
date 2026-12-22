@@ -1,3 +1,4 @@
+import type { AiGuide, Lang } from "./i18n.ts";
 import type {
   LabDocFrontmatter,
   LabFrontmatter,
@@ -10,9 +11,11 @@ import type {
 export interface TechniqueCard {
   id: string;
   name: string;
+  name_en?: string;
   category: string;
   era: number;
   summary: string;
+  ai_guide?: AiGuide;
   evidence_tier: string;
   scaling_verdict: string;
   blast_radius: string;
@@ -40,12 +43,16 @@ export interface SearchParams {
   sort?: "relevance" | "newest" | "oldest" | "tier" | "name";
   limit?: number;
   offset?: number;
+  lang?: Lang;
 }
 
 export interface CatalogStore {
   searchTechniques(params: SearchParams): { total: number; items: TechniqueCard[] };
-  getTechnique(id: string): Record<string, unknown> | null;
-  checkStack(ids: string[]): {
+  getTechnique(id: string, lang?: Lang): Record<string, unknown> | null;
+  checkStack(
+    ids: string[],
+    lang?: Lang,
+  ): {
     checked_ids: string[];
     unknown_ids: string[];
     conflicts: Array<{ a: string; b: string; direction: string }>;
@@ -57,20 +64,30 @@ export interface CatalogStore {
   diagnoseSymptom(
     symptom: string,
     scale?: string,
+    lang?: Lang,
   ): {
     symptom: string;
     scale: string;
     interventions: TechniqueCard[];
     playbooks: PlaybookFrontmatter[];
   };
-  listRecipes(): RecipeFrontmatter[];
-  getRecipe(id: string): Record<string, unknown> | null;
-  diffRecipes(aId: string, bId: string): Record<string, unknown> | null;
-  listPlaybooks(): Array<PlaybookFrontmatter & { body: string }>;
-  getPlaybook(id: string): (PlaybookFrontmatter & { body: string }) | null;
-  listOpenProblems(): Array<OpenProblemFrontmatter & { body: string }>;
-  listLabs(params?: { q?: string; accelerator?: string; openness?: string }): Array<LabFrontmatter & { rel_path: string; doc_count: number }>;
-  getLab(id: string): (LabFrontmatter & { rel_path: string; body: string; documents: Array<LabDocFrontmatter & { rel_path: string; body: string }> }) | null;
+  listRecipes(lang?: Lang): Array<RecipeFrontmatter & { name_en?: string; ai_guide?: AiGuide }>;
+  getRecipe(id: string, lang?: Lang): Record<string, unknown> | null;
+  diffRecipes(aId: string, bId: string, lang?: Lang): Record<string, unknown> | null;
+  listPlaybooks(lang?: Lang): Array<PlaybookFrontmatter & { body: string; name_en?: string; ai_guide?: AiGuide }>;
+  getPlaybook(id: string, lang?: Lang): (PlaybookFrontmatter & { body: string; name_en?: string; ai_guide?: AiGuide }) | null;
+  listOpenProblems(lang?: Lang): Array<OpenProblemFrontmatter & { body: string; name_en?: string; ai_guide?: AiGuide }>;
+  listLabs(params?: { q?: string; accelerator?: string; openness?: string; lang?: Lang }): Array<LabFrontmatter & { rel_path: string; doc_count: number; name_en?: string; ai_guide?: AiGuide }>;
+  getLab(
+    id: string,
+    lang?: Lang,
+  ): (LabFrontmatter & {
+    rel_path: string;
+    body: string;
+    name_en?: string;
+    ai_guide?: AiGuide;
+    documents: Array<LabDocFrontmatter & { rel_path: string; body: string; title_en?: string; ai_guide?: AiGuide }>;
+  }) | null;
   listSources(q?: string): Array<Record<string, unknown>>;
 }
 
@@ -80,5 +97,6 @@ export interface StaticAssetProvider {
   getManifestJson(): string | null;
   getIndexJsonl(): string | null;
   getGraphJson(): string | null;
+  getGlossaryJson(): string | null;
   getWebAsset(filename: string): { content: string | Uint8Array; contentType: string } | null;
 }

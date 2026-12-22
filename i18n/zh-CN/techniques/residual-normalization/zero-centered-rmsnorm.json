@@ -1,0 +1,25 @@
+{
+  "source_sha": "8b80db81db032b21",
+  "name": "零中心化 (1 + w) RMSNorm 参数化（Zero-Centered RMSNorm）",
+  "summary": "将 RMSNorm 的可学习仿射增益参数化为 (1.0 + w) 且将 w 初始化为 0.0（而非初始化为 1.0 的 w），使得无论有意还是无意施加的零中心权重衰减都会将有效缩放因子拉向恒等值 1.0，而非将子层输出压扁归零。",
+  "ai_guide": {
+    "tldr": "把 RMSNorm 里的缩放参数 `w` 改成 `1 + w` 并从 `0` 开始学——哪怕工程代码里不小心把归一化参数漏进了权重衰减，也只会把它往“不变（1.0）”拉，而不会把整层输出衰减成“归零（0.0）”。",
+    "pain_point": "所有预训练手册都会强调“千万别给 RMSNorm 权重加 weight decay”，但在大型代码库反复重构后，改个名字（比如 `post_attn_norm.w` 或 `qk_norm.scale`）很容易漏过 `if \"norm\" not in name` 这种脆弱的正则过滤。一旦传统 `w=1` 的 RMSNorm 吃到权重衰减，`w` 就会被慢慢压向 0，悄悄把整个子层“闷死”。Gemma 的 `(1 + w)` 写法就像把恒温器的旋钮刻度中心改成“偏差 0 度（默认 1.0 倍）”——就算衰减机制把偏差往 0 拉，实际输出依然稳稳保持 1.0 倍，还顺带避开了 BF16 在 1.0 附近的粗糙精度坑。",
+    "when_to_care": "在新建任何使用 RMSNorm（尤其是大量叠用 Sandwich/Peri-LN 与 QK-Norm）的大模型代码库时，这都是零成本、高容错的最佳防呆实践；唯一要注意的是导出权重给第三方推理框架（vLLM / HF）时必须确认 `+1.0` 偏移有没有正确折叠或配置。"
+  },
+  "observations": [
+    {
+      "source_label": "google/gemma_pytorch official implementation",
+      "metric": "production_adoption",
+      "delta": "在 Gemma 1 / 2 / 3 全系列模型（2B 至 27B+，BF16）中将 RMSNorm 实现为 x * (1.0 + weight.float()) 并零初始化权重，彻底消除了标准权重衰减下发生静默归一化坍缩的风险",
+      "notes": "同时在 Gemma 参考归一化模块内部严格以 FP32 执行 RMS 计算与仿射乘法。"
+    },
+    {
+      "source_label": "Unsloth Gemma 3 Run & Fine-Tune Engineering Notes",
+      "metric": "checkpoint_portability_gotcha",
+      "delta": "记录了在 Gemma 3（1B–27B）迁移中，如果朴素权重加载器或转换器漏掉 +1.0 单位偏移，会立刻彻底破坏微调与推理 loss",
+      "notes": "在自定义算子与 HuggingFace/vLLM 实现之间互转时的关键兼容性隐患。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准 `RMSNorm` 计算 `rmsnorm(x) * w`，并将 `w` 初始化为 `1.0`。每一份训练手册都会警告你要把 `w` 从解耦权重衰减中豁免——但在真实代码库中，只要重构一下参数命名（如 `post_attn_norm.w`、`qk_norm.scale`、`q_norm.weight`），就极易溜过像 `if \"norm\" not in name` 这样脆弱的正则过滤规则。一旦权重衰减静默命中标准 RMSNorm 增益，它就会持续把 `w -> 0.0` 拉低，压扁子层输出幅值并拖垮深层学习！\n\nGoogle 的 Gemma 系列引入了一个极其干净的修复方案：**零中心化 `(1.0 + w)` RMSNorm**，将 `w` 初始化为 `0.0`。如此一来，即便权重衰减*确实*作用到了 `w` 上，它也只是温柔地把有效增益正则化向**恒等值 `1.0`**，而绝不会拉向零！\n\n## 机制与干净架构实现\n\n将仿射增益乘法 `y = norm(x) * w`（初始 `1.0`）替换为：\n\n`y = norm(x) * (1.0 + w)`（初始 `0.0`）\n\n务必在转回 `x.dtype`（BF16）之前，在 **FP32** 中同时完成 RMS 归约和 `(1.0 + w)` 乘法。如果直接在 BF16 下计算 `1.0 + w`，由于 BF16 仅有 7 位尾数（在 `1.0` 附近的分辨率粗达 `~0.0078`！），会丢失 `1.0` 附近的微小扰动；而将 `w` 以 `0.0` 为中心存储并在 FP32 下与 `1.0` 结合，恰好充分利用了 BF16 在零点附近极高的指数动态范围精度！\n\n```python\nimport torch\nimport torch.nn as nn\n\n\nclass ZeroCenteredRMSNorm(nn.Module):\n    \"\"\"Gemma-style (1 + w) RMSNorm with FP32 internal math.\"\"\"\n\n    def __init__(self, dim: int, eps: float = 1e-6):\n        super().__init__()\n        self.eps = eps\n        self.weight = nn.Parameter(torch.zeros(dim))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x_fp32 = x.float()\n        normed = x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)\n        out = normed * (1.0 + self.weight.float())\n        return out.type_as(x)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **严重隐患：Checkpoint 转换与算子互操作 Bug。** 如果你把用 `(1 + w)` RMSNorm 训练好的 checkpoint 直接加载到标准的 `rmsnorm(x) * w` 模块中（例如现成的 Triton 算子、Flash/Liger norm 或朴素 HF 转换脚本），有效增益会瞬间从 `~1.0` 暴跌至 `~0.0`，立刻摧毁困惑度与生成质量！务必在配置元数据中显式记录 `rms_norm_add_unit_offset: true`，并将 `+1.0` 校验写进权重转换单元测试。\n- **`1.0` 附近的 FP32 精度至关重要：** 绝不要直接在 BF16 中写 `x * (1.0 + self.weight)`——在 BF16 下 `(1.0 + 0.002)` 会直接舍入回 `1.0`！务必在乘法前先将 `(1.0 + self.weight.float())` 提升到 FP32。\n- **微小归一化的额外精度红利：** 除了对权重衰减免疫外，将 `w` 以 `0` 为中心使得 AdamW 第 0 步在所有 `d` 维上的参数幅值均为 `0.0`，与残差输出和词嵌入的零中心几何形态保持一致。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 取值范围 / 说明 | 作用效果 |\n| --- | --- | --- | --- |\n| `weight_init` | `zeros` | 严格 `0.0` | 第 0 步实现恒等尺度 `1.0` |\n| `eps` | `1e-6` | `1e-6 – 1e-5` | 数值稳定性保护项 |\n| `compute_dtype` | `fp32` | 通过 `.type_as(x)` 转回原精度 | 避免 BF16 在 `1.0` 附近的舍入丢失 |\n| `weight_decay` | `0.0`（首选）或默认配置 | 即便误开衰减也安全 | 拉向 `1.0`，绝不会拉向 `0.0` |\n\n## 100 步冒烟测试\n\n1. 在第 0 步验证 FP32 下 `ZeroCenteredRMSNorm(x)` 与标准 `w=1` RMSNorm 的最大绝对误差在 `1e-6` 以内。\n2. 临时对归一化参数开启 `weight_decay=0.1` 做压力测试：确认有效缩放均值 `(1 + w).mean()` 依然稳定在 `1.0` 附近（不会向 `0.0` 坍缩）。\n3. 对你的 checkpoint 导出器与推理加载器做往返测试（round-trip test）：断言导出前后模型 logits 完全一致（第一时间捕获漏掉 `+1.0` 偏移的 Bug！）。\n\n## 何时不要使用\n\n- **被锁定在硬编码标准 `rmsnorm(x) * w` 且无权重转换钩子的第三方推理运行时：** 你依然可以在*训练期*使用 `(1 + w)`，只需在导出为标准格式 checkpoint 时统一执行一次 `+1.0` 折叠——务必将该导出步骤自动化并加上单元测试！"
+}

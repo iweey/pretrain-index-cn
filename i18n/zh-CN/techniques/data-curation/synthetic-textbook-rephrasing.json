@@ -1,0 +1,43 @@
+{
+  "source_sha": "029f72075a83fc77",
+  "name": "合成网页改写与教科书生成（WRAP / Nemotron-CC / Cosmopedia）",
+  "summary": "利用现有 LLM 将嘈杂或信息密集的真实网页文档改写为干净的维基百科体、问答对、教科书或分步推理格式，在锚定真实源文档避免纯合成模型坍缩的前提下，解锁 2x–3x 样本效率并大幅扩充高质量 Token 供给。",
+  "ai_guide": {
+    "tldr": "别让大模型凭空编造教材（容易越编越雷同导致模型坍缩），而是把真实网页塞给教师模型当“原材料”，让它去粗取精改写成维基百科、问答对和精讲讲义——相当于把普通网页洗炼成 2–3 倍高效的高纯度学霸笔记。",
+    "pain_point": "高质量人类网页早就快挖空了，但如果让大模型空手套白狼写教材，写几万篇就开始车轱辘话来回转（Model Collapse）。WRAP 和 Nemotron-CC 的精妙之处在于“有源改写”：每篇合成文章都绑定一篇独一无二的真实网页——对于杂乱的中低质网页，剥掉广告和乱排版救回里面的真知识；对于高质理工网页，一鱼多吃改写成 QA、分步推导和知识提炼，把有限的好数据效率翻倍放大。",
+    "when_to_care": "当你处于数据受限的万亿级预训练或退火冷却阶段、急需扩充高密度推理/问答语料供给，或打算一次性生成多万亿合成 Token 并摊销到多个学生模型（如 1B–400B 家族）训练中时，这是现代前沿预训练的标配大杀器。"
+  },
+  "observations": [
+    {
+      "source_label": "改写网络：WRAP（Maini 等，CMU，ACL 2024）",
+      "metric": "pretraining_speedup_and_zeroshot",
+      "delta": "将真实网页文本与 LLM 改写风格（维基百科、问答、简单/中等/困难层级）混合训练，使预训练速度提升约 3 倍，并将零样本 QA 准确率相比纯真实数据基线提高 >2%",
+      "notes": "核心机制：将合成改写锚定在多样化的真实网页文档上，避免了纯提示词无源合成生成中出现的词表/熵值坍缩。"
+    },
+    {
+      "source_label": "Cosmopedia（HuggingFaceTB，2024）",
+      "metric": "open_synthetic_textbook_scale",
+      "delta": "以网页主题和教学大纲（OpenStax、可汗学院、斯坦福课程）为种子，使用 Mixtral-8x7B-Instruct-v0.1 生成了约 25B Token（3,000 万+ 合成文件）的合成教科书、博客、故事和 WikiHow 指南",
+      "notes": "受 Phi-1.5《Textbooks Are All You Need》启发，开源了完整生成流水线与聚类配方。"
+    },
+    {
+      "source_label": "Nemotron-CC（Su 等，NVIDIA，ACL 2025）",
+      "metric": "long_horizon_token_supply_and_mmlu",
+      "delta": "在低质与高质 Common Crawl 分桶上生成约 1.9T Token 的多样化改写（维基体、QA、蒸馏、知识提取、多样 QA），在 15T Token 规模下显著提升了 MMLU、ARC 与 GSM8K 分数",
+      "notes": "证明即便是改写中等/低质量的嘈杂页面（剥除 HTML/SEO 噪声同时保留真实事实），也能抢救出数万亿可用的唯一 Token！"
+    },
+    {
+      "source_label": "桥结算力最优与数据最优预训练（Qin 等，2026）",
+      "metric": "token_effectiveness_eta",
+      "delta": "通过一个同时依赖模型规模、每参数 Token 比与衍生数据量的非常数 Token 有效性函数 eta，定量刻画了改写与重复的边际收益",
+      "notes": "完整 CD 缩放公式参见 synthetic-rewriting-and-token-effectiveness-scaling。"
+    },
+    {
+      "source_label": "合成数据的改写缩放定律（Roberts 等，2026）",
+      "metric": "compute_charged_optimal_rewrite_fraction",
+      "delta": "将改写生成 FLOPs 直接计入总算力成本后，最优改写比例从 3e18 FLOPs 时的 <10% 上升至 1e22 FLOPs 时的 32%；22B 模型实测损失落在预测值 1.1% 以内，且仅用改写器 1/10 训练算力便在多个网页领域击败了改写器本身",
+      "notes": "在数据受限场景下（至多 3B 规模），同尺寸自改写同样优于纯自然数据训练。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n完全无源的合成数据（比如直接提示“写一章物理教科书”）会迅速坍缩到单调重复的措辞和狭窄的话题覆盖（即“模型坍缩”，model collapse）。**有源网页改写（Grounded Web Rephrasing）**通过将每一次合成生成绑定到来自 Common Crawl / ArXiv / 代码库的一篇**唯一真实源文档**上，彻底解决了多样性难题：\n1. **低质文档抢救（维基百科/洁净改写）：** 剥除中低档网页中的广告、样板噪声与破损排版，同时完整保留所有真实事实内容。\n2. **高质文档扩增（多格式合成）：** 将顶级技术、数学与教育文档转化为多种教学视角——问答对（Q&A）、完整推理解析、精炼摘要与知识要点清单——将高信号唯一有效 Token 量放大 `2×–4×`！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\n# Prompt-template diversity router (prevents single-style synthetic monotony)\nSYNTH_STYLES = {\n    \"wiki_clean\": \"Rewrite the following passage into clear, neutral encyclopedic prose preserving all facts and numbers.\",\n    \"qa_extract\": \"Generate diverse factual and reasoning Q&A pairs strictly grounded in the passage below.\",\n    \"knowledge_distill\": \"Extract structured technical explanations and step-by-step derivations from the source below.\",\n}\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **始终与真实文本混合（主预训练期间真实:合成保持 `1:1` 到 `3:1`）：** 在 100% 合成散文上训练会收窄词汇多样性并损害分布外语言建模；把更高的合成比例（`30%–50%`）留给 `mid-training-annealing-cooldown` 退火阶段可获得最高投入产出比。\n- **对合成输出执行去重与长度过滤：** 教师 LLM 偶尔会陷入复读循环或吐出拒答套话（例如 `\"As an AI language model...\"`）；务必对每一个生成的分片运行精确前缀与重复度过滤。\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 随机抽检 50 条生成样本，排查拒答残留、源文中不存在的幻觉事实，并对比真实 FineWeb 的 n-gram 多样性；在声称“算力效率提升”时，务必确认已将教师模型的生成成本（FLOPs / GPU 小时）纳入总账核算。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- **隐藏的上游 FLOP 成本：** 用 70B FP8 教师模型生成 2T 合成 Token 需要消耗极为可观的推理 GPU 小时——当用于训练*多款*学生模型（或体量大得多的 400B–1T 学生模型）时摊销效益极佳，但对于一次性小模型实验，合成推理成本甚至可能超过训练本身！\n- **递归污染风险：** 绝不要将合成输出不加区分地重新抓取并喂回下一代教师模型的语料库；务必始终以新鲜的真实世界源文档作为生成锚点。\n"
+}

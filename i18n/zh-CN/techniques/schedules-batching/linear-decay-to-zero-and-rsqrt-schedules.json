@@ -1,0 +1,31 @@
+{
+  "source_sha": "07e09ac2e5cd3bf9",
+  "name": "线性衰减至零（D2Z）、`1-sqrt` 冷却与反平方根（rsqrt）调度（Linear Decay-to-Zero, 1-sqrt Cooldown & rsqrt Schedules）",
+  "summary": "涵盖三大主流非余弦学习率衰减家族：无周期限制的反平方根调度（rsqrt / Noam）、WSD 的 `1-sqrt` 冷却曲线（Hägele 等人 2024），以及直达零点的线性衰减（D2Z，Bergsma 等人 2025）——后者证明将学习率一路衰减到 0 而非 0.1 * peak_lr，在算力最优预算下可带来巨大的算力节省。",
+  "ai_guide": {
+    "tldr": "打破“余弦衰减必须停在 0.1 倍峰值学习率”的祖传习惯：直接一条直线降到 0（D2Z）或者用 WSD 搭配 1-sqrt 冷却降到 0，能把末期梯度噪声彻底榨干、显著省算力。",
+    "pain_point": "过去大家照抄 GPT-3 和 Chinchilla 的配方，把余弦衰减的终点设在峰值学习率的 10%，生怕降到 0 模型会“学死”。结果留着这 10% 的步长，就像狙击手开枪前手还在微抖，权重始终无法安稳落进谷底最深处。线性衰减到零（D2Z）直接把手稳稳停住；如果怕中途想延长训练被“写死终点”，则可以先用 WSD 恒定阶段或 rsqrt 慢慢降，想发模型时再分叉出来做一小段 `1-sqrt` 冷却直达 0。",
+    "when_to_care": "预算严格固定且追求极致单次 Loss 时，直接用线性 D2Z 取代传统余弦 10× 衰减；如果希望中途随时评估、延续训练或做多分支高质量数据退火，则首选 WSD + `1-sqrt` 冷却或 `rsqrt` 调度。"
+  },
+  "observations": [
+    {
+      "source_label": "直达零点：为何线性将学习率衰减至零对 LLM 最有效（Bergsma 等人，Cerebras，2025）",
+      "metric": "tokens_per_param_to_target_val_loss",
+      "delta": "线性衰减至零（D2Z）持续超越标准余弦 10× 衰减（降至 0.1 * peak_lr），在算力最优规模下达到更低损失目标所需的单参数 token 数最多减少 60%",
+      "notes": "将 AdamW 诠释为一种在早期降偏差（高 LR）与后期降方差（衰减至零）之间取得平衡的 EMA 过程。"
+    },
+    {
+      "source_label": "超越固定训练时长的缩放定律与算力最优训练（Hägele 等人，2024）",
+      "metric": "scaling_law_reuse_and_final_val_loss",
+      "delta": "恒定学习率后接短程 `1-sqrt` 冷却，在追平或超越固定周期余弦调度的同时，支持跨任意训练时长复用中间检查点",
+      "notes": "将恒定学习率与随机权重平均（SWA）结合，能进一步降低冷却阶段的开销。"
+    },
+    {
+      "source_label": "扩展视觉 Transformer（Scaling Vision Transformers，Zhai 等人，2021）",
+      "metric": "open_ended_training_and_cooldown",
+      "delta": "证明反平方根（rsqrt）衰减后接短程线性冷却至零，能够实现无限周期的预训练与灵活的分支检查点导出",
+      "notes": "现代 WSD 冷却工作流的经典先驱。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准的 `cosine-lr-schedule` 训练几乎千篇一律地设置 `min_lr = 0.1 * peak_lr`（即 10× 衰减），并在第 1 步之前就锁死了总步数 `T`。这种做法白白留下了**两大效率浪费**：\n1. 停在 `0.1 * peak_lr` 会在最终权重中残留可观的随机梯度噪声，阻碍了训练末尾的最优方差缩减（Bergsma 等人，2025）。\n2. 绑定固定的余弦曲线使得团队无法在训练中途延长周期或分叉出缩放定律实验。\n\n**线性衰减至零（Linear Decay-to-Zero, D2Z）**直击第一个痛点（用一条简单的直线把 `min_lr` 从 `0.1 * peak_lr` 一路降到 **`0.0`**！），而 **`1-sqrt` WSD 冷却**与**无周期限制的 `rsqrt`** 则同时解决了周期锁定和最优方差收敛两大问题。\n\n## 机制与净室架构\n\n经过 $W$ 步线性预热到达峰值学习率 $\\eta_{\\max}$ 后：\n\n- **线性 D2Z（固定周期 $T$）：** $\\eta(t) = \\eta_{\\max} \\cdot \\left(1 - \\frac{t - W}{T - W}\\right)$。\n- **WSD `1-sqrt` 冷却（在冷却时长 $D$ 的起点 $T_s = T - D$ 启动）：** $\\eta(t) = \\eta_{\\max} \\cdot \\left(1 - \\sqrt{\\frac{t - T_s}{D}}\\right)$ —— 在冷却初期下降更快，而在低学习率区间停留更久，从而平滑沉降到盆地最低点。\n- **反平方根（`rsqrt`，Zhai 等人 2021）+ 短程线性冷却：** $\\eta(t) = \\eta_{\\max} \\cdot \\frac{\\sqrt{W + s_0}}{\\sqrt{t + s_0}}$，随后在最终冷却阶段线性衰减 $\\to 0$。\n\n```python\nimport math\n\ndef get_lr(\n    step: int,\n    total_steps: int,\n    warmup_steps: int,\n    peak_lr: float,\n    mode: str = \"linear_d2z\",      # \"linear_d2z\" | \"wsd_1_minus_sqrt\" | \"rsqrt\"\n    cooldown_frac: float = 0.2,\n    rsqrt_timescale: int = 10000,\n) -> float:\n    if step < warmup_steps:\n        return peak_lr * (step + 1) / max(warmup_steps, 1)\n\n    if mode == \"linear_d2z\":\n        progress = min(1.0, (step - warmup_steps) / max(total_steps - warmup_steps, 1))\n        return peak_lr * (1.0 - progress)\n\n    cooldown_steps = max(1, int(total_steps * cooldown_frac))\n    decay_start = total_steps - cooldown_steps\n\n    if mode == \"wsd_1_minus_sqrt\":\n        if step < decay_start:\n            return peak_lr\n        u = min(1.0, (step - decay_start) / cooldown_steps)\n        return peak_lr * (1.0 - math.sqrt(u))\n\n    if mode == \"rsqrt\":\n        base = peak_lr * math.sqrt((warmup_steps + rsqrt_timescale) / (step + rsqrt_timescale))\n        if step < decay_start:\n            return base\n        # Linear tail cooldown to 0\n        u = min(1.0, (step - decay_start) / cooldown_steps)\n        return base * (1.0 - u)\n\n    raise ValueError(f\"Unknown schedule mode: {mode}\")\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **提前截断时零学习率会干扰*中期*检查点对比**：在激进的 D2Z 下，训练最后 10–15% 会产生断崖式的损失骤降；在 `50%` 进度处把 D2Z 与余弦调度做横向对比极具误导性，因为最终排名在最后归零阶段经常会发生反转（`2509.02046`）。\n- **后期切换数据配比的警告**：一旦学习率跌破约 `~0.05 * peak_lr`，模型几乎无法再吸收新的事实性领域知识。如果要执行引入高质量新数据的 `mid-training-annealing-cooldown`，必须在冷却*一开始*（学习率接近 `0` 之前）就切换领域配比。\n- **`lr -> 0` 时与权重衰减的耦合**：在解耦的 AdamW（`w <- w * (1 - lr * wd)`）中，将 `lr` 衰减至 `0` 会顺理成章地在训练末尾平滑关闭权重衰减——这正是理想行为！只需仔细核查自定义的 WD 钩子（hook），确保在 `lr = 0` 时不会独立于 `lr` 施加未经缩放的恒定 `wd`。\n- **持续预训练的重预热**：如果打算从 D2Z 检查点启动第二阶段持续预训练，务必施加一段简短的 LR 重预热（例如第二阶段步数的 `1–5%`）——或者更佳的做法是直接从冷却前的 `wsd_1_minus_sqrt` / `rsqrt` 主干检查点分叉出第二阶段！\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 典型范围 | 耦合 / 重调说明 |\n|---|---|---|---|\n| `min_lr` | `0.0`（精确为零！） | `0.0 – 0.01 * peak_lr` | D2Z 核心发现：从 `0.1x` 降至 `0.0` 可显著改善最终损失。 |\n| `cooldown_frac`（`WSD`） | `0.15 – 0.20` | `0.10 – 0.30` | 在较短的 WSD 冷却窗口内，`1-sqrt` 表现优于线性冷却（Hägele 等人 2024）。 |\n| `warmup_steps` | 全程的 `0.5% – 5%` | `200 – 4000` 步 | 若峰值 LR 逼近稳定性边缘，应拉长预热步数。 |\n| `peak_lr` | D2Z 下通常略*高于*余弦（`~1.1–1.3x`） | 通过代理扫描确定 | 因为线性衰减比余弦更早开始下降，峰值 LR 可以容忍适度上调。 |\n\n## 100 步冒烟测试\n\n1. 启动前画出 `[0, total_steps]` 区间内的 `get_lr(step)` 曲线：断言 `lr(0) > 0`、在 `warmup_steps` 准确达到 `peak_lr`、曲线**零突变断点**，且 `lr(total_steps) == 0.0`。\n2. 直接从 `optimizer.param_groups[0][\"lr\"]`（而不仅仅从配置公式）记录 `lr`，核实 PyTorch/调度器钩子没有跳过步数或意外把 `min_lr` 截断在非零值。\n3. 确认进入冷却期后，AdamW 的权重衰减幅度与 `lr` 成正比地缩小。\n\n## 何时不应使用\n\n- 如果你计划在未知的未来周期（`2x`、`4x`、`8x` tokens）评估或分叉中间检查点，**切勿**从第 1 步就锁定全程 `linear_d2z`——应选用 `wsd_1_minus_sqrt` 或 `rsqrt`，以保留一条健康的未冷却主干！\n- 在计划无缝衔接在线漂移数据流、且不打算重启冷却阶段的*持续*适应（continual adaptation）任务中，避免将 `min_lr` 降为 `0`。\n"
+}

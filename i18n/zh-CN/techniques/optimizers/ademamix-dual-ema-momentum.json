@@ -1,0 +1,25 @@
+{
+  "source_sha": "c90b23b177ce8f9d",
+  "name": "AdEMAMix（快慢双指数移动平均动量优化器）",
+  "summary": "在 AdamW 基础上将标准快速一阶矩 EMA（`beta1=0.9`）与由 `alpha` 加权的超慢长程 EMA（`beta3=0.9999`）混合，既能对近期梯度快速响应，又能保留数万步之前的梯度信号，实现高达约 2 倍的数据效率提升。",
+  "ai_guide": {
+    "tldr": "给 AdamW 同时装上“短期记忆”和“长期记忆”两个动量通道：快通道负责灵活转弯，慢通道负责记住几万步前的大方向，从而省下大量训练数据。",
+    "pain_point": "普通 AdamW 只有一个动量（`beta1=0.9`），大概 10 步以前的梯度就忘得差不多了；可如果硬把 `beta1` 调成 0.999，它又会变得像刹车失灵的重卡一样反应迟钝。AdEMAMix 就像开车同时看近处的车道线（快 EMA）和远处的导航大方向（慢 EMA），既能躲避眼前的坑洼，又不会在噪声里迷失长期目标。",
+    "when_to_care": "适合训练步数很长（数万到数十万步）、数据珍贵且显存尚有余量多放一份动量缓冲区的预训练任务；但如果你的集群已经显存见底，或者做多阶段 abrupt 数据切换且不愿重置慢动量，就要谨慎评估（并务必在完整学习率衰减后与精调 AdamW 做公平 A/B 对比）。"
+  },
+  "observations": [
+    {
+      "source_label": "The AdEMAMix Optimizer: Better, Faster, Older（Pagliardini, Ablin & Grangier, Apple, 2024）",
+      "metric": "data_efficiency_to_target_val_loss",
+      "delta": "使用 AdEMAMix 在 101B Token 上训练的 1.3B LLM 匹配了 AdamW 在 197B Token 上的表现（约 1.95 倍数据效率），而单步耗时开销 <3%",
+      "notes": "同时在整个训练过程中显著减缓了遗忘；需要为 `alpha` 和 `beta3` 设置预热调度，以避免早期步数不稳定。"
+    },
+    {
+      "source_label": "Fantastic Pretraining Optimizers and Where to Find Them（Wen et al., 2025）",
+      "metric": "fair_tuned_speedup_vs_adamw",
+      "delta": "一旦在完整冷却期（cooldown）下对 LR、beta 和 WD 进行同等强度的调优，标量/逐元素 Adam 变体相比重度调优的 AdamW 通常仅表现出较小（<1.1x）的加速",
+      "notes": "重要的审慎基准提醒：务必在完整学习率衰减之后，与同等调优且 beta2/eps 匹配的 AdamW 基线对比评估 AdEMAMix。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准 AdamW 使用**单一**指数移动平均（`beta1 = 0.9`）来汇总梯度历史，这实际上会遗忘超过约 `1 / (1 - beta1) = 10` 步之前的梯度。如果直接调高 `beta1`（例如调到 `0.999`），虽然能保留更早的信号，却会让优化器对近期曲率变化反应极其迟钝并引发不稳定。**AdEMAMix** 通过并行维护**两个**动量 EMA 干净利落地打破了这种单时间尺度权衡：一个快速 EMA（`beta1 = 0.9`）用于敏锐的局部转向，另一个极慢的 EMA（`beta3 = 0.9999`）用于在数万步的时间跨度上平均掉随机噪声。\n\n## 机制与净室架构\n\n对于第 $t$ 步的梯度 $g_t$：\n\n$$\nm_{1,t} = \\beta_1 m_{1,t-1} + (1 - \\beta_1) g_t\n$$\n\n$$\nm_{2,t} = \\beta_3 m_{2,t-1} + (1 - \\beta_3) g_t\n$$\n\n$$\nv_t = \\beta_2 v_{t-1} + (1 - \\beta_2) g_t^2\n$$\n\n$$\n\\theta_t = \\theta_{t-1} - \\eta_t \\left( \\frac{\\hat{m}_{1,t} + \\alpha_t m_{2,t}}{\\sqrt{\\hat{v}_t} + \\epsilon} + \\lambda \\theta_{t-1} \\right)\n$$\n\n关键在于 `m2` **不做偏差校正（bias correction）**——取而代之的是，通过同时调度 `alpha_t`（从 `0 -> alpha` 线性爬升）与 `beta3_t`（利用半衰期预热从 `beta1 -> beta3` 平滑过渡），防止早期随机方向的梯度占据主导或在第 1 步造成过冲。\n\n```python\nimport math\nimport torch\n\ndef ademamix_schedules(step: int, t_warmup: int, beta1: float, beta3_target: float, alpha_target: float):\n    if t_warmup <= 0 or step >= t_warmup:\n        return beta3_target, alpha_target\n    frac = step / t_warmup\n    alpha_t = frac * alpha_target\n    # Half-life linear interpolation in log space (smooth transition from beta1 to beta3)\n    hl_start = math.log(0.5) / math.log(beta1) - 1.0\n    hl_end = math.log(0.5) / math.log(beta3_target) - 1.0\n    hl_t = (1.0 - frac) * hl_start + frac * hl_end\n    beta3_t = 0.5 ** (1.0 / (hl_t + 1.0))\n    return beta3_t, alpha_t\n\n@torch.no_grad()\ndef ademamix_step(param, grad, m1, m2, v, step, lr, wd, beta1=0.9, beta2=0.999, beta3=0.9999, alpha=5.0, eps=1e-8, t_alpha_beta3=50000):\n    b3_t, a_t = ademamix_schedules(step, t_alpha_beta3, beta1, beta3, alpha)\n    m1.mul_(beta1).add_(grad, alpha=1.0 - beta1)\n    m2.mul_(b3_t).add_(grad, alpha=1.0 - b3_t)\n    v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)\n\n    bc1 = 1.0 - beta1 ** step\n    bc2 = 1.0 - beta2 ** step\n    denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)\n    numer = (m1 / bc1) + a_t * m2\n\n    if wd != 0.0:\n        param.mul_(1.0 - lr * wd)\n    param.addcdiv_(numer, denom, value=-lr)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **跳过 `t_alpha_beta3` 预热会导致早期不稳定：** 如果在第 1 步就直接启用 `alpha = 5..8` 和 `beta3 = 0.9999`，初始随机初始化阶段的梯度就会在数万步内持续污染动量。务必在 `t_alpha_beta3` 步内同步爬升 `alpha` 和 `beta3`（通常设为总步数 `T` 或其较大比例）。\n- **短程训练注意事项：** 在小规模短程任务（`< 10,000` 步）中，`beta3 = 0.9999` 的半衰期约为 `~6,931` 步——慢缓冲区几乎还没动起来！短程实验请改用较小的 `beta3`（`0.99 – 0.999`）。\n- **隐性显存账单（优化器状态 +33–50%）：** 以 FP32 存储 `m1`、`m2` 和 `v` 需要 `12 bytes/param`（AdamW 为 `8`）。在 HBM 吃紧的集群上，可将 `m2` 存为 BF16 或与 `quantized-optimizer-states-8bit` 结合使用。\n- **公平调优的审慎视角：** Wen 等人（2025，`2509.02046`）提醒，当对 `adamw-decoupled` 施加同等力度的调优（尤其是 `beta2`、`lr`、`wd`）并严格在**学习率衰减结束时**评估时，许多标量 AdamW 变体宣称的加速幅度会大幅收窄——在迁移大型集群之前，务必跑完带冷却阶段的 A/B 实验。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 常见范围 | 耦合与重调说明 |\n|---|---|---|---|\n| `alpha` | `5.0 – 8.0` | `2.0 – 10.0` | 数值越大越依赖慢速历史；梯度非平稳性越强时应按反比调小。 |\n| `beta3` | `0.9999`（`>50K` 步长程训练） | `0.99 – 0.9999` | 使半衰期 `ln(0.5)/ln(beta3)` 大致匹配总训练步数的 `5–20%`。 |\n| `t_alpha_beta3` | `T_total`（或 `50K – 100K`） | `0.1T – 1.0T` | 线性爬升可避免早期过冲。 |\n| `beta1`, `beta2`, `eps` | `0.9`, `0.95 – 0.999`, `1e-8` | 标准 AdamW 范围 | 先复用已调好的 AdamW LR/WD 作为起点，需要时略微向下扫描 LR。 |\n\n## 100 步冒烟测试\n\n1. 确认将 `alpha=0.0` 时能够精确复现 `torch.optim.AdamW` 的训练轨迹（FP32 下 `max_abs_diff < 1e-6`）。\n2. 在 `t_alpha_beta3 > 0` 条件下记录第 1–100 步的 `m2.norm() / m1.norm()`：该比值应从 `~0.1–1.0` 起步并平滑演化，全程零 NaN/Inf。\n3. 验证优化器显存占用符合预期（每个可训练参数多 `+1` 个缓冲区）。\n\n## 何时不要使用\n\n- 当你严格受限于**优化器 HBM 显存**、腾不出额外动量缓冲区时**不要**使用 AdEMAMix（优先选 `adamw-decoupled`、`adafactor-factored-moments` 或 `lion-sign-momentum`）。\n- 在存在剧烈领域切换的高度非平稳多阶段课程训练中应避免使用，除非你在阶段边界处衰减或重置 `m2`——过时的 `beta3=0.9999` 动量会与新分布产生对抗。"
+}

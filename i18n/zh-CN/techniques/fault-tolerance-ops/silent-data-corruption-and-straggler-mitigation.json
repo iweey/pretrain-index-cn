@@ -1,0 +1,25 @@
+{
+  "source_sha": "fe103dae7168be54",
+  "name": "静默数据损坏（SDC）检测与慢节点（Straggler）隔离",
+  "summary": "结合启动前裸机 GPU 金丝雀自检、轻量级运行时 GEMM/校验和验证以及自动化慢节点检测，在静默算错或过热降频的 GPU 毒化数万亿 Token 训练前将其精准隔离。",
+  "ai_guide": {
+    "tldr": "给集群里的每张 GPU 定期做“体检”和“跑步计时”，揪出悄悄算错数或偷偷掉链子的坏卡，防止一颗老鼠屎坏了一锅大模型。",
+    "pain_point": "显卡显存的 ECC 只能拦住显存里的单比特翻转，却管不了计算单元内部的“静默数据损坏（SDC）”——一张坏卡不报错也不宕机，只是默默吐出垃圾梯度，通过 All-Reduce 瞬间污染全集群权重，让你以为是模型结构或优化器炸了；而一张过热降频的“慢卡”则会让上万张好卡干等它。就像一万个人一起划龙舟，只要有一个人偷偷往反方向划或者划得慢半拍，整条船要么原地打转，要么全员被拖垮，事后还找不到是谁干的。",
+    "when_to_care": "在 256 卡及以上的中大规模集群训练中是生死攸关的标配；即便是租用云端裸金属的 8 卡单机，在开训前跑一遍 30 秒的确定性 GEMM 校验和与散热带宽体检也非常划算。"
+  },
+  "observations": [
+    {
+      "source_label": "The Llama 3 Herd of Models（Meta 基础设施复盘）",
+      "metric": "有效训练时间（effective_training_time）",
+      "delta": "尽管在 54 天内遭遇了 419 次意外中断（其中 58.7% 为 GPU/HBM 故障），仍凭借自动化诊断、静默损坏检测与快速隔离实现了 >90% 的有效训练时间",
+      "notes": "披露在 16K 张 GPU 上发生了 3 起 ECC 未能检测到的静默数据损坏事件，需要依靠确定性重放和校验和诊断才能定位隔离。"
+    },
+    {
+      "source_label": "MegaScale（字节跳动，NSDI 2024）",
+      "metric": "慢节点与故障恢复（straggler_and_fault_recovery）",
+      "delta": "通过步内 CUDA 事件追踪、网络 RDMA 遥测与启动前 NCCL/GEMM 压力测试，将慢节点诊断时间从数小时缩短至数分钟",
+      "notes": "表明单张性能退化的网卡或降频 GPU 就会拖垮全部 12,288 张 GPU 的集合通信吞吐。"
+    }
+  ],
+  "body": "## 机制\n\nECC 能够捕获单比特 HBM 翻转，但**无法捕获** Tensor Core ALU 流水线内部、SRAM 控制逻辑或受损互联上的静默计算错误（**静默数据损坏 — SDC**）。在 1,000–16,000 张 GPU 的集群上，只要有一张静默故障的 GPU 输出了垃圾激活值或梯度，它们就会立刻通过 All-Reduce 扩散到全集群，伪装成莫名其妙的“优化器不稳定”或突发 NaN 尖峰！同样，单张过热降频的 GPU 或不稳定的 InfiniBand 端口会充当**慢节点（straggler）**，卡住集群上的每一次同步集合通信。\n\n生产级前沿集群通过三层护盾同时防御这两类问题：\n1. **启动前与周期性金丝雀测试（Canary Tests）：** 在允许任何节点加入训练任务前（以及维护窗口期间），运行确定性的 BF16/FP8 GEMM 黄金校验和比对、HBM 带宽扫描以及两两 NCCL All-Reduce 基准测试，提前隔离变慢或发生比特翻转的 GPU。\n2. **运行时梯度 / 范数异常隔离：** 在执行 All-Reduce ***之前***记录**每个 rank 的本地梯度范数与 NaN 计数**！如果 rank 417 突然飙升到 `1e6` 而其余 1,023 个 rank 都稳定在 `0.8`，那这就是 rank 417 的硬件 SDC 或坏 micro-batch——而不是模型架构 Bug！\n3. **零开销慢节点遥测：** 按轻量级心跳间隔追踪每个 rank 到达同步屏障的时间戳（或 NCCL flight-recorder 计时），精准定位哪张物理 GPU 或网卡持续最后进入集合通信。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef pre_allreduce_rank_health_check(model, max_ok_norm: float = 1e4) -> tuple[bool, float]:\n    # Run BEFORE DP All-Reduce so a single SDC-corrupted GPU is caught locally!\n    sq_sum = sum(p.grad.detach().float().pow(2).sum() for p in model.parameters() if p.grad is not None)\n    local_norm = sq_sum.sqrt().item()\n    is_healthy = torch.isfinite(torch.tensor(local_norm)).item() and (local_norm < max_ok_norm)\n    return is_healthy, local_norm\n```\n\n## 超参数旋钮与安全默认值\n\n- 绝不要省略记录 **All-Reduce 之前**的逐 rank NaN / 本地梯度范数；一旦跑完 All-Reduce，单张 GPU 的 `NaN` 就会污染所有 rank，彻底销毁到底是哪个节点肇事的证据。\n- 保留一小批热备节点（占集群的 `1–2%`），这样在隔离坏节点时可以无缝替换，无需缩减全局 batch size。\n\n## 100 步冒烟测试\n\n- 在所有 GPU 上运行一次 30 秒的确定性 GEMM 黄金哈希检查（`torch.matmul(A_fixed, B_fixed).sum()` 并跨 rank 做 `all_gather` 对比）：每张同型号 GPU SKU 必须产出**完全一致的比特位模式**；任何结果异常的 GPU 都必须在开训前立即隔离（cordon）。\n\n## 权衡、失效模式与规模行为\n\n- 在单机（`8 GPU`）任务上几乎无需复杂部署，但租用不稳定的云端裸金属实例时例外（启动前的散热/HBM/GEMM 认证依然收益巨大！）。\n- 在 `256+` GPU 规模以上则关乎存亡：如果没有 All-Reduce 前的异常日志和金丝雀体检，团队动辄会浪费好几周去怀疑优化器或数据配比，最后才发现罪魁祸首只是一张坏掉的 GPU。\n"
+}

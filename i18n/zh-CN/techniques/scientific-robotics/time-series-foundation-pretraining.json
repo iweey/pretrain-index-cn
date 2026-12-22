@@ -1,0 +1,31 @@
+{
+  "source_sha": "0db9dcbd3d64fa80",
+  "name": "通用零样本时间序列基础模型（Chronos / Chronos-2 / TimesFM / Moirai / Moirai 2.0）",
+  "summary": "通过三种趋于收敛的预训练范式实现跨频率、跨领域的零样本概率预测：基于数值缩放与离散分桶分词并结合群组注意力协变量的 LLM/T5 解码器（Chronos / Chronos-2）、在海量真实与合成时序点上训练的分块纯解码器 Transformer（TimesFM），以及从多尺度分块通用 Transformer 演进为纯解码器多 token 分位数预测的架构（Moirai / Moirai 2.0）。",
+  "ai_guide": {
+    "tldr": "把电表、股价、客流等量纲天差地别的时间序列统一按历史窗口归一化后“切成词块”或“分桶编码”，训出一个开箱即用的零样本通用预测大模型。",
+    "pain_point": "现实中的时间序列五花八门：CPU 占用率在 0 到 1 之间，国家电网负荷动辄上万兆瓦，采样频率也从秒级到季度不等，过去每条业务线都要单独建 ARIMA 或 Prophet 模型。这就像让同声传译员既要懂各国货币汇率又要懂不同时区——这类基础模型先把每段历史曲线折算成“相对自身平均水平的涨跌倍数”，再一次性预测未来多个时间点及概率区间（而不仅是单点均值），真正做到拿来即测。",
+    "when_to_care": "当你面对海量冷启动业务指标、跨频率多领域预测，或需要同时输出概率分位数区间并融入节假日/价格/天气等已知未来协变量时，优先选用 Chronos-2、TimesFM 或 Moirai 2.0。"
+  },
+  "observations": [
+    {
+      "source_label": "Chronos（Ansari 等，Amazon Science，2024）与 Chronos-2（2025）",
+      "metric": "zero_shot_probabilistic_forecasting",
+      "delta": "逐窗口绝对均值缩放 + 均匀分桶量化将标准交叉熵语言模型转化为强大的零样本概率预测器；Chronos-2 通过群组注意力（group attention）将其原生扩展至多变量序列与外生协变量",
+      "notes": "表明必须谨慎归一化极端离群尖峰，否则会压扁量化分桶的分辨率。"
+    },
+    {
+      "source_label": "TimesFM（Das 等，Google Research，ICML 2024）",
+      "metric": "zero_shot_point_and_horizon_forecasting",
+      "delta": "在海量真实与合成时序数据上采用输入分块/输出分块残差块进行纯解码器预训练，零样本性能即持平或超越逐数据集监督训练的统计/深度学习基线",
+      "notes": "让输出分块长于输入分块，大幅减少了自回归解码步数与误差累积。"
+    },
+    {
+      "source_label": "Moirai（Woo 等，Salesforce AI，ICML 2024）与 Moirai 2.0（2025）",
+      "metric": "any_variate_frequency_generalization",
+      "delta": "通过多尺度分块投影与任意变量注意力（any-variate attention）统一了任意频率与多变量协变量（Moirai），并在后续演进为更快的纯解码器多 token 分位数预测模型（Moirai 2.0）",
+      "notes": "印证了行业正从纯单变量预测全面收敛至感知协变量的分位数/概率预测头。"
+    }
+  ],
+  "body": "## 问题与动机\n\n时间序列在三个维度上打破了标准 LLM 的预训练假设：\n1. **无界的任意数值量级：** 一条序列测量 `[0.0, 1.0]` 的 CPU 利用率，另一条测量数万兆瓦级的全国日电力负荷，还有一条测量充满零值日期的含噪零售销量。\n2. **异构采样频率：** 秒级物联网传感器、小时级气象、日级零售和季度 GDP 展现出完全不同的季节性周期（`24`、`7`、`52`、`4`）。\n3. **外生协变量与不确定性：** 单纯的点预测无法支撑库存、能源和金融决策；真实部署需要**校准良好的分位数区间**以及**已知未来协变量**（节假日、价格、温度）。\n\n三种趋于收敛的基础模型配方解决了这一难题：**Chronos / Chronos-2**（数值缩放 + 离散/群组注意力语言模型）、**TimesFM**（非对称分块纯解码器 Transformer）和 **Moirai / Moirai 2.0**（任意变量多尺度分块 → 纯解码器多 token 分位数预测）。\n\n## 机制与洁净室架构\n\n1. **可逆逐窗口实例归一化（通用核心）：** 对每个输入上下文窗口 `x_{1:L}`，严格仅从**历史上下文**计算因果缩放尺度 `s = mean(|x_{1:L}|)`（Chronos）或 `(μ, σ)`（TimesFM/Moirai）（绝不偷看未来预测区间！）。执行变换 `x̃ = (x - μ) / (σ + ε)`，并在推理后逆变换还原。\n2. **分词 / 输出头变体：**\n   - **Chronos（离散分桶）：** 将 `x̃` 量化到覆盖 `[-15, 15]` 的 `B = 4,096` 个均匀分桶中（附加 `<PAD>/<EOS>`），用标准交叉熵训练以生成精确的多峰蒙特卡洛轨迹（`Chronos-2` 在相关序列与协变量之间加入了**群组注意力**！）。\n   - **TimesFM（非对称连续分块）：** 将上下文分组为**输入块 `p_in`**（如 32 步），每次前向传播预测更长的**输出块 `p_out`**（如 128 步！）——将自回归解码调用次数削减 4 倍，显著抑制多步滚动漂移。\n   - **Moirai 2.0（多 token 分位数 Pinball 损失）：** 在单次前向传播中跨未来分块 token 直接预测一组分位数向量 `Q = {0.1, 0.2, ..., 0.9}`，通过 **pinball loss** 训练——兼具概率校准能力与单次前向推理速度（无需缓慢的蒙特卡洛采样循环！）。\n3. **合成预训练数据增强（`TSMixup` / KernelSynth）：** 将真实语料与随机真实序列的凸组合（`TSMixup`）以及由周期/趋势/噪声核组合生成的高斯过程曲线混合训练，根治领域过拟合。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef chronos_scale_and_tokenize(x_ctx: torch.Tensor, x_fut: torch.Tensor,\n                               num_bins: int = 4096, low: float = -15.0, high: float = 15.0):\n    \"\"\"Per-window causal mean-abs scaling + uniform bin quantization (zero future leakage!).\"\"\"\n    # x_ctx: [B, L_ctx], x_fut: [B, L_fut]\n    scale = x_ctx.abs().mean(dim=-1, keepdim=True).clamp(min=1e-5)      # computed strictly on history!\n    ctx_s = (x_ctx / scale).clamp(low, high)\n    fut_s = (x_fut / scale).clamp(low, high)\n    # Map [low, high] uniformly to integer bins [0, num_bins - 1]\n    edges = torch.linspace(low, high, num_bins + 1, device=x_ctx.device)\n    ctx_tok = torch.bucketize(ctx_s, edges[1:-1]).long()\n    fut_tok = torch.bucketize(fut_s, edges[1:-1]).long()\n    return ctx_tok, fut_tok, scale\n\ndef quantile_pinball_loss(pred_q: torch.Tensor, target: torch.Tensor, quantiles: torch.Tensor):\n    \"\"\"Moirai 2.0 / TimesFM probabilistic multi-quantile pinball loss.\n    pred_q:    [B, H, Q]\n    target:    [B, H]\n    quantiles: [Q] values in (0, 1)\n    \"\"\"\n    diff = target.unsqueeze(-1).float() - pred_q.float()\n    q = quantiles.view(1, 1, -1).float()\n    return torch.maximum(q * diff, (q - 1.0) * diff).mean()\n```\n\n## 工程踩坑与论文/代码差异\n\n- **严格因果归一化（零未来信息泄漏！）：** 在 `concat(x_ctx, x_fut)` 上计算 `μ, σ` 或 `mean(|x|)` 会在训练时把未来量纲直接泄露给编码器，并在零样本评测时导致误差爆炸！务必*严格*仅基于 `x_ctx` 计算归一化参数。\n- **离群尖峰会压扁固定量化分桶：** `x_ctx` 中哪怕出现一个 `1000×` 的传感器毛刺，也会剧烈拉大 `scale`，导致 Chronos 中所有正常观测值全部坍缩进**单个分桶**（`0`）！应采用鲁棒缩放/截断、`arcsinh` 变换或均值绝对值/中位数缩放（并切记从尺度分母中排除 `NaN` 缺失值！）。\n- **缺失值掩码必须全程传播：** 真实遥测数据布满空洞（`NaN`）。切勿在计算 `scale` 前盲目用 `0.0` 填充缺失时间戳——应维护显式的二值 `observed_mask` 并同步传入分块嵌入与损失掩码。\n- **单变量盲区：** 纯单变量基础模型无法预见剧烈的外部机制突变（例如黑五促销暴涨、计划内停机维护、热浪来袭）。对于具备已知未来排期/协变量的生产预测任务，请选择支持协变量的架构（`Chronos-2` 群组注意力、`Moirai 2.0`）。\n\n## 关键超参数\n\n| 超参数 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `normalization` | 严格因果逐窗口归一化 | 零未来泄漏；妥善处理 `NaN` 掩码与全零常数序列（`min=1e-5`）。 |\n| `quantiles` / `bins` | `4096` 分桶（Chronos）或多量化分位数头 | Pinball 分位数头省去了昂贵的蒙特卡洛轨迹采样。 |\n| `patch_ratio`（TimesFM） | `p_out > p_in`（如 `128 / 32`） | 更少的自回归滚动步数大幅降低了长期漂移。 |\n| `synthetic_mix` | KernelSynth / TSMixup | 为未见过的零样本频率与曲线形态提供关键多样性。 |\n| `covariate_attention` | 群组 / 任意变量注意力（2025） | 当存在外生信号时补齐单变量模型的短板。 |\n\n## 100 步冒烟测试\n\n1. **全零序列与离群值韧性测试：** 传入包含一条全零序列和一条带有 `1e6` 离群尖峰 + `NaN` 缺口的序列批次；确认输出和梯度中零 `NaN/Inf`。\n2. **因果尺度不变性检查：** 将 `x_ctx` 和 `x_fut` 同时乘以 `1000.0`；验证分词后的 ID（Chronos）或归一化预测结果保持**完全一致**！\n3. **分位数单调性检查：** 在简单正弦波上热身后，确认预测分位数在整个预测视野内满足单调递增 `q_0.1 < q_0.5 < q_0.9`。\n\n## 何时不要使用\n\n- **非时序的独立同分布结构化特征表（信用评分、病历记录）：** 表格先验拟合模型（`tabular-prior-fitted-networks-tabpfn`）或 GBDT 显著优于时间序列模型。\n- **预测空间强耦合的三维行星级物理场：** 请使用球面网格大气基础模型（`weather-climate-mesh-and-diffusion-fms`）。"
+}

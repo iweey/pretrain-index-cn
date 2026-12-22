@@ -1,0 +1,25 @@
+{
+  "source_sha": "ff523b584ce3df09",
+  "name": "ZeRO（阶段 1–3）与 FSDP / FSDP2 参数分片",
+  "summary": "通过 Reduce-Scatter 与 All-Gather 集合通信，消除数据并行各卡之间冗余存储的优化器状态（ZeRO-1）、梯度（ZeRO-2）与模型参数（ZeRO-3 / FSDP），无需大改模型并行代码即可支撑数千亿参数模型的训练。",
+  "ai_guide": {
+    "tldr": "以前多卡数据并行每张卡都要死记一份完整的模型、梯度和优化器状态（极度浪费显存）；ZeRO/FSDP 把这些大部头拆开让各张卡分头保管，算到哪一层再临时凑齐参数、算完立刻释放，显存压力瞬间暴降。",
+    "pain_point": "用混合精度 AdamW 训练时，每 1 个参数需要 16 字节静态显存（参数、梯度、FP32 主权重、一二阶动量）。传统 DDP 就像 8 个同学合写作业，却要求每人桌子上都摆满一整套 16 本参考书，桌子直接塌了（OOM）。ZeRO/FSDP 改成共享书架：ZeRO-1 把最占地方的优化器笔记分摊保管，ZeRO-2 再分摊草稿纸（梯度），ZeRO-3/FSDP 连课本（参数）也拆开保管——每次读到第 L 章时大家通过高速通道临时拼出这一章（All-Gather），读完立刻还回去释放桌面空间，几乎不用改模型结构就能把可训模型规模放大好几倍。",
+    "when_to_care": "几乎所有多卡训练（从 2 卡单机微调到千卡预训练）的首选默认工具！特别是 PyTorch 原生 FSDP2（逐参数 DTensor 分片），只要单卡放不下模型与优化器状态，第一时间就该用它。"
+  },
+  "observations": [
+    {
+      "source_label": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models（Rajbhandari et al., Microsoft）",
+      "metric": "单卡显存与扩展性（memory_per_gpu_and_scaling）",
+      "delta": "在 400 张 V100 上验证了 100B+ 模型训练；在 N_dp -> ∞ 时将单卡静态模型状态显存渐近削减 4×（ZeRO-1）、8×（ZeRO-2）与 N_dp×（ZeRO-3），且阶段 1–2 通信量与 DDP 完全相同，阶段 3 仅为 1.5×",
+      "notes": "对于混合精度 AdamW（每参数 16 字节：2B fp16 权重 + 2B fp16 梯度 + 4B fp32 主权重 + 8B fp32 m,v），仅 ZeRO-1 即可消除 75% 的静态状态显存。"
+    },
+    {
+      "source_label": "PyTorch FSDP（Zhao et al., Meta）",
+      "metric": "单卡 TFLOPs 与可扩展性（tflops_per_gpu_and_scalability）",
+      "delta": "在多达 512 张 A100 GPU 上训练 7B–1T 模型，利用重叠预取 All-Gather + Reduce-Scatter 维持了高 MFU；混合分片数据并行（HSDP：节点内分片、节点间复制）大幅削减了跨节点流量",
+      "notes": "PyTorch FSDP2 随后用逐参数 DTensor 分片（dim-0）取代了 FlatParameter，彻底解决了 torch.compile、混合精度与部分参数冻结的摩擦。"
+    }
+  ],
+  "body": "## 核心机制\n\n标准分布式数据并行（DDP）会在每张 GPU 上完整复制全部 16 字节/参数的混合精度 AdamW 状态（`2B` BF16 权重 + `2B` BF16 梯度 + `4B` FP32 主权重 + `8B` FP32 动量）。ZeRO/FSDP 沿 `N_dp` 个数据并行 rank 逐级分片这些状态：\n- **ZeRO-1：** 分片 FP32 主权重与优化器状态（`12B / N_dp`）。通信量与 DDP 完全相等（每步 `2Ψ` 个元素，即 BF16/FP16 下 `4Ψ` 字节或 FP32 下 `8Ψ` 字节）。\n- **ZeRO-2：** 进一步分片梯度（`(12B + 2B) / N_dp`）。通信量仍为每步 `2Ψ` 个元素（BF16/FP16 下 `4Ψ` 字节）。\n- **ZeRO-3 / FSDP：** 连 BF16 模型参数也一并分片（`16B / N_dp`），在每一层前向和反向计算前刚刚好发起一次 All-Gather 拼出完整权重，算完立刻释放（每步 `3Ψ` 个元素，即 BF16/FP16 下 `6Ψ` 字节，并与计算重叠）。\n- **HSDP（混合分片数据并行，Hybrid Sharded DP）：** 在高速 NVLink 域内（如 8–64 张 GPU）分片权重与状态，而在跨节点间运行 DDP All-Reduce，避免 ZeRO-3 的 All-Gather 流量涌上较慢的跨节点网络。\n\n## 极简洁净室伪代码\n\n```python\n# PyTorch FSDP2 (per-parameter DTensor sharding — clean torch.compile compatibility)\nfrom torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy\nimport torch\n\nmp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)\nfor block in model.layers:\n    fully_shard(block, mp_policy=mp_policy, reshard_after_forward=True)\nfully_shard(model, mp_policy=mp_policy)\n```\n\n## 超参数旋钮与安全默认值\n\n- **`reduce_dtype=torch.float32`（防止静默发散的关键安全阀）：** 务必在跨 DP rank 执行 Reduce-Scatter 梯度累加时使用 FP32；在大 DP 规模（`>= 64` 张 GPU）下使用 BF16 归约梯度会因尾数精度不足导致收敛退化。\n- **`reshard_after_forward`：** 当显存受限时设为 `True`（ZeRO-3）；当权重能从容装下且跨节点带宽成为瓶颈时设为 `False`（等价于 ZeRO-2）。\n- **梯度累积（Gradient accumulation）：** 在微步（micro-steps）期间跳过 Reduce-Scatter（`set_requires_gradient_sync(False)`），直到最后一个微批次才同步，防止把通信量放大 `grad_accum_steps` 倍。\n\n## 100 步冒烟测试\n\n- 使用 PyTorch Profiler（`torch.profiler`）剖析 5 个训练步并检查 NCCL 流：第 `l+1` 层的 All-Gather 必须与第 `l` 层的 GEMM 重叠，且当 `N_dp` 翻倍时峰值 HBM 应单调下降。\n\n## 权衡、失效模式与规模表现\n\n- **优化器耦合：** FSDP2 沿 dim-0 切分 2D 权重张量（`DTensor`），这对逐元素优化器 `adamw-decoupled` 无缝契合，但对于 `muon-optimizer` 这类矩阵级优化器则需要显式的全矩阵 gather/scatter 或分布式调度。\n- 超过约 `1K–2K` 张 GPU 后，纯 ZeRO-3 的 All-Gather 延迟会暴露网络气泡；此时应结合 **HSDP** 或 3D 并行（`tensor-sequence-parallelism` + `pipeline-parallelism-zero-bubble-dualpipe`）。"
+}

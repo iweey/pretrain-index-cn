@@ -1,0 +1,31 @@
+{
+  "source_sha": "cb81f3c97f90958e",
+  "name": "输出头前残差回退减法（Residual Backout Subtraction Before lm_head）",
+  "summary": "在网络约 2/3 深度处缓存残差流状态，并在最终 RMSNorm 和 lm_head 之前减去一个可学习标量倍数的该状态（backout_lambda * x_backout），从而将中间层的工作空间/路由特征与直接用于预测下一个 token 的输出 logits 解耦。",
+  "ai_guide": {
+    "tldr": "把模型前三分之二层记下的“草稿纸状态”存一份，到最后准备交卷猜下一个词（进 lm_head）之前，按比例把这份草稿减掉，让深层不用自己白费力气擦黑板。",
+    "pain_point": "标准 Transformer 只有一条共用的残差流：前中层必须在上面写很多仅供中间思考用的“草稿”（位置标记、句法缓存、路由线索），但最后输出头 `lm_head` 只想看到干净的“下个词预测信号”。没有擦除机制时，模型最后三分之一的层被迫把大量算力浪费在“手动把前面写的草稿抵消掉”上。Residual Backout 只增加 1 个可学习标量，在最终归一化前一键减去 2/3 深度处的历史残差快照，相当于交卷前自动擦掉草稿区。",
+    "when_to_care": "在单机/无复杂流水线并行的中小规模预训练（如 modded-nanogpt、nanochat 或百兆至十亿级实验）中，这是一个改动仅三行代码、几乎零算力成本、且屡次刷新速度纪录的极简提速技巧；如果架构已使用 AttnRes 或 DenseFormer，则其功能已被包含而无需重复叠加。"
+  },
+  "observations": [
+    {
+      "source_label": "modded-nanogpt Track 2 PR #139 (@snimu) & Track 1 PR #140 (Record #40)",
+      "metric": "speedrun_time_to_3_28_val_loss",
+      "delta": "在 ~124M GPT-2 速度竞赛规模（BF16）中，通过在最终归一化与 lm_head 之前减去约 2/3 深度处残差流的可学习比例，显著加快收敛速度并创下 Record #40",
+      "notes": "仅增加 1 个可学习标量参数及可忽略的 FLOPs/显存开销；随后被 karpathy/nanochat 采用。"
+    },
+    {
+      "source_label": "modded-nanogpt PR #140 (Track 1 integration)",
+      "metric": "replication",
+      "delta": "在 modded-nanogpt 主赛道 Track 1 速度竞赛基准上成功复现了 Track 2 的残差回退增益",
+      "notes": "代码侵入极小：在约 2/3 深度缓存一个张量，在最终归一化前减去 lambda * x_backout。"
+    },
+    {
+      "source_label": "karpathy/nanochat reference implementation",
+      "metric": "codebase_adoption",
+      "delta": "在简洁的 GPT 前向循环中与 SmearGate 及值残差（value residuals）并列直接采用了残差回退减法",
+      "notes": "证明了该技巧在极简现代预训练代码库中具备极佳的可组合性。"
+    }
+  ],
+  "body": "## 问题与动机\n\n由于标准 Transformer 只有**一条共享的加性残差高速公路**，浅层与中层面临着相互冲突的双重任务：\n1. 向残差流写入更深层注意力/FFN 所需的中间**工作空间表征**（位置标志、句法缓冲、归纳键、路由提示）。\n2. 避免污染第 `L` 层直接被 `RMSNorm -> lm_head` 读取的最终残差向量。\n\n在缺乏擦除工作空间状态的手段时，网络最后三分之一的层会把可观的 FFN/注意力容量白白消耗在*抵消*前层草稿信号上（这一现象常在深层表现为负余弦更新）。**Residual Backout** 在输出头正前方为模型提供了一个显式的、仅需 1 个参数的减法抽头。\n\n## 机制与干净架构实现\n\n在遍历 `L` 层的前向传播过程中：\n\n1. 在选定的抽头深度 `l_backout ≈ int(2 * L / 3)`（通常紧接在第 `l_backout` 个块之后），保存当前残差张量的引用：`x_backout = x`。\n2. 正常继续运行剩余块 `l_backout + 1 .. L - 1`。\n3. 紧接在最终 `RMSNorm` 和 `lm_head` **之前**，减去一个可学习的标量倍数：\n   `x = x - backout_lambda * x_backout`\n\n注意为什么 `backout_lambda` 可初始化为 `0.0` 或较小正值（如 `0.5`——两者皆可行；在 nanochat / modded-nanogpt 中 `0.5` 能更快给出初始信号，而 `0.0` 可保持第 0 步与基线的严格一致）：因为 `x` 包含 `x_backout + delta_late`，减去 `lambda * x_backout` 让模型在预测下一 token logits 之前能够平滑衰减甚至完全剔除前中层的残差杂波！\n\n```python\nimport torch\nimport torch.nn as nn\n\n\nclass GPTWithBackout(nn.Module):\n    \"\"\"Minimal Transformer stack illustrating Residual Backout subtraction.\"\"\"\n\n    def __init__(self, blocks: nn.ModuleList, final_norm: nn.Module, lm_head: nn.Module):\n        super().__init__()\n        self.blocks = blocks\n        self.final_norm = final_norm\n        self.lm_head = lm_head\n        # Tap around 2/3 depth (0-indexed: i == 7 taps after block 8 of 12)\n        self.backout_layer = (2 * len(blocks)) // 3 - 1\n        self.backout_lambda = nn.Parameter(torch.tensor(0.5))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x_backout = None\n        for i, block in enumerate(self.blocks):\n            x = block(x)\n            if i == self.backout_layer:\n                x_backout = x\n        if x_backout is not None:\n            x = x - self.backout_lambda.to(x.dtype) * x_backout\n        return self.lm_head(self.final_norm(x))\n```\n\n## 工程踩坑与代码-论文差异\n\n- **绝不能在 `final_norm` *之后*再做减法：** 回退减法必须发生在最终 `RMSNorm` *之前*，以确保送入 `lm_head` 的归一化向量具有干净的单位 RMS 尺度。\n- **将 `backout_lambda` 从权重衰减中豁免：** 它是一维/标量残差系数，请放入无衰减优化器参数组（即便对二维矩阵使用 Muon，该标量也应交由 AdamW 且无衰减优化）。\n- **流水线并行（`PP > 1`）注意事项：** 跨流水线阶段边界缓存 `x_backout` 需要额外将一个 `[B, T, d]` 激活张量直接前传到最后一个阶段（`PP = 1` 时开销可忽略，`PP > 1` 时需要少量跳连边路由）。\n- **与 `attention-residuals-attnres` / `denseformer-depth-weighted-average` 的交互：** 这些技术已经赋予最终归一化/输出头通过负权重或选择性权重抵消早期层的能力，因此叠加使用时 backout 基本冗余。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 取值范围 / 说明 | 作用效果 |\n| --- | --- | --- | --- |\n| `backout_layer` | `(2 * L) // 3 - 1`（从 0 索引） | `0.5 * L` 至 `0.75 * L` | 需要减去的工作空间状态所在深度（如 12 层中 `i=7` 对应第 8 块后） |\n| `backout_lambda_init` | `0.5` 或 `0.0` | 可学习标量（`0.0` 表示第 0 步与基线严格一致） | 初始回退减法系数 |\n| `weight_decay` | `0.0` | 严格豁免 | 防止将学到的回退系数衰减回零 |\n\n## 100 步冒烟测试\n\n1. 验证第 1 步 `backout_lambda.grad` 非零且有限，并观察其前 100 步轨迹（通常会稳定落在正区间，约 `0.2 – 0.8`）。\n2. 对比 `final_norm` 前 `rms(x - lambda * x_backout)` 与 `rms(x)`：如果回退把残差流压小超过 10 倍，请检查符号/初始化 bug 或标量参数学习率是否过大。\n3. 确认峰值显存仅增加单个 `[B, T, d]` 激活缓冲区（相比注意力/FFN 激活微不足道）。\n\n## 何时不要使用\n\n- **已经采用 `attention-residuals-attnres` 或 `denseformer-depth-weighted-average` 的模型栈：** 深度维残差混合已经涵盖单个固定回退抽头的功能。\n- **严格禁止跨阶段跳连的流水线并行环境：** 如果你的 PP 运行时无法从 2/3 深度阶段向最终阶段传递单条跳跃激活，请直接跳过该技巧。"
+}

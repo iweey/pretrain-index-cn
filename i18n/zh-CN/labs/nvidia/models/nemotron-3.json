@@ -1,0 +1,11 @@
+{
+  "source_sha": "7e8dae0b614d83ce",
+  "title": "Nemotron 3 Super 与 Ultra —— 原生 NVFP4 预训练与 LatentMoE",
+  "summary": "NVIDIA 2026 年混合 Mamba-Transformer MoE 家族（Super 120B-A12B 训练 25T tokens；Ultra 550B-A55B 训练 20T tokens），在 Blackwell 硬件上原生采用 NVFP4 预训练，并结合 LatentMoE 隐藏维度压缩与多 Token 预测（MTP）。",
+  "ai_guide": {
+    "tldr": "Nemotron 3 是全球首批直接用 4-bit 浮点（NVFP4）从头预训练超大规模前沿 MoE 的里程碑模型，并发明了先压缩维度再派发专家的 LatentMoE 来砍通信开销。",
+    "pain_point": "在 Blackwell 新一代芯片上，4-bit 算力远高于 8-bit 和 16-bit，但直接用 4-bit 从零训大模型极易因为数值太粗糙而崩掉；此外，MoE 专家分散在不同 GPU 上，每层都要把庞大的隐藏向量全网互传（All-to-All），极度消耗互联带宽。Nemotron 3 的解法堪称教科书：一方面给 4-bit 训练配上每 16 个数一组精细缩放、随机舍入和随机阿达玛变换（消除异常值），稳稳跑完 25T tokens；另一方面像发快递前先抽真空压缩一样（LatentMoE），把维度压缩到 1/4 再跨卡发给专家计算，把通信和显存带宽省出一大截。",
+    "when_to_care": "当你计划在 NVIDIA Blackwell（B200/GB200/GB300）集群上探索原生 NVFP4 低比特预训练，或者正在为超大 MoE 的跨卡 All-to-All 通信瓶颈寻找架构级解法（LatentMoE + 低注意力占比 Mamba-2 混合主干）时，Nemotron 3 系列是必读的技术坐标。"
+  },
+  "body": "## 关键架构与精度创新\n- **原生 NVFP4 前沿预训练：** 超越 Nemotron-H 的逐张量 FP8 配方，在 Blackwell 硬件上采用原生 **NVFP4**（`E2M1` 4-bit 权重/激活，搭配 16 元素 `E4M3` 微块缩放、2D 权重分块缩放、随机舍入与随机阿达玛变换 Random Hadamard Transforms）完成超大规模预训练（**Super** 总参数 `120B` / 激活 `12B`，训练 **25T tokens**；**Ultra** 总参数 `550B` / 激活 `55B`，训练 **20T tokens**）。\n- **LatentMoE（`α = 4` 压缩）：** 在执行专家 All-to-All 分发与专家 FFN 计算*之前*，将 token 隐藏状态从维度 $d$ 投影至压缩潜空间 $\\ell = d / \\alpha$，大幅削减跨 GPU 的 MoE 通信量与专家参数带宽，从而在相同 FLOP 预算下支持更多的激活专家与总专家数。\n- **混合 Mamba-2 + Attention + MTP：** 延续 NVIDIA 低注意力占比的 Mamba-2 混合主干以实现极低 KV-cache 推理，并加入**多 Token 预测（Multi-Token Prediction，MTP）**头，兼顾预训练监督密度与原生投机解码能力。\n- **Nemotron 3 Nano Omni（`arXiv:2604.24954`，2026 年 4 月）：** 将 `30B-A3B` 主干拓展为首个同时支持**原生音频**以及文本、图像、视频的 Nemotron 多模态模型，引入多模态 token 缩减技术，并同步开源 BF16、FP8 与 FP4 权重。\n\n## 信息披露边界\n- **已验证（`T2`/`T3`）：** Super `120B-A12B` / 25T tokens、Ultra `550B-A55B` / 20T tokens、Nano Omni `30B-A3B` 原生音频多模态扩展、NVFP4 训练配方、LatentMoE 压缩以及 MTP（`arXiv:2512.20856`、`2604.12374`、`2604.24954`、`2606.15007`）。\n- **未披露：** Super/Ultra 生产级训练任务的确切集群节点数与硬件故障遥测数据。"
+}

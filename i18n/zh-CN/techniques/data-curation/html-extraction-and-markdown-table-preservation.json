@@ -1,0 +1,31 @@
+{
+  "source_sha": "aeb2373d584be509",
+  "name": "保结构 HTML 转 Markdown 提取与多提取器联合（Structure-Preserving HTML-to-Markdown Extraction & Multi-Extractor Unions）",
+  "summary": "用多提取器联合（Multi-Extractor Unions）或紧凑的微调 HTML-to-Markdown 小语言模型（ReaderLM-v2、MinerU-HTML/AICC）取代单一启发式 HTML 去标签工具（如 Trafilatura 或 Resiliparse），完整保留表格、嵌套列表、代码块与数学公式——挽回高达 10 个百分点的 WikiTQ 掉点，并将 DCLM 幸存 Token 产出提升高达 71%。",
+  "ai_guide": {
+    "tldr": "别直接用 Common Crawl 剥得只剩纯文字的 WET 文件，也别死守一个网页解析器：从原始 HTML 出发，用多套解析器取长补短或上轻量级 HTML-to-Markdown 小模型，把表格、代码缩进和公式原样救出来。",
+    "pain_point": "如果把网页比作一本带精美排版的技术书，传统的 WET 纯文本提取就像把表格拍扁成一团乱序空格、把代码缩进全删光、把 $x^2$ 压成 x2——数据还没进模型就已经“失明”了。更坑的是，不同解析器各有一套盲区，A 漏掉的文档站正文 B 能完美抽出来。多提取器取优，再对含表格/公式的高价值网页派上小模型精修，就能凭空多救回大片黄金知识。",
+    "when_to_care": "只要你的预训练目标包含代码生成、表格问答、数学/科学推理或技术文档理解，且你能拿到原始 WARC/HTML 数据，升级 HTML 提取层是投入产出比极高的前置优化。"
+  },
+  "observations": [
+    {
+      "source_label": "ReaderLM-v2（Wang 等，2025）",
+      "metric": "html_to_markdown_fidelity",
+      "delta": "紧凑的 1.5B 微调 HTML-to-Markdown 小语言模型在保留表格、嵌套列表与代码块方面，超越了启发式 DOM 剥离器以及体量大得多的通用 LLM",
+      "notes": "专为干净的结构化网页解析而设计。"
+    },
+    {
+      "source_label": "AICC / MinerU-HTML（Ma 等，2025）",
+      "metric": "html_extraction_f1_and_downstream_avg",
+      "delta": "MinerU-HTML 在 MainWebBench 上取得 81.8% ROUGE-N F1（对比 Trafilatura 的 63.6%，代码块保留 90.9%、公式 94.0%）；7.3T Token 的 AICC 在 13 项基准上达到 50.8% 平均分（62B Token 对照实验中比 Trafilatura 提取的 TfCC 高 +1.08 个百分点），并在关键任务上超越 RefinedWeb/FineWeb",
+      "notes": "用 0.6B 参数语言模型将 HTML 提取重构为序列标注任务，而非依赖文本密度启发式规则。"
+    },
+    {
+      "source_label": "超越单一提取器（Li 等，Findings of EACL 2026）",
+      "metric": "table_code_accuracy_and_token_yield",
+      "delta": "联合多种异构 HTML 提取器在保持基准性能的同时，将 DCLM-Baseline 幸存 Token 产出提升高达 71%；表格与代码上的提取器选择可导致 WikiTQ 高达 10 个百分点、HumanEval 高达 3 个百分点的波动",
+      "notes": "证明不同启发式提取器在互不相交的网页子集上各自成功。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n网页预训练的最早一步——把原始 HTML（`WARC`）转换成文本——长期以来被当成早已解决的枯燥管道活。但在实际工程中，使用 Common Crawl 预先提取好的 `WET` 文件或单一激进的 DOM 样板剥离器，会悄无声息地毁掉网页中最具价值的结构化内容：`<table>` 表格行被拍扁成毫无对齐的空格大杂烩、嵌套列表坍缩、`<pre><code>` 缩进消失殆尽，上下标和公式也丧失原本含义。\n\n更糟糕的是，不同启发式提取器的失败集合往往**互不相交**：在单页应用（SPA）或文档网站上，一个提取器意外截断了文章正文，而另一个却能干净地完整抽出来。升级 HTML 提取环节，甚至在去重和质量分类器尚未运行前，就能直接拉升表格问答、代码、数学能力以及最终幸存的唯一 Token 总量。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n两种互补范式显著胜过单一提取器或 `WET` 流水线：\n\n1. **多提取器联合（CPU 友好）：** 在原始 `WARC` HTML 上并行运行 2 种以上互补的启发式提取器（例如 `Trafilatura` 和 `Resiliparse`），让每个候选提取结果经过下游质量过滤器，按 URL 择优取联合/最高分输出（当一个提取器漏掉正文或破坏标记时自动回退至另一个）。\n2. **小语言模型保结构 HTML→Markdown（高保真）：** 先剥离非正文 DOM 噪声（`<script>`、`<style>`、`<svg>`、追踪属性），将紧凑的结构化 HTML 分块/序列化以保留 `<table>`、`<thead>`、`<tr>`、`<td>`、`<pre>`、`<code>`、`<ol>`、`<ul>`、`<h1>..<h6>` 及 MathML/LaTeX 标签，再运行紧凑的微调 HTML-to-Markdown 模型（`ReaderLM-v2` / `MinerU-HTML`）——或高速规则 Markdown 序列化器——输出忠实的 GitHub-Flavored Markdown + LaTeX。\n\n```python\ndef select_best_html_extraction(\n    html_bytes: bytes,\n    extractors: dict,\n    quality_score_fn,\n    min_chars: int = 200,\n) -> tuple[str, str] | None:\n    best_name, best_text, best_score = None, \"\", float(\"-inf\")\n    for name, fn in extractors.items():\n        # Each extractor preserves markdown tables / fenced code blocks differently\n        md = fn(html_bytes)\n        if not md or len(md) < min_chars:\n            continue\n        # Bonus for intact structural signals (tables/code fences) if raw HTML actually had them\n        score = quality_score_fn(md)\n        if score > best_score:\n            best_name, best_text, best_score = name, md, score\n    return (best_name, best_text) if best_name is not None else None\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **前沿/STEM 配比绝不要从 WET 文件起步：** Common Crawl `WET` 盲目剥光了一切 HTML 标签；一旦 `<table>`、`<sup>` 和 `<pre>` 被抹掉，下游任何神经分类器都无法凭空复原。\n- **下游启发式过滤器可能误杀优质 Markdown：** Markdown 表格（`| col | col |`）和代码块围栏会拉高符号与词的比例，进而触发 Gopher 的 `max_symbol_to_word` 或 C4 标点过滤！务必把 Markdown 提取与结构感知的启发式规则配套使用（`heuristic-and-url-rule-filtering`）。\n- **小模型的幻觉与复读死循环：** 生成式 HTML-to-Markdown 小语言模型可能陷入无限复读循环，或在大型表格中悄悄篡改数字。必须加上严格的输出长度上限、与源 DOM 对比的表格单元格数量一致性检查，验证失败时回退到确定性 HTML 提取器。\n- **提取器联合必须配合 URL 级去重：** 如果对同一份爬虫合并了多个提取器的输出，务必在训练前*按 URL* 去重（择优保留单个幸存版本），以免意外把近似相同的页面在多个 epoch 里重复放大。\n- **吞吐与成本规划：** 对 100T 原始 HTML Token 全量跑 1.5B SLM 成本过高；应把神经 HTML→Markdown 留给经筛选的高价值子集（技术文档、维基/学术页面，以及包含 `<table>`/`<math>`/`<pre>` 的网页）。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 源格式 | 原始 `WARC` HTML（非 `WET`） | 高 | 保留表格、代码块与数学标签的前提条件 |\n| 提取器联合 | 2+ 异构提取器（`Trafilatura` + `Resiliparse`，或搭配 SLM 回退） | 高 | 挽回互不相交的提取失败案例 |\n| SLM 选择性路由 | 仅对含 `<table>`、`<pre>`、`<math>` 或高质评分页面启用 | 高 | 将 GPU 开销控制在预训练总 FLOPs 的极小比例 |\n| 表格 / 数字校验 | 对比提取后的数字 Token 数与源 DOM 文本 | 中 | 捕获 SLM 幻觉或表格行截断 |\n| 输出标记格式 | GitHub-Flavored Markdown + 围栏代码块 + `$...$` LaTeX | 中 | 与现代 SFT/后训练格式无缝对齐 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 精选 100 个棘手的真实网页（维基百科信息框、财务报表、带嵌套代码块的 API 文档、StackExchange 数学页、重 JS 博客）。\n- 将 `WET`、启发式提取器与保结构 Markdown 提取器的输出并排对比：验证零拍扁表格、代码缩进完整，以及上下标/指数无损（`x^2` 绝不能变成 `x2`）。\n- 在现有启发式 + 质量过滤器后测量**下游幸存率**，确认更高的 Markdown 产出没有被旧规则静默拒绝。\n\n## 何时不要使用（When NOT to Use）\n\n- 纯叙事语料（小说、纯文字新闻电讯、口语转写稿），其原始 HTML 几乎不含表格、列表、代码或公式——高速确定性提取器就已经能回收近 100% 的有效信号。\n- 算力/CPU 预算极度紧张且无法获取原始 `WARC` 快照的场景。\n"
+}

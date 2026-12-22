@@ -1,0 +1,19 @@
+{
+  "source_sha": "8f17777a900ba215",
+  "name": "IndexCache（跨层稀疏注意力索引复用）",
+  "summary": "利用 DeepSeek 稀疏注意力（DSA）中相邻层 top-k Token 选择高度重叠的特性，将网络层划分为 Full 层（独立运行闪电索引器）与 Shared 层（直接复用最近 Full 层的索引），削减 75% 的索引器计算量，带来最高 1.82x Prefill 加速与 1.48x Decode 加速。",
+  "ai_guide": {
+    "tldr": "既然相邻几层模型挑出来的重点词几乎一模一样，那就每隔 4 层只跑一次“闪电目录员”，剩下 3 层直接抄它的目录去查自己的资料，直接砍掉 75% 的查目录开销。",
+    "pain_point": "哪怕用了 DSA 把主注意力降到了线性复杂度，负责挑重点词的“闪电索引器”本身还是要两两对比（O(L^2)），并且每一层都要从头算一遍。好比一栋大楼的 4 个楼层都要去图书馆借书，结果大家想借的书单重合度极高，却每层都派专人从头翻一遍全馆目录。IndexCache 让每 4 层只派 1 个代表查目录（Full 层），其余 3 层直接拿着这份书单（仅复用索引，不复用 KV 内容）去读各自楼层的书，既快又几乎不掉点。",
+    "when_to_care": "当你已经采用了 DSA 或类似基于索引器的长上下文稀疏注意力（尤其是 32K–128K+ 超长文本），并且发现闪电索引器本身成了推理或训练的耗时大头时，可以直接通过免训练贪心校准或带多层蒸馏的预训练来启用 IndexCache。"
+  },
+  "observations": [
+    {
+      "source_label": "IndexCache: Accelerating Sparse Attention via Cross-Layer Index Reuse (Bai et al., 2026)",
+      "metric": "indexer_compute_and_speedup",
+      "delta": "在质量几乎无损的前提下移除了 75% 的 DSA 闪电索引器计算量，相比标准 DSA 实现最高 1.82x Prefill 加速与 1.48x Decode 加速",
+      "notes": "同时支持免训练的贪心校准搜索与训练感知的多层蒸馏损失；也被 GLM-5.2 采用（在 README 中称为“IndexShare”，引用 arXiv:2603.12201），并在概念上与 DeepSeek-V4.1-Flash 的 CSA2 索引复用相关。"
+    }
+  ],
+  "body": "## 核心机制\n\nDeepSeek 稀疏注意力（`deepseek-sparse-attention-dsa`）通过轻量级闪电索引器为每个查询筛选最相关的 top-$k$ 个键，将核心注意力复杂度从 $O(L^2)$ 压缩到 $O(Lk)$。然而，**闪电索引器本身依然按 $O(L^2)$ 扩展**，并在每一层独立运行——尽管相邻层选出的 top-$k$ Token 集合几乎完全相同。\n\n**IndexCache**（在 GLM-5.2 部署说明中也被称为 *IndexShare*）通过将网络的注意力层静态划分为两种角色来消除这一冗余：\n\n1. **`Full` 层（通常约占 25%）：** 执行闪电索引器，并缓存生成的 `[B, T, k]` top-$k$ Token 索引。\n2. **`Shared` 层（其余约 75%）：** 完全跳过闪电索引器，直接使用最近的上游 `Full` 层所缓存的 top-$k$ 索引，从**当前层自己**的 KV Cache 中聚合键与值。\n\n该方法提供两条互补的配置/优化路径：\n\n- **免训练 IndexCache（Training-free IndexCache）：** 运行贪心校准搜索，通过在校准集上直接最小化语言建模损失来选定哪些层保留为 `Full`——无需任何权重更新。\n- **训练感知 IndexCache（Training-aware IndexCache）：** 利用**多层蒸馏损失（multi-layer distillation loss）**训练每个保留下来的 `Full` 索引器，使其去拟合它所服务的所有 `Shared` 层的平均注意力分布，从而即便是简单的均匀交错排布（如每 4 层设 1 个 `Full`）也能追平逐层独立索引的精度。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef indexcache_forward_schedule(\n    q_list: list[torch.Tensor],    # L tensors [B, H, T, D]\n    k_list: list[torch.Tensor],    # L tensors [B, H_kv, T, D]\n    v_list: list[torch.Tensor],    # L tensors [B, H_kv, T, D]\n    full_layers: set[int],         # e.g., {0, 4, 8, ...} (every 4th layer)\n    indexer_fn,                    # indexer_fn(layer_idx, q, k) -> topk_idx [B, T, K]\n    sparse_attn_fn,                # sparse_attn_fn(q, k, v, topk_idx) -> out\n) -> list[torch.Tensor]:\n    \"\"\"Cross-layer top-k index reuse (75% indexer reduction when stride=4).\"\"\"\n    cached_idx = None\n    outputs = []\n    for l in range(len(q_list)):\n        if l in full_layers or cached_idx is None:\n            cached_idx = indexer_fn(l, q_list[l], k_list[l])\n        # Each Shared layer keeps its own Q, K, V; only the top-k index tensor is reused\n        outputs.append(sparse_attn_fn(q_list[l], k_list[l], v_list[l], cached_idx))\n    return outputs\n```\n\n## 超参数旋钮与安全默认值\n\n- **复用比例：** `1 Full : 3 Shared`（削减 **75%** 索引器计算量）是在 30B DSA 模型上验证过的帕累托甜点；务必始终将第 `0` 层（第一个稀疏层）设为 `Full`。\n- **存量改造 vs 从头预训练：** 对现有 DSA 检查点做免训练改造时，使用**贪心校准搜索**；从头预训练或继续预训练时，使用**均匀交错排布 + 多层蒸馏损失**。\n- **命名说明：** 智谱/Z.ai 的 `GLM-5.2` README 以 `IndexShare` 标签引用了 `arXiv:2603.12201`；该 arXiv 论文的标准标题为 **`IndexCache: Accelerating Sparse Attention via Cross-Layer Index Reuse`**。\n\n## 100 步冒烟测试\n\n- 在长验证提示词（`>= 32K`）上测量相邻层闪电索引器 top-$k$ 集合之间的平均 **Jaccard 重叠度**：在将层折叠为 `Shared` 之前确认存在高度冗余。\n- 验证 `Shared` 层产生的索引严格合法且符合因果性（不存在未来 Token ID `> t`），并确认移除 `75%` 索引器后端到端 Prefill 延迟显著下降，同时验证集损失差值接近零。\n\n## 权衡、失效模式与尺度表现\n\n- **长上下文收益拐点：** 加速效果（30B DSA 上 `1.82×` Prefill、`1.48×` Decode）依赖于上下文足够长、使得 $O(L^2)$ 闪电索引器占据注意力耗时的较大比例；在短上下文（`<= 4K`）下节省的开销较为有限。\n- **过度共享风险：** 将单个索引器跨过多层共享（或在从头训练时省略多层蒸馏），相比 `1:3` 交错排布可能会削弱敏锐的多跳检索能力。\n- **与 KV 共享正交：** IndexCache 仅复用*稀疏索引*，因此可以与 `compressed-hybrid-attention-csa-hca`（`CSA2`）以及 `cross-layer-kv-sharing-yoco-cla` 干净组合。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "3a28f89127bca85d",
+  "name": "Post-LN 不稳定性、Pre-LN 演进与 DeepNorm（千层缩放）",
+  "summary": "梳理残差归一化布局的历史演进：解释 2017 年原版 Post-LN Transformer 为何在缺少长预热时会发生梯度爆炸，为何 Pre-LN 取代了它（却带来深层残差方差增长），以及 DeepNorm / Peri-LN / Sandwich-LN 如何恢复稳定的深层残差缩放。",
+  "ai_guide": {
+    "tldr": "把归一化放在残差加法外面（Post-LN）表达力强但容易梯度爆炸，搬到里面（Pre-LN）好训练但深层数值越加越胖，而 DeepNorm 和现代 Sandwich/Peri-LN 则是把两者的优点结合起来的终极妥协。",
+    "pain_point": "在 Transformer 里，LayerNorm 放错半步位置（加法前还是加法后）就会天差地别。最初的 Post-LN 把归一化挡在主干道上，就像高速公路每隔一公里设一个收费站，反向传播的梯度穿过几十个收费站极易失真爆炸；后来大家把归一化搬到支路上（Pre-LN），主干道畅通无阻了，却因为几十条支路不断往主干道倒货，车流越往后越膨胀（深度诅咒）。DeepNorm 用数学公式精准调大主路权重、压小支路初值把 Post-LN 推到了 1000 层，而现代大模型（Gemma 2/3、OLMo 2）则更偏爱在支路进出口各装一个 RMSNorm（Sandwich/Peri-LN）。",
+    "when_to_care": "这是每一位预训练工程师必须烂熟于心的“底层架构语法”：训练 1B 以下小模型直接用标准 Pre-LN + QK-Norm；上到 7B–100B+ 深层模型一旦观察到深层残差流 RMS 飙升或中后期 Loss Spike，就该切换到 Sandwich-LN / Peri-LN。"
+  },
+  "observations": [
+    {
+      "source_label": "On Layer Normalization in the Transformer Architecture (Xiong et al., ICML 2020)",
+      "metric": "gradient_norm_at_init",
+      "delta": "从数学上证明了 Post-LN 在初始化时会在输出层附近产生与深度无关的 O(1) 期望梯度（缺少精细 LR warmup 时极易不稳定），而 Pre-LN 则将梯度平滑缩放为 O(1/sqrt(L))",
+      "notes": "奠定了 Pre-LN 自 2020 年起成为默认 Transformer 布局的地位。"
+    },
+    {
+      "source_label": "DeepNet: Scaling Transformers to 1,000 Layers (Wang et al., Microsoft)",
+      "metric": "max_trainable_depth",
+      "delta": "通过将残差支路放大 alpha=(2N)^(1/4) 并将子层投影初始化缩小 beta=(8N)^(-1/4)，成功将 Post-LN 干净扩展至 1,000 层而不发散",
+      "notes": "证明了 Post-LN 更高的表征容量可以通过严格的更新界缩放加以稳定（发表于 2022 年，为保持历史脉络与 2017 年 Post-LN 归并整理）；现代模型（Gemma 2/3、OLMo 2）则改采 Sandwich/Peri-LN（残差分支内部的 Pre-LN + 子层后 RMSNorm），同时兼得 Pre-LN 的梯度流与有界残差方差。"
+    }
+  ],
+  "body": "## 机制\n\n归一化层相对于残差加法（`+`）的摆放位置，从根本上决定了梯度传播与激活幅值随深度 `L` 的演化规律：\n\n1. **Post-LN（2017 年原版 Transformer）：** `x_{l+1} = Norm(x_l + F(x_l))`。单层表达能力强，但 `Norm` 直接坐落在残差主干道上——反向传播梯度必须穿过 `L` 个雅可比因子连乘，除非学习率预热极小且极其缓慢，否则极易在早期层引发剧烈梯度爆炸。\n2. **Pre-LN（2019–2024 年默认方案）：** `x_{l+1} = x_l + F(Norm(x_l))`。保留了干净的恒等残差高速公路，支持快速收敛——但会导致残差流范数 `||x_l||` 按 `O(sqrt(L))` 到 `O(L)` 增长，使深层贡献越来越微弱（“深度诅咒 / curse of depth”），并在 `7B–32B` 规模诱发训练尖峰。\n3. **DeepNorm（2022）：** 通过放大残差直连 `x_{l+1} = Norm(alpha * x_l + F(x_l))`（其中 `alpha = (2L)^(1/4)`）并缩小 `W_V, W_O, W_1, W_2` 的初始化尺度 `beta = (8L)^(-1/4)` 修复 Post-LN，使整个模型的单步更新量保持 `||ΔF|| = O(1)`。\n4. **Sandwich-LN / Peri-LN（2024–2025 Gemma 2/3 与 OLMo 2 综合演进）：** 在残差分支*内部*于 `F` 的**之前**和**之后**都放置 `RMSNorm`：`x_{l+1} = x_l + Norm_post(F(Norm_pre(x_l)))`（或 OLMo 2 的子层后归一化 `x_{l+1} = x_l + Norm(F(x_l))`）。既完整保留了 Pre-LN 干净的恒等主干道，又严格限制了每个子层的输出贡献幅值！\n\n## 极简干净伪代码\n\n```python\n# Modern Sandwich-LN / Peri-LN (Gemma 2/3): keeps identity highway AND bounds sublayer outputs\ndef sandwich_block(x, pre_norm, post_norm, sublayer):\n    return x + post_norm(sublayer(pre_norm(x)))\n```\n\n## 超参数旋钮与安全默认值\n\n- 对于 `< 1B` 模型：标准 `pre-ln-rmsnorm` + `qk-norm` 最简洁且最快。\n- 对于出现深层范数暴涨或 Loss Spike 的 `7B–100B+` 深层模型：切换至 **Sandwich-LN / Peri-LN**（残差分支内 `pre_norm` + `post_norm`）或 OLMo 2 的子层后 RMSNorm。\n\n## 100 步冒烟测试\n\n- 在第 100 步和第 1,000 步绘制从第 `0` 层到第 `L-1` 层的逐层残差流 RMS `rms(x_l)`：在 Sandwich-LN 或 DeepNorm 下，跨深度的 RMS 增长应保持平滑受控（绝不会在最后几层暴涨 `10×–100×`）。\n\n## 权衡、失效模式与规模行为\n\n- Sandwich-LN 每块仅多出 2 次轻量的逐元素 RMSNorm（约 `1–2%` 开销），却消除了 OLMo 2 和 Gemma 2/3 报告中 `32B+` 训练发散的主要根源之一。"
+}

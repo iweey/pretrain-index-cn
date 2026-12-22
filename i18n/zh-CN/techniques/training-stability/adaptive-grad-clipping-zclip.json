@@ -1,0 +1,19 @@
+{
+  "source_sha": "6e3a6ee1f5642195",
+  "name": "自适应防尖峰梯度裁剪（ZClip 与全局范数裁剪）",
+  "summary": "用 ZClip 替代静态全局梯度范数裁剪（例如固定 max_norm=1.0）——持续追踪梯度范数的指数移动均值（EMA）和标准差，仅对统计学异常的 z-score 尖峰（z > 2.5）实施动态裁剪——在激进学习率下消除发散，同时不误伤正常的健康更新。",
+  "ai_guide": {
+    "tldr": "不再用死板的固定上限（比如 `max_norm=1.0`）一刀切裁剪梯度，而是动态记住最近梯度的正常波动区间，只把突然飙出 2.5 倍标准差的“异常尖峰”按下去。",
+    "pain_point": "传统梯度裁剪就像在整条高速公路上从头到尾限死时速 60 公里：训练初期模型健康梯度本来就在 2.0–5.0 之间，限死 1.0 天天误踩刹车拖慢学习；到了训练后期健康梯度自然降到 0.2 左右，此时突然爆发一个暴涨 5 倍到 0.95 的致命尖峰，固定阈值 1.0 却完全放行不管！ZClip 就像智能巡航雷达，实时追踪最近的正常梯度均值和方差，只有当某一步突然冲出正常范围（`z > 2.5`）时才精准出手压回安全边界。",
+    "when_to_care": "几乎适用于所有规模的预训练，尤其是当你尝试推高学习率以加速收敛、或者在中后期遇到虽小于 1.0 却依然引发 Loss 震荡的相对尖峰时——代码只需 15 行，几乎零显存和零通信开销。"
+  },
+  "observations": [
+    {
+      "source_label": "ZClip: Adaptive Spike Mitigation for LLM Pre-Training (Kumar et al., BluOrion)",
+      "metric": "spike_count_and_final_val_loss",
+      "delta": "在激进的 3e-3 峰值学习率下（无裁剪与固定 max_norm=1.0 均发生尖峰或发散），成功化解了突发梯度尖峰，并以近乎零计算开销降低了最终验证集困惑度",
+      "notes": "采用 EMA 衰减 alpha=0.97 和异常阈值 z_thresh=2.5（将异常范数裁剪至 mean + z_thresh * std，而非随意的静态 1.0）。"
+    }
+  ],
+  "body": "## 机制\n\n标准的固定全局 L2 梯度裁剪（`clip_grad_norm_(params, 1.0)`）存在固有的尺度漂移缺陷：训练早期健康的梯度范数停留在 `2.0–5.0` 左右，而训练后期健康的范数会回落到 `0.15–0.30`。因此，静态阈值 `1.0` 既会在早期过度裁剪正常步，*又*会让后期高达 `5×` 的剧烈尖峰（`0.20 → 0.95`）毫无阻拦地溜过去！\n\n**ZClip** 用一个 15 行的统计追踪器解决了这一问题：\n1. 维护全局 L2 梯度范数 `g_t` 的滑动 EMA 均值 `mu_t` 与方差 `sigma_t^2`（`alpha = 0.97`）。\n2. 计算标准化异常得分 `z_t = (g_t - mu_t) / (sigma_t + eps)`。\n3. 若 `z_t > z_thresh`（例如 `2.5`），则动态将梯度范数封顶在 `clip_val = mu_t + z_thresh * sigma_t`（并且务必用**裁剪后**的值去更新 EMA，防止一个高达 `10^4` 的极端离群点毒化 `mu_t` 和 `sigma_t`！）。\n\n## 极简从零实现伪代码\n\n```python\nimport math\nimport torch\n\nclass ZClip:\n    def __init__(self, alpha: float = 0.97, z_thresh: float = 2.5, warmup_steps: int = 25, eps: float = 1e-6):\n        self.alpha, self.z_thresh, self.warmup_steps, self.eps = alpha, z_thresh, warmup_steps, eps\n        self.step, self.mean, self.var = 0, 0.0, 0.0\n\n    @torch.no_grad()\n    def clip(self, parameters) -> tuple[float, float]:\n        params = [p for p in parameters if p.grad is not None]\n        raw_norm = torch.nn.utils.clip_grad_norm_(params, float(\"inf\")).item()\n        self.step += 1\n        if self.step == 1:\n            self.mean = raw_norm\n            return raw_norm, raw_norm\n        std = math.sqrt(max(self.var, 0.0))\n        clipped_norm = raw_norm\n        if self.step > self.warmup_steps and std > self.eps:\n            max_allowed = self.mean + self.z_thresh * std\n            if raw_norm > max_allowed:\n                scale = max_allowed / (raw_norm + self.eps)\n                for p in params:\n                    p.grad.mul_(scale)\n                clipped_norm = max_allowed\n        # Update EMA using clipped_norm so extreme spikes cannot corrupt running baseline!\n        delta = clipped_norm - self.mean\n        self.mean = self.alpha * self.mean + (1.0 - self.alpha) * clipped_norm\n        self.var = self.alpha * self.var + (1.0 - self.alpha) * (delta * (clipped_norm - self.mean))\n        return raw_norm, clipped_norm\n```\n\n## 超参数旋钮与安全默认值\n\n- **`alpha = 0.97`**、**`z_thresh = 2.5`**、**`warmup_steps = 25–50`**（在 EMA 方差稳定前的最初 25 步内，使用标准 `max_norm = 1.0` 作为兜底保护）。\n- **必须规避的致命 Bug：** 绝不要用*未裁剪*的 `raw_norm` 去更新 `self.mean` 和 `self.var`！一次 `1e5` 的梯度尖峰就会把 `std` 撑爆到 `1e4`，导致 ZClip 在接下来 200 步彻底“失明”。\n\n## 100 步冒烟测试\n\n- 记录 `raw_norm`、`clipped_norm` 和 `clip_fraction`（`raw_norm > clipped_norm` 的比例）：健康的训练应当仅在 `< 1%–3%` 的步数触发裁剪（只抓真正的尖峰），同时 `mean` 应平滑贴合梯度范数的自然下降曲线。\n\n## 权衡、失效模式与规模行为\n\n- 零额外显存且零额外通信（直接复用标准 `clip_grad_norm_` 已经算出的全局范数标量）。\n- 注意：裁剪掩盖的是症状而非病根——如果 ZClip 持续在 `>10%` 的步数高频触发，务必排查底层失稳诱因（如 `qk-norm`、`z-loss`、`adam-beta2-095-eps-tuning` 或 `silent-data-corruption-and-straggler-mitigation`）。\n"
+}

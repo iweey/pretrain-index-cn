@@ -1,0 +1,31 @@
+{
+  "source_sha": "5d998080d8f69807",
+  "name": "基于依赖拓扑排序的仓库级代码打包（Repository-Level Code Packing via Dependency Topological Sorting）",
+  "summary": "解析代码仓库内部源文件之间的导入/依赖图，通过确定性方式打破循环依赖（最小入度/字典序平局裁决），并在同一训练上下文中按“先定义后使用”的顺序拼接文件（DeepSeek-Coder、StarCoder 2、Qwen2.5-Coder），从而教会模型跨文件符号解析与仓库级推理。",
+  "ai_guide": {
+    "tldr": "不再把代码仓库里的文件打散成孤立碎片去喂模型，而是先理清谁调用了谁（import 依赖关系），把被调用的基础工具文件排在前面、主程序排在后面，整仓打包放进同一个上下文窗口里一起学。",
+    "pain_point": "早期训练代码模型时，大家把全网代码拆成单个文件随机打乱，甚至按单文件去重。这就像把一本小说拆散乱序发给读者，里面每句 `import utils` 都找不到对应的 `utils.py`，模型只能凭空瞎猜函数长什么样，完全学不会看懂整个工程项目。",
+    "when_to_care": "训练代码大模型或具备强编程/智能体（Agentic Coding）能力的通用大模型时必选，尤其在 16K 到 128K 长上下文阶段对跨文件补全和项目级修改收益巨大。"
+  },
+  "observations": [
+    {
+      "source_label": "DeepSeek-Coder（Guo 等人，2024）",
+      "metric": "repo_level_code_completion",
+      "delta": "在 16K 上下文内将整个仓库的文件按导入依赖有向无环图（DAG）排序并拼接，大幅提升了跨文件代码补全（CrossCodeEval）与项目级 FIM 表现",
+      "notes": "采用了仓库级去重而非文件级去重，以避免剥离被其他文件导入的依赖模块。"
+    },
+    {
+      "source_label": "StarCoder 2 and The Stack v2（Lozhkov 等人，2024）",
+      "metric": "repo_context_packing_adoption",
+      "delta": "在长上下文训练阶段将同一仓库中的相关文件（外加 Issue、PR 和 Notebook）打包在一起",
+      "notes": "同时配套了作者退出登记机制（opt-out registries）与密钥扫描过滤。"
+    },
+    {
+      "source_label": "Qwen2.5-Coder（Hui 等人，2024）",
+      "metric": "repo_level_and_agentic_coding",
+      "delta": "在中期与长上下文预训练阶段采用仓库级文件组织、依赖感知排序及仓库级 FIM",
+      "notes": "支持高达 128K 上下文的完整跨文件上下文学习。"
+    }
+  ],
+  "body": "## 问题与动机\n\n现实世界的软件工程很少只存在于单个孤立文件中。当代码预训练把单个文件随机打散塞进不同 batch，并且运行**文件级**去重时，每一条 `import foo from './utils'` 都指向看不见的未知符号。模型被迫去瞎猜函数签名、类型定义和辅助逻辑，而不是学会在上下文窗口内回头关注前面已经出现的文件。\n\n仓库级代码打包会重建每个项目的导入依赖图，并按**先定义后使用（definition-before-use）** 的顺序序列化文件，让排在后面的调用者能够在同一个因果注意力窗口内真正解析前面定义好的符号。\n\n## 机制与净室架构\n\n1. **仓库级去重：** 在*仓库*粒度上对克隆库和 fork 去重（例如对拼接后的仓库内容跑 MinHash），防止共享工具文件被盲目从活跃仓库中抽走。\n2. **导入 / 依赖解析：** 按编程语言通过正则表达式或 tree-sitter AST 解析导入语句（`import`、`from ... import`、`#include`、`require`、`use`），构建有向边 `dependency -> importer`（确保定义排在调用者之前）。\n3. **循环安全拓扑排序：** 使用带确定性最小堆的 Kahn 算法；每当循环导入导致零入度节点为空时，弹出剩余节点中**入度最小**的节点来打破循环（平局时按最短路径/字典序路径或文件角色裁决——例如让 `README`/配置文件靠前、`tests/` 靠后）。\n4. **带仓库边界掩码的打包序列化：** 用显式路径头 token 格式化每个文件（`<repo_name>...\\n<file_sep>src/utils.py\\n...`）。在同一仓库内部保持跨文件因果注意力**开启**，**仅在不同仓库之间**应用文档内注意力掩码（`document-packing-intra-doc-masking`）。\n\n```python\nimport heapq\n\ndef cycle_safe_toposort(files: list[str], deps: dict[str, set[str]]) -> list[str]:\n    # deps[caller] = set of local repo files that `caller` imports\n    file_set = set(files)\n    in_deg = {f: 0 for f in files}\n    adj = {f: [] for f in files}\n    for caller, imported in deps.items():\n        if caller not in file_set:\n            continue\n        for dep in imported:\n            if dep in file_set and dep != caller:\n                adj[dep].append(caller)\n                in_deg[caller] += 1\n\n    remaining = set(files)\n    order: list[str] = []\n    # Kahn's algorithm with minimal-in-degree cycle breaking\n    while remaining:\n        ready = [f for f in remaining if in_deg[f] == 0]\n        if ready:\n            heap = ready\n            heapq.heapify(heap)\n            while heap:\n                u = heapq.heappop(heap)\n                if u not in remaining:\n                    continue\n                remaining.remove(u)\n                order.append(u)\n                for v in adj[u]:\n                    if v in remaining:\n                        in_deg[v] -= 1\n                        if in_deg[v] == 0:\n                            heapq.heappush(heap, v)\n        else:\n            # Circular import: pick node with smallest in-degree, tie-break lexicographically\n            u = min(remaining, key=lambda f: (in_deg[f], f))\n            remaining.remove(u)\n            order.append(u)\n            for v in adj[u]:\n                if v in remaining:\n                    in_deg[v] = max(0, in_deg[v] - 1)\n    return order\n```\n\n## 工程踩坑与代码-论文差异\n\n- **文件级去重会无声毁掉整个仓库：** 如果在仓库打包之前先跑标准文件级 MinHash，常见的 `__init__.py`、`utils.py` 或许可证/配置模板会从 99% 的仓库中凭空消失，直接把依赖图打得支离破碎。请为仓库打包阶段切换到仓库级去重（也可单独保留单文件分片）。\n- **混淆文档内掩码粒度：** 如果你的数据加载器在 `<file_sep>` 而非 `<repo_sep>` 处重置了 FlashAttention 的 `cu_seqlens`，那你就把自己辛辛苦苦排序换来的跨文件注意力信号彻底擦除了！务必严格仅在**仓库**边界处重置 `cu_seqlens` 和 RoPE 位置。\n- **无界巨型单仓（monorepo）会霸占早期训练：** 单个巨型 monorepo（如 Chromium/Linux）可能吃掉一个 batch 的大片份额。请把超大仓库按连通分量或子包切分（`<= 4x` 训练上下文长度），并对单个仓库的采样权重封顶。\n- **与后训练及推理格式保持一致：** 让 `<repo_name>` / `<file_sep>` 分隔符格式与仓库级 FIM（`fill-in-the-middle-fim`）及编程智能体（coding agent）提示格式对齐；同时混入一定比例*随机排序*的仓库，让模型也能稳健处理“调用在前、定义在后”的上下文。\n- **静态构建产物与第三方目录：** 在构建依赖图*之前*先剔除 `node_modules/`、`vendor/`、`dist/`、锁文件以及自动生成的 protobuf 代码，否则它们会霸占每次拓扑排序的最前端。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 仓库排序与单文件打乱代码占比 | 约 `20 - 50%`（常在长上下文中期训练阶段拉高） | 中 | 兼顾短片段补全与跨文件推理技能 |\n| 子仓库切块上限 | `16K - 128K` token（匹配当前阶段上下文长度） | 高 | 防止 monorepo 造成大量截断浪费 |\n| 随机序仓库增强 | 占仓库打包样本的 `10 - 20%` | 低 | 教会模型在定义出现于使用*之后*或 FIM 场景下检索符号 |\n| 仓库分隔符 token | 专用 `<repo_name>`、`<file_sep>` 特殊 token | 高 | 确保绝不与真实代码文本发生冲突 |\n| 第三方 / 自动生成文件剔除 | 清除 `node_modules/`、`*.min.js`、锁文件、构建目录 | 高 | 对依赖图干净程度至关重要 |\n\n## 100 步冒烟测试\n\n- 挑选 10 个真实的多文件 Python/TS/Rust 仓库运行 `cycle_safe_toposort`，验证即使存在循环导入，辅助模块与类型定义仍排在入口文件和测试文件（`main.py`、`test_*.py`）*之前*。\n- 验证同一个仓库内部跨越 `<file_sep>` 时 `cu_seqlens` / `position_ids` **不会**重置，而跨越不同 `<repo_name>` 边界时**确实**会重置。\n- 确认第三方依赖目录和庞大的自动生成文件已从拓扑排序前部排除。\n\n## 何时不要使用\n\n- 短上下文（`<= 2K`）小型代理实验，因为单个上下文窗口内几乎装不下任何跨文件依赖对。\n- 纯算法竞赛或完全孤立的单函数代码数据集（本身不存在跨文件导入）。"
+}

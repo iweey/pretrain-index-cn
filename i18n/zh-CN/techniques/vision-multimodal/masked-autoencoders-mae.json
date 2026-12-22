@@ -1,0 +1,19 @@
+{
+  "source_sha": "830c0d944fbc01bf",
+  "name": "掩码自编码器（MAE — 非对称 75% 像素块重建）",
+  "summary": "随机遮蔽 75% 的图像块，让沉重的 ViT 编码器仅处理剩下的 25% 可见块（预训练提速 3x-4x），再用一个轻量级解码器重建按块归一化的原始像素——非常适合全参数微调，但在冻结特征线性探测上落后于 DINOv2/JEPA。",
+  "ai_guide": {
+    "tldr": "把一张照片随机盖住四分之三，只让大模型看露出的四分之一碎片，然后用一个极小的助手把盖住的像素重新画出来，既省算力又能练出很好的视觉底座。",
+    "pain_point": "图片里的相邻像素高度相似，像 BERT 那样只遮住 15% 时模型随便插值就能蒙对，学不到真本事；而且把所有带遮罩的图块全塞进 ViT 编码器会浪费大量算力。MAE 就像“只给考官看 25% 的拼图碎片”，既加大了考题难度迫使模型理解整体结构，又直接砍掉了编码器 75% 的输入长度，训练速度和显存效率双双飙升。",
+    "when_to_care": "当你打算对视觉、视频（VideoMAE）或音频频谱（AudioMAE）主干进行端到端全参数微调且预训练算力紧张时，MAE 非常划算；但如果你需要一个“冻结不动”就能直接做零样本检索、分割或外挂给 VLM 的强语义编码器，应优先选择 DINOv2、SigLIP 或 JEPA。"
+  },
+  "observations": [
+    {
+      "source_label": "Masked Autoencoders Are Scalable Vision Learners (He et al., Meta FAIR, CVPR 2022)",
+      "metric": "finetuning_accuracy_and_speedup",
+      "delta": "通过让编码器仅处理 25% 的可见块，将预训练算力与显存开销削减超过 3x，且在零外部数据的条件下让 ViT-H 取得了 87.8% 的 ImageNet-1K 微调准确率",
+      "notes": "核心权衡：由于像素 MSE 会消耗容量去预测高频纹理，MAE 的冻结线性探测特征显著落后于 DINOv2 和 I-JEPA——MAE 特别擅长端到端全微调或训练 VideoMAE/AudioMAE 频谱图。"
+    }
+  ],
+  "body": "## 核心机制\n\n图像的空间冗余度远高于文本（像 BERT 那样仅遮蔽 15% 可以轻易通过对相邻像素插值求解！）。**MAE** 通过**非对称编码器-解码器**同时解决了冗余度与速度问题：\n1. 随机丢弃 **75%** 的图像块（在 VideoMAE 中由于时间维度冗余极高，丢弃率高达 `90%`！）。\n2. 将**仅有的 25% 可见块**（不含任何 `[MASK]` Token！）送入深层 ViT 编码器——直接将编码器 `O(S^2)` 注意力 FLOPs 和激活显存削减 `>4×`！\n3. 在被丢弃的位置插入可学习的 `[MASK]` Token，并运行一个极轻量的解码器（例如 8 层、宽度 512），严格在被遮蔽块上预测**按块做过均值/方差归一化的原始像素**（`MSE` 损失）。\n4. 预训练结束后直接丢弃解码器。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef mae_patch_mse_loss(pred_patches: torch.Tensor, target_patches: torch.Tensor, mask: torch.Tensor, norm_pix: bool = True):\n    # pred_patches, target_patches: [B, N, P*P*3], mask: [B, N] (1 = masked, 0 = visible)\n    if norm_pix:\n        mean = target_patches.mean(dim=-1, keepdim=True)\n        var = target_patches.var(dim=-1, keepdim=True)\n        target_patches = (target_patches - mean) / (var + 1e-6).sqrt()\n    mse = (pred_patches.float() - target_patches.float()).pow(2).mean(dim=-1)\n    return (mse * mask).sum() / mask.sum().clamp(min=1.0)\n```\n\n## 超参数旋钮与安全默认值\n\n- **掩码率：** 自然图像取 `0.75`，音频频谱图（AudioMAE）取 `0.80`，视频时空管（VideoMAE）取 `0.90`。\n- **归一化像素目标（`norm_pix=True`）：** 对每个图像块自身的局部均值/标准差进行归一化，可以防止模型在平缓的光照或色调偏移上浪费容量，稳定提升表征质量。\n- **保持解码器足够窄（`dim=512`）：** 解码器如果太强，就会自己把重建任务干完，导致编码器学出来的特征很弱！\n\n## 100 步冒烟测试\n\n- 验证**没有任何 `[MASK]` Token 进入编码器**（检查编码器输入序列长度是否为 `0.25 * N`），验证损失**仅在被遮蔽块上**计算，并在第 20 轮左右目视检查重建图像块，确认清晰的结构已开始涌现。\n\n## 权衡、失效模式与规模行为\n\n- **冻结表征偏弱：** 对于冻结的 VLM 视觉主干或零样本检索/分割任务，`dinov2-self-distillation-vision`、`clip-and-siglip-contrastive-pretraining` 和 `jepa-latent-predictive-pretraining` 均大幅超越 MAE，因为潜空间/对比学习目标会忽略不可预测的像素级纹理噪声。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "d0e480225dcfdc06",
+  "name": "世界动作模型：未来视频与动作联合预训练（GR-2 / DreamZero）",
+  "summary": "超越仅从当前观测被动映射动作的传统 VLA，通过在互联网规模视频语料上预训练（GR-2）或直接基于 14B 预训练图生视频扩散模型微调（DreamZero）来联合预测未来视觉世界状态与电机动作，解锁强大的零样本任务/场景泛化能力以及面向新机器人形态的快速少样本适配。",
+  "ai_guide": {
+    "tldr": "让机器人不再“看一眼就条件反射式地出招”，而是先拿学会了物理规律的视频生成大模型当底座，边在脑海里“预演未来几秒的画面”、边同步输出机械臂动作。",
+    "pain_point": "普通 VLA 是用静态看图说话的 VLM 改出来的，它知道“这是个红杯子”，却不懂倒水时液体怎么晃、折衣服时布料怎么软塌，因此换个陌生厨房或新物体就抓瞎。世界动作模型（WAM）就像请一位常年拍视频的“物理直觉大师”来学开机械臂——它脑子里自带完整的 3D 物理和物体交互规律，干活时先“脑补出杯子被稳稳拿起倒水的画面”，再同步反推出手指该怎么动，哪怕换一台新机器人只需 30 分钟示范就能上手。",
+    "when_to_care": "当你拥有充足的工作站/数据中心 GPU 算力，希望机器人具备极强的未见场景/未见任务零样本泛化能力，或需要极少示范（约 30 分钟）快速迁移到全新机器人本体时，WAM 是最前沿的方向（部署时务必结合少步蒸馏与异步 RTC）。"
+  },
+  "observations": [
+    {
+      "source_label": "GR-2（Cheang 等，ByteDance Research，2024）",
+      "metric": "generalization_to_unseen_scenes_and_tasks",
+      "delta": "先在超过 3,800 万段网络视频上进行未来帧生成预训练，再进行视频与动作联合微调，在未见过的背景、物体及多任务操作上展现出强大的零样本鲁棒性",
+      "notes": "证明生成式未来视频预训练能习得静态图像 VLM 所不具备的隐式 3D 物理规律与物体可供性（affordances）。"
+    },
+    {
+      "source_label": "DreamZero（NVIDIA Research，2026）",
+      "metric": "zero_shot_generalization_and_few_shot_embodiment_adaptation",
+      "delta": "对 14B 预训练视频扩散世界模型进行微调以联合预测未来视频帧与电机动作块，实现了强大的零样本任务/场景泛化以及面向新机器人形态的极速少样本适配（仅需约 30 分钟数据）",
+      "notes": "同时凸显了视频扩散高昂的推理延迟开销，闭环控制必须配合蒸馏与异步执行。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准视觉-语言-动作模型（`vla-action-tokenization-and-chunking`）从**静态图文 VLM** 初始化。尽管 VLM 知道物体叫什么（“红色马克杯”），却缺乏丰富的 **3D 物理动力学先验**（布料如何折叠、液体如何倾倒、松手后动量如何延续）。因此，在没有海量遥操作数据的情况下，被动反应式的 `o_t -> a_t` VLA 难以应对全新场景与未见过的物理交互。\n\n**世界动作模型（World Action Models, WAMs）**（`GR-2`、`DreamZero`）彻底翻转了底座选择：直接从**大规模预训练视频生成模型**（早已精通物体恒常性、光照、碰撞与人类手部操作！）出发，微调其**同时联合预测未来视频帧与机器人动作块**——让模型在规划运动指令的同时“在脑海中预演物理后果”。\n\n## 机制与洁净室架构\n\n主要有两种核心实现范式：\n1. **自回归视频-动作模型（`GR-2`）：** 在数千万段网络视频（超过 50B token 的量化未来视觉 token，以文本与当前帧为条件）上预训练 GPT 风格因果 Transformer。在阶段 2 中，将机器人本体感知与动作块预测头交错融入未来视频预测流程，使共享主干联合更新世界演化与动作表征。\n2. **联合视频-动作扩散 / 流匹配（`DreamZero`）：** 以预训练的 **14B 双向/因果图生视频 DiT**（Rectified Flow）为起点，在**共享 MMDiT / 全自注意力模块**内将轻量级**动作块 token**（承载归一化关节/末端状态与动作）拼接到视频潜在序列之后：\n   - 在每个训练步，向未来视频潜在表示 `v_1` 与未来动作块 `a_1` 分别注入独立或共享的流噪声 `(t_vid, t_act)`。\n   - 优化**加权联合流匹配损失**：`L = L_video + λ_act · L_action`。\n   - 由于视频 DiT 已经从互联网视频中掌握了物理状态转移，仅需极少量目标形态数据（DreamZero 中仅约 30 分钟）即可将机器人的运动学与视频先验精准对齐！\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef wam_joint_video_action_loss(wam_dit, obs_latent: torch.Tensor, text_emb: torch.Tensor,\n                                fut_vid_latent: torch.Tensor, fut_actions: torch.Tensor,\n                                lambda_act: float = 1.0):\n    \"\"\"Joint rectified-flow objective for a World Action Model (DreamZero-style).\"\"\"\n    B = fut_vid_latent.shape[0]\n    device = fut_vid_latent.device\n\n    t_vid = torch.rand(B, device=device)\n    t_act = torch.rand(B, device=device)                                # independent noise decouples modes\n\n    eps_v = torch.randn_like(fut_vid_latent)\n    eps_a = torch.randn_like(fut_actions)\n    v_t = (1.0 - t_vid.view(B, 1, 1, 1, 1)) * eps_v + t_vid.view(B, 1, 1, 1, 1) * fut_vid_latent\n    a_t = (1.0 - t_act.view(B, 1, 1)) * eps_a + t_act.view(B, 1, 1) * fut_actions\n\n    # Shared DiT attention couples future visual dynamics directly with motor action tokens\n    pred_v_vid, pred_v_act = wam_dit(obs_latent, v_t, a_t, t_vid, t_act, text_emb)\n\n    loss_vid = F.mse_loss(pred_v_vid.float(), (fut_vid_latent - eps_v).float())\n    loss_act = F.mse_loss(pred_v_act.float(), (fut_actions - eps_a).float())\n    return loss_vid + lambda_act * loss_act, loss_vid.detach(), loss_act.detach()\n```\n\n## 工程踩坑与论文/代码差异\n\n- **维度严重失衡（`loss_vid` vs `loss_act`）：** 视频潜在表示包含数万个 token，而动作块仅有约 16–50 个低维向量。如果 `lambda_act` 过小（或对损失直接求和而非按模态分别求均值！），梯度会完全忽略机器人运动学，导致 WAM 幻想出画质精美但夹爪直接穿透物体的虚假视频。务必按模态独立归一化损失，并监控两者的梯度范数！\n- **14B 视频主干的高昂推理延迟：** 在实时机器人控制环内直接跑 30–50 步 14B 视频 DiT 去噪远远慢于实时需求。生产级部署必须依赖**少步蒸馏**（`self-forcing-and-causvid-rollout-distillation`）、**异步分块执行**（`real-time-chunking-async-vla-execution`）或非对称的动作优先推理调度。\n- **视觉-运动学脱节（Visual-Kinematic Decoupling）：** 即使视觉逼真度很高，视频生成模型仍可能产生“一厢情愿”的伪物理（物体像施了魔法一样自己飞进夹爪），而真实机械臂轨迹根本无法复现。务必在干净的闭环机器人轨迹上联合训练，并以*物理任务成功率*而非单纯的预测视频 FVD 作为核心评判标准！\n\n## 关键超参数\n\n| 超参数 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `lambda_act` | 依据梯度范数平衡调节 | 防止高维视频损失淹没低维动作梯度。 |\n| `timestep_coupling` | 独立 `(t_vid, t_act)` | 允许基于干净或部分去噪的未来视频推演来查询动作。 |\n| `video_horizon` | 与动作块时长对齐 | 让视觉想象窗口与物理控制窗口保持一致。 |\n| `closed_loop_exec` | 搭配 RTC + 少步蒸馏 | 在 10B+ 视频主干上实现敏捷闭环控制的必备条件。 |\n\n## 100 步冒烟测试\n\n1. **模态梯度平衡检查：** 在第 50 步记录 `||∇_θ loss_vid||` 与 `||∇_θ (lambda_act * loss_act)||`——确保在共享 DiT 模块内没有任何一方被压制超过 `10×`。\n2. **动作条件敏感性测试：** 破坏或替换 `text_emb`（例如从“拿起红色方块”改为“拿起蓝色碗”），验证预测的未来视频轨迹*与*预测的动作块同步发生改变。\n3. **闭环延迟审计：** 在开展真机实验前，先在目标机器人工作站 GPU 上实测每个动作块的端到端挂钟推理耗时。\n\n## 何时不要使用\n\n- **算力/硬件延迟受严格限制时（<20 ms 机载边缘 GPU）：** 14B 视频扩散 WAM 需要重型数据中心/工作站 GPU；边缘部署请改用紧凑型 VLA（`vla-action-tokenization-and-chunking`）或 `diffusion-policy-and-act-imitation`。\n- **当你不需要像素级未来想象时：** 潜在世界规划（`v-jepa-2-latent-video-world-models`）可避免把算力浪费在渲染冗余像素纹理上。"
+}

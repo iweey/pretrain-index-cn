@@ -1,0 +1,11 @@
+{
+  "source_sha": "958aabb8b7671a5e",
+  "name": "Transformer（2017）编码器-解码器基线技术栈",
+  "summary": "开山鼻祖级编码器-解码器 Transformer（Vaswani 等，2017）：Post-LN 残差、正弦位置编码、缩放点积多头自注意力/交叉注意力、ReLU FFN、共享 BPE 词表，以及带平方根倒数预热的 Adam 优化器。",
+  "ai_guide": {
+    "tldr": "这就是 2017 年发表《Attention Is All You Need》的初代 Transformer——它彻底抛弃了慢吞吞的循环神经网络（RNN），奠定了今天所有大语言模型和多模态模型的基因底座。",
+    "pain_point": "在 2017 年以前，翻译和语言模型主要靠 LSTM/RNN 一个词接一个词地顺序读，既没法利用 GPU 并行加速，句子一长还容易“读到后面忘前面”。初代 Transformer 就像把一条单线传话的队伍，改成了一场所有人同时举牌对视的圆桌会议（多头自注意力）：任意两个词之间只需 1 步就能直接交换信息，GPU 可以整句并行暴算，在 8 张 P100 上只用 3.5 天就刷新了机器翻译纪录。",
+    "when_to_care": "无论你是深度学习新手还是资深工程师，回头对照这份 2017 基线（Post-LN、正弦位置编码、ReLU、标签平滑、普通 Adam），就能一眼看清过去近十年里现代预训练技术栈（Pre-LN RMSNorm、RoPE、SwiGLU、AdamW）究竟进化了哪些关键环节、又各自修复了什么早期隐患。"
+  },
+  "body": "## 技术栈概览\n\n初代 Transformer 用堆叠的多头注意力与逐位置前馈网络块（position-wise FFN），取代了传统的循环与卷积序列到序列编码器。\n\n- **架构：** 6 层编码器 + 6 层解码器（Base 版 `d_model=512`、`d_ff=2048`、8 头，约 65M 参数；Big 版 `d_model=1024`、`d_ff=4096`、16 头，约 213M 参数），标准 ReLU FFN，`post-ln-and-deepnorm` 残差排布（`LayerNorm(x + Sublayer(x))`），每层解码器均含 `encoder-decoder-cross-attention`，以及叠加到缩放词嵌入上的 `absolute-sinusoidal-and-learned-pe`。\n- **分词与数据：** WMT 2014 英德任务（约 450 万句对）使用约 37K 共享 BPE 词表，英法任务（约 3,600 万句对）使用 32K WordPiece 词表；按长度分组的 Token 预算批处理（每步约 25K 源 Token + 约 25K 目标 Token）。\n- **正则化与损失：** 带标签平滑（`epsilon_ls=0.1`）的交叉熵损失，残差/嵌入/注意力 Dropout（Base `p=0.1`，Big 英德 `0.3`），共享源端/目标端/输出端词嵌入权重。\n- **优化与算力：** Adam（`beta1=0.9`、`beta2=0.98`、`eps=1e-9`）配合线性预热（`4,000` 步）接平方根倒数衰减；在 8 张 NVIDIA P100 GPU 上训练 100K 步（Base）或 300K 步（Big）。\n\n## 相比上一代的核心差异\n\n- 完全消除了顺序循环计算，代之以高度可并行的缩放点积自注意力，使任意两个位置之间的最大路径长度降为 `O(1)`。\n- 引入多头注意力投影，使不同子空间能够同时追踪局部句法与长距离依赖关系。\n- 结合 Token 预算批处理、标签平滑与预热-平方根倒数学习率调度，仅用 8 张 P100 耗时 3.5 天便将 WMT14 Big 训至 28.4 BLEU——算力消耗比同期 LSTM/ConvS2S 技术栈低了数个数量级。\n- 确立了双向编码器（`bert-2018-stack`）与仅解码器自回归（`gpt-2-stack`、`gpt-3-stack`）两大技术谱系的共同祖先节点。\n\n## 已知未消融 / 混杂的设计选择\n\n- Post-LN 布局在 6+6 层搭配 `4,000` 步预热时运行顺畅，但后续在没有 Pre-LN（`pre-ln-rmsnorm`）或 DeepNorm 初始化缩放的情况下，难以平滑扩展至更深的网络堆叠。\n- 使用 `beta2=0.98`、`eps=1e-9` 且不含解耦权重衰减的 Adam（当时 `adamw-decoupled` 尚未普及），导致步长敏感度与预热时长及标签平滑高度耦合。\n- 论文消融表中正弦位置编码与可学习绝对位置编码的 BLEU 几乎一致；其长度外推能力并未在超出 WMT 短句的场景下经过压力测试。\n"
+}

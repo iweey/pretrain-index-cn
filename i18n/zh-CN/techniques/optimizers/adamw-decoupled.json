@@ -1,0 +1,19 @@
+{
+  "source_sha": "cf48bd0e8a63224f",
+  "name": "AdamW（解耦权重衰减优化器）",
+  "summary": "将 L2 权重衰减从 Adam 的自适应二阶矩梯度归一化中解耦出来，使每个参数严格按自身幅度和学习率成比例收缩，而非受历史梯度均方根的倒数影响。",
+  "ai_guide": {
+    "tldr": "把“防止权重过大（权重衰减）”从 Adam 的梯度自适应缩放里单独拎出来直接作用在权重上，从此调参更省心、泛化更好。",
+    "pain_point": "老版 Adam 把 L2 正则项混进梯度里一起除以历史梯度大小，导致经常剧烈更新的参数几乎没受到正则约束，而很少更新的参数却被狠狠衰减，还把学习率和权重衰减死死缠在一起。这就像发绩效奖金时，把“统一扣税”混进不同岗位的浮薪系数里一起算，结果高薪岗位反而扣税比例更低；AdamW 把扣税（权重衰减）拆成独立一步，按参数自身大小一视同仁地按比例收缩。",
+    "when_to_care": "几乎所有现代大模型预训练的默认基线优化器。即便你在二维隐藏层矩阵上改用 Muon 等新型正交化优化器，一维参数（LayerNorm/RMSNorm、偏置）、词嵌入层和输出头（lm_head）通常仍由 AdamW 负责。"
+  },
+  "observations": [
+    {
+      "source_label": "Decoupled Weight Decay Regularization（Loshchilov & Hutter）",
+      "metric": "generalization_loss",
+      "delta": "持续优于耦合 L2 的 Adam，并将最优学习率（LR）调优与权重衰减（WD）调优解耦",
+      "notes": "成为 2018 年至 2024 年及以后基础模型预训练的通用默认基线优化器。"
+    }
+  ],
+  "body": "## 机制\n\n带有 L2 正则化的经典 Adam 会在除以 `sqrt(v_t) + eps` *之前* 将 `lambda * w` 加到梯度中，导致历史梯度较大的参数受到的有效正则化更弱。AdamW 则在自适应矩预处理之外，直接对权重施加权重衰减（`w <- w - lr * wd * w`）。\n\n## 极简净室伪代码\n\n```python\n# Per-parameter step (conceptual; use fused AdamW in production)\nm = beta1 * m + (1 - beta1) * grad\nv = beta2 * v + (1 - beta2) * grad * grad\nm_hat = m / (1 - beta1 ** step)\nv_hat = v / (1 - beta2 ** step)\nw = w * (1 - lr * weight_decay) - lr * m_hat / (v_hat.sqrt() + eps)\n```\n\n## 超参数旋钮与安全默认值\n\n- 标准 LLM 基线（`>=1B`）：`beta1=0.9`、`beta2=0.95`、`eps=1e-8`、`weight_decay=0.1`。\n- 将一维参数（归一化层、偏置）以及通常的嵌入层排除在权重衰减之外。\n\n## 100 步冒烟测试\n\n- 验证启用了解耦衰减（`fused=True` 或 `foreach=True` 的 `torch.optim.AdamW`），检查 FP32 主状态（master states），并确认预热（warmup）后 `||Δw|| / ||w||` 大致落在 `1e-4` 到 `1e-3` 之间。\n\n## 权衡、失效模式与规模表现\n\n- 每个参数需要维护两份 FP32 优化器状态缓冲区（`m`、`v`，共 8 bytes/param + 4 bytes 主权重），如果没有 FSDP/ZeRO 分片会带来巨大的 HBM 显存压力。\n- 在二维隐藏层权重矩阵上，诸如 `muon-optimizer` 这类正交化矩阵优化器如今在 IsoFLOP 效率上已经能够超越 AdamW，而 AdamW 仍是一维参数、嵌入层和 `lm_head` 的标准选择。"
+}

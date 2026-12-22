@@ -1,0 +1,25 @@
+{
+  "source_sha": "08240321d812a6f1",
+  "name": "原生 1.58 比特三值预训练（BitNet b1.58 从零 QAT）",
+  "summary": "从零开始原生将所有线性层权重预训练为三值 {-1, 0, +1}（在 FP32/BF16 影子权重上结合 absmean 缩放与直通估计器 STE），搭配 8 比特激活、ReLU² 与 SubLN——在 4T Token 上以约 0.4 GB 部署权重体积追平同规模全精度 2B 模型。",
+  "ai_guide": {
+    "tldr": "从训练第 0 步起就把模型权重强行约束成只有 -1、0、+1 三个数的“极简开关”，让推理时几乎只需做加减法不用做乘法、模型体积缩小近 10 倍，还能在 2B 规模上打平普通全精度模型。",
+    "pain_point": "先用全精度训好大模型再事后硬压到 4 比特以下（PTQ），精度往往会断崖式崩塌。BitNet b1.58 换了个思路：训练时前向传播直接把权重四舍五入成 `{-1, 0, +1}` 去实战考试，反向传播再借“直通估计器（STE）”把梯度传给背后偷偷保留的 FP32/BF16“影子权重”做精细微调。就像学像素画，与其先画超清油画再强行打马赛克糊成一团，不如从第一笔就盯着像素网格画画——虽然作画（训练）本身并不比普通画法快，但成品文件体积缩小了 10 倍，在手机或普通 CPU 上都能飞速渲染（推理）。",
+    "when_to_care": "如果你的核心目标是部署到 CPU、笔记本或端侧设备，极度看重极小权重体积（~0.4 GB 跑 2B 模型）和超低推理能耗，BitNet b1.58 非常值得投入；但注意它在现有 GPU 上**并不会加快训练速度**，且尚未在 70B–671B 前沿规模经过公开验证。"
+  },
+  "observations": [
+    {
+      "source_label": "The Era of 1-bit LLMs: BitNet b1.58（Ma 等，Microsoft Research）",
+      "metric": "困惑度与推理能耗（perplexity_and_inference_energy）",
+      "delta": "从约 3B 规模起困惑度追平 FP16 Llama，同时在推理时以加法替代浮点乘法（将权重显存/内存压缩约 10 倍）",
+      "notes": "需要显著更高的峰值学习率（约为 FP16 基线的 2×–4×），才能推动影子权重跨越三值舍入边界。"
+    },
+    {
+      "source_label": "BitNet b1.58 2B4T Technical Report（Ma 等，Microsoft Research）",
+      "metric": "下游基准与显存占用（downstream_benchmarks_and_memory）",
+      "delta": "在推理/数学/代码等基准上以仅约 0.4 GB 非 Embedding 权重体积追平领先的 1.5B–2B 开源全精度模型（Qwen2.5-1.5B、Gemma-2-2B）",
+      "notes": "采用了 ReLU² FFN、输出投影前的 SubLN 归一化，以及两阶段学习率与权重衰减计划（在第二阶段将 WD 清零！）。"
+    }
+  ],
+  "body": "## 机制\n\n训练后量化（PTQ）在 4 比特以下会出现严重崩塌，对经过充分过训练的小模型（`overtraining-inference-optimal-scaling`）尤其致命。**BitNet b1.58** 通过量化感知训练（QAT），从第 0 步起就直接用三值权重 `{-1, 0, +1}` 进行预训练：\n1. **Absmean 三值权重量化：** 按每个权重矩阵的绝对值均值 `gamma = mean(|W|)` 进行缩放，再四舍五入至 `{-1, 0, +1}`：`W_q = clip(round(W / (gamma + eps)), -1, 1)`。\n2. **逐 Token Absmax INT8 激活：** 将激活值量化到 `[-127, 127]`（`W1.58A8`）。\n3. **直通估计器（Straight-Through Estimator，STE）：** 前向传播使用量化后的 `W_q * gamma`；反向传播则让梯度直接穿透 `round` 算子，更新全精度的 **FP32/BF16 影子权重**！\n4. **SubLN + ReLU²：** 在 `W_O` 与 `W_down` 之前紧贴插入额外的 `RMSNorm`（`SubLN`），在 INT8 量化前束缚激活方差，并采用 `relu-squared-activation` 提升稀疏度。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass BitLinear158(nn.Module):\n    def __init__(self, in_features: int, out_features: int):\n        super().__init__()\n        self.norm = nn.RMSNorm(in_features)\n        self.weight = nn.Parameter(torch.empty(out_features, in_features))\n        nn.init.normal_(self.weight, std=0.02)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x = self.norm(x)\n        # Per-token absmax INT8 activation quantization with STE\n        x_scale = 127.0 / x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5)\n        x_q = x + ((x * x_scale).round().clamp(-127, 127) / x_scale - x).detach()\n        # Absmean ternary weight quantization {-1, 0, +1} with STE\n        w_scale = 1.0 / self.weight.abs().mean().clamp(min=1e-5)\n        w_q = self.weight + ((self.weight * w_scale).round().clamp(-1, 1) / w_scale - self.weight).detach()\n        return F.linear(x_q, w_q)\n```\n\n## 超参数旋钮与安全默认值\n\n- **高得多的峰值学习率（BF16 基线的 `2×–4×`）：** 三值阈值会给微小更新制造死区；BitNet 早期必须用更大的峰值学习率，影子权重才真正跨得过 `{-1, 0, +1}` 的符号翻转边界。\n- **两阶段权重衰减（BitNet 2B4T 关键技巧！）：** 第一阶段使用 `wd = 0.1`，进入第二阶段冷却期时直接将 **`wd = 0.0`**，让三值翻转干净地稳定收敛！\n- 保持 Embedding 和 `lm_head` 为 BF16（绝不要把 Embedding/输出头三值化）。\n\n## 100 步冒烟测试\n\n- 记录**权重翻转率**（每步改变 `{-1, 0, +1}` 三值状态的权重比例）与零权重占比（健康训练会稳定在约 `~30–40%` 零值）：如果第 100 步翻转率为 `0.0`，说明峰值学习率设得太低了！\n\n## 权衡、失效模式与规模行为\n\n- **在现有 GPU 上训练并不比 BF16/FP8 更快！** 因为影子权重和 STE 反向传播仍运行在 BF16/FP32 且附带额外的伪量化算子，BitNet 本质上是用**额外的训练时间**换取**巨大的 CPU/端侧推理加速以及约 `~10×` 更小的部署权重体积**。\n- 尚未在 `70B–671B` 前沿规模公开验证（`untested-at-scale`），而在该规模上 `nvfp4-fp4-pretraining` 已能同时提供原生的 Blackwell 训练*与*推理加速。\n"
+}

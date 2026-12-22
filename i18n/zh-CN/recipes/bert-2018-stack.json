@@ -1,0 +1,11 @@
+{
+  "source_sha": "e2ddc15c89dac965",
+  "name": "BERT（2018）双向编码器 MLM 技术栈",
+  "summary": "基于 BooksCorpus + 英文维基百科，通过掩码语言建模（15% 随机掩码）与下一句预测预训练双向 Transformer 编码器，配备 GELU FFN、可学习绝对位置编码以及 Post-LN。",
+  "ai_guide": {
+    "tldr": "现代预训练微调范式的开山鼻祖：通过“完形填空（遮住 15% 的词再同时看左右上下文猜词）”，练出一个能通杀分类、抽取和问答任务的双向语言理解编码器。",
+    "pain_point": "在 BERT 之前，要么像 GPT-1 那样只能从左往右单向看词（做阅读理解时看不到后文线索），要么每个 NLP 任务都得从零造模型。BERT 就像把整部维基百科和图书变成海量“完形填空练习册”，提前帮模型打通双向上下文语义，下游只需加一层极小的线性头微调就能横扫榜单。",
+    "when_to_care": "理解 BERT 技术栈是学习整个大模型预训练演进史的必修第一课；尽管如今通用生成模型已全面转向因果解码器，但在低延迟文本检索向量（Embedding）、重排器（Reranker）与分类审核场景中，BERT 及其后继双向编码器依然活跃。"
+  },
+  "body": "## 技术栈概览\n\nBERT 剥离了 Transformer 解码器，专心预训练一个深层双向编码器，仅需极简的任务专属输出头即可复用于分类、片段抽取和词元标注等各类任务。\n\n- **架构：** 12 层 / `d_model=768` / 12 注意力头（Base，110M）以及 24 层 / `d_model=1024` / 16 注意力头（Large，340M）；采用 `post-ln-and-deepnorm` 风格的 Post-LN LayerNorm、用 `gelu-and-silu-smooth-activations` 替代 ReLU，以及最长支持 512 Token 的可学习 `absolute-sinusoidal-and-learned-pe` 加上句子片段嵌入（segment embeddings）。\n- **训练目标：** `bidirectional-mlm-pretraining`，随机掩码 15% 的 WordPiece Token（80% 替换为 `[MASK]`、10% 替换为随机词、10% 保持不变），并结合句对上的二分类下一句预测（NSP）。\n- **数据与课程：** 30K WordPiece 词表（此处以 `bpe-and-vocab-scaling` 作为 WordPiece 最相近的分类代理），在 BooksCorpus（8 亿词）+ 英文维基百科（25 亿词）上重复训练约 ~40 个 epoch；采用两阶段 `seq_len` 课程（前 90% 步数使用 `seq_len=128`，最后 10% 使用 `seq_len=512`，总计浏览约 ~42.6B Token）。\n- **优化：** 使用带解耦权重衰减的 TensorFlow `AdamWeightDecayOptimizer`（`adamw-decoupled`；`lr=1e-4`，`beta1=0.9`，`beta2=0.999`，`eps=1e-6`，`wd=0.01`，dropout `0.1`），在 16–64 块 Cloud TPU 芯片上运行 100 万步（`batch=256` 条序列），前 1 万步线性预热随后线性衰减。\n\n## 相比前代的核心差异\n\n- 在每一层同时解锁了完整的左侧与右侧上下文条件建模，在 GLUE 和 SQuAD 上全面超越了 ELMo 的浅层双向拼接与 GPT-1 的从左到右因果预训练。\n- 普及了 NLP 领域的“预训练-再微调”范式，并推广了两阶段序列长度预训练（`128 -> 512`）以节省二次方注意力的 FLOPs。\n- 确立了 GELU 在后续多代 Transformer（GPT-2、GPT-3、RoBERTa、ViT）中作为默认非门控激活函数的地位。\n\n## 已知未消融 / 混淆因素\n\n- 后续工作（RoBERTa）证明 BERT 实际上严重欠训练，NSP 相比更长的连续文档打包几乎没有收益甚至带来负面影响，且按 epoch 动态掩码优于静态数据集掩码。\n- 可学习绝对位置编码将上下文长度硬性锁死在 512 Token，而在 33 亿词的语料上反复训练 40 个 epoch 高度依赖 `p=0.1` 的 dropout 和掩码随机性，而非真正的唯一数据规模。"
+}

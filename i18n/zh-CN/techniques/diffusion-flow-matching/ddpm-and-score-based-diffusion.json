@@ -1,0 +1,25 @@
+{
+  "source_sha": "0e8303661ea63764",
+  "name": "去噪扩散概率模型（DDPM）与基于分数的随机微分方程（Score-Based SDEs）",
+  "summary": "奠基性的连续生成训练目标：沿噪声调度表逐步向数据添加高斯噪声，并通过简化的 $\\epsilon$/$v$ 预测均方误差（MSE，等价于多尺度去噪分数匹配）训练去噪器，取代了极不稳定的 GAN 对抗训练。",
+  "ai_guide": {
+    "tldr": "先把清晰图片一步步加满雪花噪点，再教神经网络学会把噪点一步步“擦干净”；训练稳定得多，彻底摆脱了过去 GAN 动不动就崩溃的噩梦。",
+    "pain_point": "早年的生成模型（GAN）靠“造假者”和“鉴宝师”互相博弈，就像两个人在走钢丝上打架，稍不留神就会模式崩塌（永远只画同一张脸）。DDPM 把复杂的博弈变成了踏踏实实的“做去噪回归题”：每次只预测加进去的那一点噪声，目标极其平滑稳定。",
+    "when_to_care": "这是理解一切现代图像、视频、音频和机器人动作扩散模型的理论基石；不过在 2024–2026 年新建前沿大模型时，大家通常会在此基础上升级到更直、更快的流匹配（Rectified Flow）和潜空间扩散（LDM）。"
+  },
+  "observations": [
+    {
+      "source_label": "Denoising Diffusion Probabilistic Models（Ho 等人，NeurIPS 2020）",
+      "metric": "fid_and_training_stability",
+      "delta": "仅使用简单的无加权噪声预测 MSE 损失，在无对抗模式崩塌的情况下追平了当时最顶尖的 GAN（CIFAR-10 上 FID 达到 3.17）",
+      "notes": "证明预测所添加的噪声 epsilon（而非直接预测干净图像 x_0）并省去精确 ELBO 权重，能大幅提升视觉感知质量。"
+    },
+    {
+      "source_label": "Score-Based Generative Modeling through SDEs（Song 等人，ICLR 2021 最佳论文）",
+      "metric": "likelihood_and_ode_sampling",
+      "delta": "将 DDPM 与分数匹配统一进连续时间前向/逆向 SDE 与确定性概率流 ODE（Probability Flow ODE），解锁了快速 ODE 采样器并直接架起了通往 Flow Matching 的理论桥梁",
+      "notes": "早期离散调度表中隐藏的“非零终端信噪比亮度泄漏”缺陷，后来由 Lin 等人（arXiv:2305.08891）揭示并通过 v-prediction + 零终端 SNR 重缩放修复，使模型能够生成纯黑/纯白图像。"
+    }
+  ],
+  "body": "## 机制原理\n\n前向扩散过程按 `x_t = sqrt(alpha_bar_t) * x_0 + sqrt(1 - alpha_bar_t) * eps`（`eps ~ N(0, I)`）向样本添加高斯噪声。与优化极不稳定的极小极大 GAN 判别器不同，DDPM 用简单的均方误差（MSE）训练神经网络 `f_θ(x_t, t)` 来预测以下目标之一：\n- **噪声预测（`eps`-prediction）：** `||f_θ(x_t, t) - eps||^2`（原始 DDPM；在 `x_T` 信号为零的 SNR = 0 处表现吃力）。\n- **速度预测（`v`-prediction，Salimans & Ho 2022）：** `v = sqrt(alpha_bar_t) * eps - sqrt(1 - alpha_bar_t) * x_0`（在包括**零终端信噪比 Zero Terminal SNR** 调度在内的所有 SNR 区间都保持平滑良态！）。\n\n在 2024–2026 年的前沿模型中，弯曲的方差保持型 DDPM 调度表已很大程度上被直线路径的 `rectified-flow-and-logit-normal-sampling` 所取代。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef ddpm_v_prediction_loss(model, x0: torch.Tensor, alpha_bar: torch.Tensor, t: torch.Tensor, cond=None):\n    # alpha_bar: [T] schedule (enforce alpha_bar[-1] == 0 for zero terminal SNR!)\n    eps = torch.randn_like(x0)\n    a = alpha_bar[t].view(-1, *([1] * (x0.ndim - 1)))\n    xt = a.sqrt() * x0 + (1.0 - a).sqrt() * eps\n    v_target = a.sqrt() * eps - (1.0 - a).sqrt() * x0\n    return F.mse_loss(model(xt, t, cond).float(), v_target.float())\n```\n\n## 超参数旋钮与安全默认值\n\n- **EMA 权重对扩散模型而言绝不可妥协：** 务必维护一份去噪器权重的指数移动平均（`decay = 0.999–0.9999`）；未经 EMA 平滑的原始扩散 checkpoint 肉眼可见地充满噪点，FID 分数也会差一大截！\n- **零终端信噪比（Zero-Terminal-SNR）陷阱：** 标准 DDPM 线性/余弦调度在最后一步仍残留 `SNR(T) > 0`，会在训练时把图像平均亮度泄漏进 `x_T`，导致推理时从纯高斯 `N(0, I)` 采样**永远无法**生成漆黑夜景或纯白背景！务必强制 `SNR(T) = 0`，或改用 `rectified-flow-and-logit-normal-sampling`。\n\n## 100 步冒烟测试\n\n- 验证第 0 步在 `eps` 或 `v` 上的 MSE 紧贴 `1.0` 左右（单位方差目标！），确认 EMA 影子权重正在平滑更新，并检查 `t = T` 采样产出的亮度直方图覆盖完整的 `[0, 1]` 亮度范围。\n\n## 权衡、失效模式与规模表现\n\n- 直接在像素空间跑 DDPM 会把巨额算力浪费在建模人眼不可察觉的高频传感器噪点上；在高分辨率（`>= 512px`）或视频生成场景下，请配合 `latent-diffusion-and-vae-kl-bottleneck`，并将传输路径升级为 `rectified-flow-and-logit-normal-sampling`。"
+}

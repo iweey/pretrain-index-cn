@@ -1,0 +1,31 @@
+{
+  "source_sha": "51867d34d58ff7e0",
+  "name": "查询-键归一化（Query-Key Normalization / QK-Norm）",
+  "summary": "在注意力点积之前，对 Query 和 Key 的头投影施加 LayerNorm 或 RMSNorm，从而在高学习率和大规模训练下有效阻止注意力 logits 无界增长以及注意力熵坍缩。",
+  "ai_guide": {
+    "tldr": "在 Query 和 Key 做点积打分之前，先各自做一次归一化（把向量长度拉齐），彻底管住注意力分数飙升和训练炸飞的问题。",
+    "pain_point": "大模型越训越大、学习率越开越高时，Query 和 Key 的向量模长会越漂越大。两个大向量一做点积，算出来的注意力分数动辄飙上几千上万，经 softmax 一算直接变成极端尖刺（注意力熵坍缩），紧接着梯度爆炸、Loss Spike 接踵而至。QK-Norm 就像在两人比身高前先统一穿上平底鞋站在同一水平线上，从源头把点积大小锁死在安全区间内，而且完全不破坏 FlashAttention 内核。",
+    "when_to_care": "几乎是现代所有中大型乃至前沿 LLM、视觉 ViT 及多模态 Transformer（如 Gemma 3、OLMo 2、Qwen3）的必选稳定件！尤其在使用大峰值学习率或 Muon 优化器时，强烈建议默认开启。"
+  },
+  "observations": [
+    {
+      "source_label": "Scaling Vision Transformers to 22B (Dehghani et al.)",
+      "metric": "training_stability",
+      "delta": "在不损害 ImageNet/迁移精度的前提下，彻底消除了由极端注意力 logits（>1e4）引发的训练发散",
+      "notes": "最初在大规模 ViT 预训练中引入，随后迅速被 LLM 与多模态技术栈广泛采纳。"
+    },
+    {
+      "source_label": "2 OLMo 2 Furious (AllenAI)",
+      "metric": "loss_spike_rate",
+      "delta": "与 RMSNorm 重排和 z-loss 结合使用时，大幅减少了梯度范数尖峰并支持更高的稳定峰值学习率",
+      "notes": "在 RoPE 之前对逐头/完整 Q 和 K 投影施加。"
+    },
+    {
+      "source_label": "modded-nanogpt speedrun (Keller Jordan et al.)",
+      "metric": "val_loss",
+      "delta": "提升了收敛稳定性，并允许在 Muon 优化器下采用更激进的高学习率",
+      "notes": "在 Q 和 K 上使用函数式无参数 RMSNorm，在小规模下开销极小。"
+    }
+  ],
+  "body": "## 核心机制\n\n在标准缩放点积注意力中，`Q` 和 `K` 的权重范数在长程训练或大峰值学习率下会不断向上漂移，导致 `Q K^T / sqrt(d_head)` 的 logits 爆炸并退化为 one-hot 的 softmax 分布（注意力熵坍缩），紧接着触发灾难性的梯度尖峰。QK-Norm 直接对 `Q` 和 `K` 施加 LayerNorm 或 RMSNorm（通常在 RoPE 之前按头维度 `d_head` 独立归一化，或在竞速场景中采用无学习仿射权重的函数式归一化），从而将 softmax 之前的点积严格约束在有界范围内。\n\n## 极简净室伪代码\n\n```python\nimport torch.nn.functional as F\n\ndef apply_qk_norm(q, k, q_norm=None, k_norm=None, eps=1e-6):\n    # q, k: [batch, seq, n_heads, head_dim]\n    if q_norm is not None:\n        q = q_norm(q)\n        k = k_norm(k)\n    else:\n        # Parameter-free RMSNorm variant (common in speedruns)\n        q = F.rms_norm(q, (q.size(-1),), eps=eps)\n        k = F.rms_norm(k, (k.size(-1),), eps=eps)\n    return q, k\n```\n\n## 超参数旋钮与安全默认值\n\n- **与 RoPE 的先后顺序：** 按行业惯例在 RoPE *之前*施加 QK-Norm（对于*无缩放* RMSNorm 而言，由于 RoPE 是正交变换，放在 RoPE 前后在数学上完全等价；注意如果带可学习逐维仿射参数 `gamma`，放在 RoPE 之前会破坏 2D 旋转对内的严格等范数性质，除非对内共享 `gamma` 或放在 RoPE 之后，不过 pre-RoPE 依然是主流标准）。\n- **可学习缩放因子：** 在 `7B+` 规模下，按头维度配备可学习 gamma（`nn.RMSNorm(head_dim)`）是标准配置；在 `<1B` 竞速规模下，无参数的 `F.rms_norm` 效果已很好。\n\n## 100 步冒烟测试\n\n- 在前 100 步记录各层的 `max(|Q K^T| / sqrt(d_head))`；启用 QK-Norm 后，最大注意力 logits 应保持紧凑有界（带可学习 `gamma > 1` 时通常 `< 20`；对于无缩放 RMSNorm，依据柯西-施瓦茨不等式在 `d_head = 128` 时严格 `<= sqrt(d_head)` ≈ `11.3`），而不会持续向上漂移。\n\n## 权衡、失效模式与尺度表现\n\n- 每层会增加两个小型的访存受限逐元素归一化 Kernel（除非与 QKV 投影 / RoPE 融合，否则大约带来 1–3% 的单步耗时开销）。\n- 超长上下文检索有时需要比无参数单位 RMS Q/K 所能提供的更锐利的注意力分布；配备可学习的逐维缩放因子 `gamma` 可以干净地解决这一问题。"
+}

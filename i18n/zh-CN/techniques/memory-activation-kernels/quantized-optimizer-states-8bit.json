@@ -1,0 +1,25 @@
+{
+  "source_sha": "4d06a55f427bbeb1",
+  "name": "分块 8-Bit（及 4-Bit）量化优化器状态",
+  "summary": "通过分块归一化，将 AdamW 的 FP32 一阶矩和二阶矩缓冲区（8 字节/参数）压缩为 8-bit 动态指数或分位数块（2 字节/参数），在中小规模上以几乎可忽略的损失影响将优化器 HBM 显存占用削减 75%。",
+  "ai_guide": {
+    "tldr": "AdamW 优化器为每个参数存了两份 FP32 历史动量，占掉显存大头；8-bit 分块优化器把这些历史统计每 2048 个打包成一组压缩到 8-bit，立刻省下 75% 的优化器显存，几乎不掉精度。",
+    "pain_point": "在混合精度训练中，模型权重和梯度加起来才占 4 字节/参数，而 AdamW 的一阶矩 m 和二阶矩 v 两个 FP32 缓冲区就要占掉 8 字节/参数，常常是压垮显存的最后一根稻草。但如果粗暴地把整张动量表转成 INT8，一个超大梯度就会把其他小数值全压成 0。分块 8-bit AdamW（bitsandbytes）把动量切成每 2048 个一组的独立小格，并采用靠近 0 更精细的非线性刻度，既抗异常值又省出 75% 空间。",
+    "when_to_care": "在单机或显存吃紧的 1B–13B 预训练/全参微调中非常立竿见影（务必把 Embedding 层排除在 8-bit 之外）；但到了 100B+ 万亿 token 前沿规模，通常更稳妥的做法是像 DeepSeek-V3 那样用原生 BF16 动量，或用不含二阶矩的 Muon 优化器。"
+  },
+  "observations": [
+    {
+      "source_label": "8-bit Optimizers via Block-wise Quantization (Dettmers et al., ICLR 2022)",
+      "metric": "显存与困惑度（memory_and_perplexity）",
+      "delta": "将优化器状态显存削减 75%（从 8 字节/参数降至 2 字节/参数），同时追平 32-bit AdamW 的困惑度并加快显存带宽受限的优化器更新步骤",
+      "notes": "采用动态树量化（用于有符号一阶矩 m）、2048 元素分块缩放以及稳定的 Embedding 层排除策略。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告（BF16 优化器矩估计）",
+      "metric": "前沿规模优化器显存（optimizer_memory_at_frontier）",
+      "delta": "在 671B MoE、14.8T token 训练中将 AdamW 一阶矩和二阶矩存为 BF16（4 字节/参数）而非 FP32，零损失退化，同时保留 FP32 主权重",
+      "notes": "在 100B+ 规模下，前沿实验室往往更青睐 BF16 矩估计（2x 节省且硬件原生支持）或 Muon（在 2D 权重上彻底省去二阶矩），而非 8-bit 分位数查表。"
+    }
+  ],
+  "body": "## 机制\n\n在混合精度 `adamw-decoupled` 中，两个 FP32 动量张量 `m` 和 `v` 消耗 `8 bytes/param`（占全部 `16 bytes/param` 静态状态的一半）。如果朴素地把 `m` 和 `v` 量化到 INT8 会直接失败，因为单个巨大的离群梯度就会拉爆缩放因子，把微小动量全部压成零。**分块 8-bit Adam（Block-wise 8-bit Adam）** 将每个状态张量切分为独立的小块（例如每块 `2048` 个元素），每块拥有专属的 FP32 `absmax` 缩放因子，并使用**非线性动态指数量化**（靠近零点精度更高，对离群值保持宽动态范围），从而将 `m` 和 `v` 各自压缩至 `1 byte`。\n\n## 极简净室伪代码\n\n```python\n# Conceptual block-wise absmax scaling for optimizer state compression (2048-element blocks)\nimport torch\n\ndef blockwise_normalize(state: torch.Tensor, block_size: int = 2048):\n    flat = state.view(-1)\n    pad = (block_size - flat.numel() % block_size) % block_size\n    if pad:\n        flat = torch.nn.functional.pad(flat, (0, pad))\n    blocks = flat.view(-1, block_size)\n    scales = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)\n    return blocks / scales, scales, pad\n```\n\n## 超参数旋钮与安全默认值\n\n- **排除 Embedding 层（强制要求！）**：务必将 token embedding 的优化器状态保留在 **FP32**（`min_8bit_size` / `StableEmbedding`），因为稀疏且词频极度不均匀的梯度在 8-bit 下会遭遇严重的量化畸变。\n- **`100B+` 前沿规模的替代方案**：将 Adam 矩估计存储为 **BF16**（DeepSeek-V3），或在 2D 矩阵上切换为 `muon-optimizer`（彻底没有二阶矩），可以避开自定义量化查表并在 10T+ token 上干净地扩展。\n\n## 100 步冒烟测试\n\n- 在完全相同的随机种子下，与 FP32 AdamW 对比 1,000 步的损失曲线：两条曲线应重合在 `0.002` nats 以内；如果早期就拉开差距，请立刻检查是否不小心量化了 embedding 或 1D LayerNorm/RMSNorm 参数。\n\n## 权衡、失效模式与规模表现\n\n- 在**单节点 / 显存受限**的 `1B–13B` 训练任务中（8 卡 FSDP 仍不够塞下时）收益巨大。\n- 在 `100B+` 多万亿 token 规模下，`v_t`（跨越 `1e-12` 到 `1e-2` 的梯度平方）在粗糙的 8-bit 块中可能下溢；采用 BF16 矩估计 + FP32 主权重（或 Muon）是更稳妥的前沿选择。"
+}

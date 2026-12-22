@@ -1,0 +1,19 @@
+{
+  "source_sha": "9e37cc636e23ba7d",
+  "name": "稀疏 MoE 辅助负载均衡损失（Auxiliary Load-Balancing Loss）",
+  "summary": "向总损失中加入一个与每个专家被分配 Token 比例及平均路由概率的点积成正比的可微辅助惩罚项，防止混合专家（MoE）模型发生路由坍缩。",
+  "ai_guide": {
+    "tldr": "给 MoE 路由器加一道“防偏科罚款”，哪个专家抢到的 Token 太多、打分又太高就多扣分，逼着路由器把工作雨露均沾地分给所有专家。",
+    "pain_point": "训练 MoE 时有个经典的“马太效应”陷阱：初期碰巧多干了一点活的专家学得更快，路由器一看它表现好就把更多任务派给它，最后 90% 的活全压在 1~2 个专家身上，其余专家彻底“躺平荒废”（路由坍缩）。辅助负载均衡损失就像给派单员定 KPI，如果单子过度集中在某几位员工手里且派单偏好过高，就扣总绩效，强行把冷板凳专家都盘活。",
+    "when_to_care": "这是 2021–2024 年所有稀疏 MoE（如 Switch Transformer、Mixtral）的基础入门标配；但如果你正在搭建 2025–2026 年的新一代 MoE，推荐了解它的两大升级替代方案：无辅助损失动态偏置均衡（DeepSeek-V3）或全局批次负载均衡损失（Qwen3），以减少对主语言模型梯度的干扰。"
+  },
+  "observations": [
+    {
+      "source_label": "Switch Transformers (Fedus et al.)",
+      "metric": "专家利用率（expert_utilization）",
+      "delta": "使用 alpha = 1e-2 在 128–2048 个专家规模下成功防止了路由坍缩",
+      "notes": "2021–2024 年的标准基线 MoE 均衡机制；后续研究发现它会向语言建模主损失引入梯度干扰。"
+    }
+  ],
+  "body": "## 机制\n\n如果不做负载均衡，稀疏 MoE 路由器会产生自我强化效应：训练初期碰巧多收到一点 Token 的专家学得更快，从而吸引更多 Token，最终令其余专家坍缩成死容量（dead capacity）。Switch Transformers 加入辅助损失 `L_aux = alpha * N * sum_i (f_i * P_i)`，其中 `f_i` 是分发给专家 `i` 的 Token 占比，`P_i` 是分配给专家 `i` 的平均路由概率质量。在按 `1 / (T * K)` 归一化的分配约定（`sum_i f_i = 1`）下，完全均匀时的理论最小值为 `alpha`；而在经典 Switch 的 `1 / T` 约定（`sum_i f_i = K`）下，均匀时的理论最小值为 `alpha * K`（例如当 `alpha = 0.01, K = 2` 时为 `0.02`）。\n\n## 极简干净参考伪代码\n\n```python\nimport torch\n\ndef moe_aux_loss(router_probs: torch.Tensor, topk_indices: torch.Tensor, num_experts: int, alpha: float = 1e-2):\n    # router_probs: [T, E], topk_indices: [T, K]\n    one_hot = torch.nn.functional.one_hot(topk_indices, num_classes=num_experts).float()\n    f = one_hot.mean(dim=(0, 1))  # sum(f) = 1.0 (normalized by T * K), so uniform min is alpha\n    P = router_probs.mean(dim=0)                         # mean gate probability per expert\n    return alpha * num_experts * torch.sum(f * P)\n```\n\n## 超参数旋钮与安全默认值\n\n- `alpha`：经典 Switch 取 `1e-2`，现代细粒度 MoE 常取 `1e-3`。太小会导致专家坍缩；太大则会强行把语义毫不相关的 Token 塞进任意专家，损害困惑度（perplexity）。\n\n## 100 步冒烟测试\n\n- 跟踪 `max(f_i) / mean(f_i)`（专家负载不均衡比）和路由器熵；健康的训练在前 200 步之后该比值应稳定在 `1.05–1.25` 附近。\n\n## 权衡、失效模式与规模行为\n\n- 会直接向主语言建模（LM）目标引入干扰梯度——在 2024–2026 年的前沿 MoE 中已很大程度上被 `aux-loss-free-moe-balancing` 所取代。"
+}

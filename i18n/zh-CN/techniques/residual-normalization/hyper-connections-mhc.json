@@ -1,0 +1,25 @@
+{
+  "source_sha": "cce58a909d727725",
+  "name": "流形约束超连接（Manifold-Constrained Hyper-Connections / mHC）",
+  "summary": "将 Transformer 残差流拓宽为通过动态矩阵混合的 n 条并行通道（Hyper-Connections），同时借助 Sinkhorn-Knopp 迭代将残差混合矩阵投影到双随机矩阵构成的 Birkhoff 多胞体上，从而在前沿规模下严格保持深层恒等映射稳定性。",
+  "ai_guide": {
+    "tldr": "把原本单车道的残差高速公路扩建成 4 车道（超连接）允许动态并线，再给每层并线规则套上“双随机矩阵”安全锁（mHC），防止 60 层叠乘后信号指数级爆炸。",
+    "pain_point": "传统 Transformer 所有层都挤在一条宽度为 d 的单车道残差流上读写信息，极易拥堵互相覆写；字节提出的 Hyper-Connections 把它扩成 4 车道并允许每层自由混合车道，小模型效果很好，但上到大模型几十层后，每层混合矩阵连乘起来就像失控的复利，把梯度放大成千上万倍导致瞬间崩溃。DeepSeek 的 mHC 要求每个混合矩阵的行和列之和都严格等于 1（双随机矩阵）——就像无论车怎么变道，总车流量严格守恒，彻底封死了深层信号爆炸。",
+    "when_to_care": "当你构建 10B–100B+ 前沿稠密或 MoE 大模型、追求超越标准单流 Pre-LN 的表征容量与收敛收益，并且团队有能力编写融合算子与重计算来消化 4 倍残差流显存/通信带宽开销时，mHC 是目前经过大规模验证的强力架构升级。"
+  },
+  "observations": [
+    {
+      "source_label": "Hyper-Connections (Zhu et al., ByteDance)",
+      "metric": "val_loss_and_stability",
+      "delta": "在 1B–7B MoE（500B tokens）规模下，n=4 拓宽残差流超越了标准 Pre-LN 残差，但无约束混合矩阵破坏了恒等映射，在更大规模下出现发散",
+      "notes": "证明了多流残差路由具有显著的表征收益，同时也暴露了随后被 mHC 解决的谱放大失效模式。"
+    },
+    {
+      "source_label": "mHC: Manifold-Constrained Hyper-Connections (DeepSeek-AI)",
+      "metric": "loss_and_backward_gain_bound",
+      "delta": "在 3B / 9B / 27B MoE（BF16/FP8）规模下，通过 20 次 Sinkhorn-Knopp 迭代将累积反向梯度增益严格限制在最高约 1.6 倍（对比无约束 HC 的指数级爆炸），在 27B 规模上同时击败标准残差与无约束 HC",
+      "notes": "需要融合的 TileLang/CUDA 算子以及对中间多流激活执行重计算，才能在 n=4 时将训练挂钟时间开销控制在较低水平（约 6.7%）。"
+    }
+  ],
+  "body": "## 机制\n\n标准残差连接在层间仅传递单条 `d` 维向量 `x_l`，迫使每个子层都必须从同一个瓶颈中读取并写回信息。**Hyper-Connections（HC）** 将这条高速公路拓宽为 `n` 条并行流（`X_l ∈ R^{n × d}`，通常 `n = 4`），并引入三个输入依赖的混合矩阵：\n- `H_pre ∈ R^{1 × n}` 将多条流聚合为当前子层的输入，\n- `H_post ∈ R^{n × 1}` 将子层输出分发写回各条残差流，\n- `H_res ∈ R^{n × n}` 在层间交叉混合 `n` 条残差流。\n\n**为什么无约束 HC 在大规模下会失败：** 将无约束的 `H_res` 矩阵跨越 60+ 层连乘会破坏恒等映射性质（`∏ H_res` 的谱范数无界），导致复合信号增益飙升至 `10^3–10^16` 并引发灾难性 Loss Spike。**mHC** 通过 **Sinkhorn-Knopp 归一化**（先取 `exp`，随后交替执行 `T = 20` 轮行归一化与列归一化）将 `H_res` 投影到 **Birkhoff 多胞体**（双随机矩阵：元素非负，且每行、每列元素之和均为 1），同时约束 `H_pre` 与 `H_post` 非负。由于双随机矩阵对矩阵乘法封闭且谱范数恒 `<= 1`，无论网络多深，信号幅值都得到严格守恒。\n\n## 极简干净伪代码\n\n```python\nimport torch\n\ndef sinkhorn_knopp_project(raw_logits: torch.Tensor, iters: int = 20, eps: float = 1e-8) -> torch.Tensor:\n    # raw_logits: [..., n, n] in FP32 for numerical stability\n    M = torch.exp(raw_logits.float() - raw_logits.float().amax(dim=(-2, -1), keepdim=True))\n    for _ in range(iters):\n        M = M / (M.sum(dim=-1, keepdim=True) + eps)\n        M = M / (M.sum(dim=-2, keepdim=True) + eps)\n    return M\n\n# Layer update with n residual streams X: [B, S, n, D]\n# h_in = (H_pre @ X).squeeze(-2)       # H_pre non-negative (sigmoid)\n# y    = sublayer(rmsnorm(h_in))\n# X_next = H_res @ X + H_post * y      # H_res doubly stochastic via Sinkhorn-Knopp\n```\n\n## 超参数旋钮与安全默认值\n\n- **残差流扩张倍数 `n`：** `n = 4` 是表征容量与 HBM 激活带宽之间的最佳甜点。\n- **Sinkhorn-Knopp 迭代次数：** 在 FP32 下执行 `T = 20` 轮（即使 `T = 1–5` 已能大幅遏制发散，而 `T = 20` 可紧密逼近精确的 Birkhoff 投影）。\n- **初始化：** 将 `H_res` 的 logits 初始化为对角占优矩阵，使多流高速公路在第 0 步紧贴 `I_n`（恒等映射）。\n\n## 100 步冒烟测试\n\n- 计算全网所有层的 `H_res` 连乘积（`M_prod = H_res_L @ ... @ H_res_1`），验证 `max(row_sum(M_prod))` 与 `max(col_sum(M_prod))` 始终紧密有界于 `1.0` 附近（绝不漂移超过 `~2.0`）；如果数值爆炸，则说明 Sinkhorn-Knopp 或 `H_pre`/`H_post` 的非负约束配置有误。\n\n## 权衡、失效模式与规模行为\n\n- 将残差高速公路拓宽 `n = 4` 倍会使残差激活显存与流水线阶段间通信量放大 `4×`，因此必须搭配融合算子以及对 `H_pre`/`H_post`/`H_res` 投影执行选择性重计算。\n- **前沿后续动态：** 2026 年的后续工作（`mHC-lite` / 谱球面变体）探索了直接用置换矩阵的 Birkhoff 凸组合来构造双随机矩阵，从而在缺乏自定义 TileLang 算子的硬件上免去 20 轮 Sinkhorn 迭代开销。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "1652ef177b05c38b",
+  "name": "IO 感知分块注意力与 FlashAttention-2/3 反向传播",
+  "summary": "在片上 SRAM 瓦片内精确计算 softmax 注意力，绝不在 HBM 中物化 O(S^2) 大小的注意力矩阵；反向传播时仅保存 O(S) 的 log-sum-exp 统计量进行高速重算，并在 Hopper 上通过 warp 专业化（FA3）达到 >70% 的 H100 TFLOPs 利用率。",
+  "ai_guide": {
+    "tldr": "FlashAttention 是现代大模型训练的“标配心脏”：把原本要塞爆显存的 N×N 注意力大表拆成小块，全程塞在 GPU 极快的片上缓存（SRAM）里算完就扔，反向时靠极小的统计量快速重算，既省出海量显存又提速好几倍。",
+    "pain_point": "普通注意力计算会把长度 S×S 的超大注意力矩阵反复在慢速大显存（HBM）和计算核心之间来回倒腾，文本一长（比如 16K）显存立刻炸掉、显卡大多时间都在干等数据搬运。FlashAttention 就像大厨做菜不再每切一根葱就跑回一楼冷库放一次再跑上来取，而是把一小批食材直接摆在手边案板（SRAM）上切炒装盘一气呵成；因为数学上严格等价，所以一丁点精度都不损失。",
+    "when_to_care": "几乎所有 Transformer 预训练和微调都应该无脑启用 FlashAttention-2（Ampere/A100）或 FlashAttention-3（Hopper/H100）；同时要小心千万别误传稠密 4D 掩码导致 PyTorch 悄悄退回到慢速实现。"
+  },
+  "observations": [
+    {
+      "source_label": "FlashAttention-2 (Dao, ICLR 2024)",
+      "metric": "注意力 TFLOPs 与显存（attention_tflops_and_memory）",
+      "delta": "比 FlashAttention-1 快 2x（在 A100 上达到理论峰值 TFLOPs 的 50%–73%），同时将注意力激活显存从 O(S^2) 降至 O(S)",
+      "notes": "交换了外层/内层循环顺序，使反向传播可沿序列长度并行，并避免了 dQ 上的原子加竞争。"
+    },
+    {
+      "source_label": "FlashAttention-3 (Shah et al., NeurIPS 2024)",
+      "metric": "H100 利用率（h100_utilization）",
+      "delta": "在 H100 上比 FA2 快 1.5x–2.0x（BF16 高达 740 TFLOPs / FP8 约 ~1.2 PFLOPs），得益于 TMA 异步生产者-消费者 warp 专业化与非相干 FP8 分块处理",
+      "notes": "将 softmax 特殊函数单元（SFU）的 exp2 运算与 WGMMA Tensor Core 瓦片计算完全重叠。"
+    }
+  ],
+  "body": "## 机制\n\n标准注意力会将 `[B, H, S, S]` 的分数矩阵与 softmax 概率矩阵写入 HBM，导致其严重受限于显存带宽，且激活显存随序列长度呈平方级增长（`O(S^2)`）。FlashAttention 将 `Q, K, V` 分块（tile）载入片上 SRAM，并维护滑动在线 softmax 统计量 `(m_i, l_i)`，从而使 `S × S` 矩阵**永远不会写入 HBM**。在反向传播中，内核不存储 `P ∈ R^{S×S}`，而是仅保存 `O(S)` 大小的向量 `L = logsumexp(Q K^T)`，并在 SRAM 内即时重算 `P`——以极廉价的额外算力换取海量 HBM 节省与端到端挂钟时间提速。\n\n**为何 FA2/FA3 深刻影响预训练架构决策**：任何落在 `S × S` 内层循环*内部*的注意力改动（例如 `logit-softcapping` 或稠密加性注意力偏置矩阵）都会破坏标准融合 FlashAttention 内核，除非内核显式提供支持（如 FlexAttention 或定制 FA3 epilogue）；而位于内层循环*外部*的改动（`qk-norm`、`gated-attention`、`rope-and-context-extension`）则能 100% 保留峰值 FlashAttention 吞吐！\n\n## 极简净室伪代码\n\n```python\n# PyTorch varlen / packed-document FlashAttention dispatch (zero cross-document leakage)\n# Prefer flash_attn_varlen_func or torch.nn.attention.flex_attention over dense 4D boolean masks!\nimport torch.nn.functional as F\nfrom torch.nn.attention import SDPBackend, sdpa_kernel\n\nwith sdpa_kernel([SDPBackend.FLASH_ATTENTION]):\n    out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)\n```\n\n## 超参数旋钮与安全默认值\n\n- **做文档打包（document packing）时，切勿向 `F.scaled_dot_product_attention` 传入稠密的 `[B, 1, S, S]` 浮点/布尔掩码**：那会静默禁用 FlashAttention，退回 `O(S^2)` 的 math 或 mem-efficient 内核！请改用 `flash_attn_varlen_func(cu_seqlens)` 或 `torch.nn.attention.flex_attention` 块掩码。\n- **确定性反向警示**：FA2/FA3 反向默认使用非确定性原子归约计算 `dQ`（跨步存在轻微的 BF16 舍入顺序差异）。仅在调试逐比特严格可复现时才开启 `deterministic=True`（会带来约 10–15% 的反向减速）。\n\n## 100 步冒烟测试\n\n- 在 1 个测试步中用 `sdpa_kernel([SDPBackend.FLASH_ATTENTION])` 包裹注意力调用（一旦 PyTorch 试图静默回退到 math SDPA，它会直接显式报错！），并验证将序列长度 `S` 翻倍时，峰值 HBM 呈线性增长（`O(S)`）而非平方级增长。\n\n## 权衡、失效模式与规模表现\n\n- 注意力头维度（head dimension）必须符合内核支持的尺寸（`64, 96, 128, 192, 256`；其中 `d_head = 128` 在 Ampere/Hopper/Blackwell 上调优最充分）。\n- **FP8 FA3 反向注意事项**：FP8 注意力在前向/推理阶段已充分验证，而 FP8 注意力*反向*仍需审慎的分块/Hadamard 处理（DeepSeek-V3 与 NVIDIA NVFP4 在训练期间均将注意力算子保留在 BF16！）。"
+}

@@ -1,0 +1,19 @@
+{
+  "source_sha": "391f6511a958cef6",
+  "name": "Rho-1 选择性语言建模（基于参考模型超额损失的 Token 掩码）",
+  "summary": "使用一个在高质量精选语料上训练的小型参考模型对每个训练 Token 计算超额损失（`L_student - L_ref`），仅在信号最强的前 K% Token（如 60%–70%）上反传交叉熵梯度，跳过无意义噪声或已掌握的简单词，在数学与 STEM 上实现 2x–5x 更快收敛。",
+  "ai_guide": {
+    "tldr": "先请一位“学霸参考模型”把语料全批改一遍，训练时只让学生模型重点攻克“学霸都会、但我还不会”的那 60% 黄金 Token，既不浪费时间刷送分题，也不会死磕连学霸都看不懂的乱码。",
+    "pain_point": "一篇网页或教材里真正含金量高的词其实没那么多：大量是“的、了、空格”之类的送分题，还夹杂着乱码、随机 URL、错别字这种“天书题”。如果你只挑 Loss 高的词来学，模型会疯狂钻牛角尖去背天书乱码！Rho-1 的神来之笔是拿学生 Loss 减去学霸参考模型的 Loss（`L_student - L_ref`）：送分题两者 Loss 都很低（差值小），天书乱码两者 Loss 都很高（差值也小），只有“学霸觉得简单、学生还不会”的真正高价值知识点差值最大——精准狙击每一分算力！",
+    "when_to_care": "在**数学/代码领域继续预训练（Continual Pre-training）或中期退火冷却阶段（50B–500B Token）**投入产出比极高；但如果在 15T 全量预训练上提前离线跑参考模型并存约 30TB 逐 Token 分数，存储与预处理税会比较重。"
+  },
+  "observations": [
+    {
+      "source_label": "Rho-1: Not All Tokens Are What You Need (Lin et al., Microsoft, NeurIPS 2024 Best Paper Runner-Up)",
+      "metric": "数学与通用少样本效率（math_and_general_fewshot_efficiency）",
+      "delta": "通过遮蔽超额损失最低的 30%–40% Token，将 1B 与 7B 模型的少样本数学精度提升 +16%–30%（在数学上比基线快 5x–10x 达标，在通用语料上约快 2x）",
+      "notes": "核心洞见：仅按原始学生高损失筛选会挑中随机噪声/哈希/拼写错误；减去干净参考模型的损失（L_student - L_ref）才能精准分离出可学习的高价值 Token！"
+    }
+  ],
+  "body": "## 机制\n\n标准因果语言建模对文档里的每一个 Token 赋予完全相同的损失权重（`1.0`）——无论是微不足道的标点、重复套话，还是不可学习的噪声 Token（URL、base64 字符串、随机 ID）。**Rho-1（选择性语言建模，Selective Language Modeling）** 直接在损失函数内部做 **Token 级过滤**：\n1. 离线阶段，用一个在干净高质量目标数据上训练好的小型精选**参考模型** `R` 将整个语料库前向打分一遍，为每个 Token 存储一个标量 `L_ref(x_i)`（FP16 仅占 2 字节/Token！）。\n2. 学生模型训练时，计算标准逐 Token 交叉熵 `L_θ(x_i)`，并算出**超额损失（excess loss）** `Δ_i = L_θ(x_i) - L_ref(x_i)`。\n3. 将每个批次中排在倒数 `(1 - k)%` 的 Token 的损失梯度置零（只保留学生仍落后于干净参考模型的前 `k ≈ 60%–70%` Token！）。\n\n*（注意：前向传播依然完整经过 100% 的 Token，因果上下文丝毫不受破坏——改变的仅仅是损失掩码！）*\n\n## 极简干净参考伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef rho1_selective_ce_loss(logits: torch.Tensor, targets: torch.Tensor, ref_token_losses: torch.Tensor, keep_ratio: float = 0.6):\n    # logits: [N, V], targets: [N], ref_token_losses: [N] precomputed offline\n    per_tok_loss = F.cross_entropy(logits.float(), targets, reduction=\"none\")\n    excess = (per_tok_loss.detach() - ref_token_losses.float())\n    k = max(1, int(keep_ratio * per_tok_loss.numel()))\n    _, top_idx = torch.topk(excess, k=k, sorted=False)\n    return per_tok_loss[top_idx].mean()\n```\n\n## 超参数旋钮与安全默认值\n\n- **`keep_ratio`（`k`）：** 广泛通用预训练取 `0.6–0.7`；垂直数学/代码继续预训练或 `mid-training-annealing-cooldown` 阶段取 `0.5–0.6`。\n- **切勿仅按原始 `L_θ` 筛选（关键反面结论！）：** 不减去 `L_ref` 而直接取原始 `L_θ` 的 top-k 会主动把模型引向随机 URL、哈希和损坏的 UTF-8 乱码——导致模型质量急剧恶化！\n\n## 100 步冒烟测试\n\n- 抽检一篇数学/代码样例文档中哪些 Token 被保留、哪些被遮蔽：保留的 Token 应当高度聚焦于公式、变量名、逻辑连接词和领域事实，而被遮蔽的应当是 HTML 样板、空白符和随机 ID。\n\n## 权衡、失效模式与规模行为\n\n- **前置参考打分税：** 在 15T Token 上预先计算 `L_ref` 需要用参考模型跑完一遍全量前向并存储约 30 TB 的 FP16 逐 Token 分数——因此 Rho-1 投资回报率最高的场景是**继续预训练 / 中期退火（`50B–500B` Token）**或垂直领域专项训练！\n- **参考模型偏置：** 学生模型会继承参考模型的领域偏好；做通用预训练时，务必选用领域多元、数据干净的参考模型（或参考模型集成）。"
+}

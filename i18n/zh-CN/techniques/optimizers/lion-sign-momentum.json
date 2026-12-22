@@ -1,0 +1,19 @@
+{
+  "source_sha": "43a7a041c2a461a3",
+  "name": "Lion（进化符号动量优化器）",
+  "summary": "用逐元素 `sign(interpolate(m, g))` 更新取代 AdamW 的二阶矩，且仅维护单个动量缓冲区（优化器显存比 AdamW 少 50%），在大批量视觉/扩散模型预训练中优势显著，而在 LLM 上对学习率/权重衰减缩放较为敏感。",
+  "ai_guide": {
+    "tldr": "把 AdamW 的方差账本彻底扔掉，每一步不管梯度是大是小，只看“正负号”统一迈出固定大小的一步，显存直接省一半。",
+    "pain_point": "AdamW 要存“一阶动量”和“二阶方差”两本大账，显存占用高。Lion 通过程序进化搜索发现：其实只要记住一份动量，更新时直接取符号（+1 或 -1），每个参数都严格走同样的步长 `±lr`，省去了一整份方差显存。这就像带队行军不再给每个人单独计算步伐厘米数，只喊“向左还是向右，统一迈一步”；正因如此，每一步的绝对步幅比 AdamW 大得多，所以必须把学习率缩小 3–10 倍、权重衰减放大 3–10 倍。",
+    "when_to_care": "在大批量视觉模型（ViT、CLIP）和扩散模型预训练中表现极佳，显存省一半还能大幅减少步数；但如果是文本大语言模型且批量不大，Lion 往往与精调 AdamW 打平或略逊，且在二维矩阵上已被 Muon 家族超越。"
+  },
+  "observations": [
+    {
+      "source_label": "Symbolic Discovery of Optimization Algorithms（Chen et al., Google, NeurIPS 2023）",
+      "metric": "accuracy_and_memory",
+      "delta": "优化器状态显存相比 AdamW 减少 50%，并在 ViT/CLIP/Diffusion 预训练上带来大幅加速（ViT/扩散模型上步数减少高达 2x–5x），在 LLM 上则表现为温和提升或持平",
+      "notes": "要求学习率比 AdamW 小 3x–10x，同时权重衰减大 3x–10x，以保持乘积 lr * wd 恒定！"
+    }
+  ],
+  "body": "## 机制\n\n通过针对优化器更新规则的进化程序搜索发现，**Lion** 完全省去了 Adam 的二阶矩缓冲区 `v_t`，并改用 `sign(...)` 使每个参数坐标都收到幅度均匀为 `±lr` 的更新（本质上是 $\\ell_\\infty$ 最速下降步）：\n\n```\nc_t = beta1 * m_{t-1} + (1 - beta1) * g_t\nw_t = w_{t-1} * (1 - lr * wd) - lr * sign(c_t)\nm_t = beta2 * m_{t-1} + (1 - beta2) * g_t\n```\n\n注意其中巧妙的解耦动量技巧：`c_t` 使用 `beta1 = 0.9` 来决定当前更新方向，而存储的状态 `m_t` 使用更慢的 `beta2 = 0.99` 来记住长期方向！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef lion_step(p: torch.Tensor, g: torch.Tensor, m: torch.Tensor, lr: float, wd: float, beta1: float = 0.9, beta2: float = 0.99):\n    p.mul_(1.0 - lr * wd)\n    update = m.mul(beta1).add(g, alpha=1.0 - beta1).sign_()\n    p.add_(update, alpha=-lr)\n    m.mul_(beta2).add_(g, alpha=1.0 - beta2)\n```\n\n## 超参数旋钮与安全默认值\n\n- **强制 LR / WD 换算规则（最常见踩坑点！）：** 由于 `sign(c)` 的 RMS 为 `1.0`（远大于 Adam 典型的更新 RMS `~0.1–0.3`），你必须设置 **`lr_lion ≈ lr_adamw / 3` 到 `lr_adamw / 10`** 以及 **`wd_lion ≈ wd_adamw * 3` 到 `wd_adamw * 10`**，以保持有效衰减乘积 `lr * wd` 不变！\n- **LLM 专用 betas：** 对大语言模型使用 `(beta1=0.95, beta2=0.98)`（比视觉默认的 `0.9, 0.99` 更稳定）。\n\n## 100 步冒烟测试\n\n- 验证 `lr * wd` 与你的 AdamW 基线高度一致，并监控跨步的全局 Loss 方差：如果前 200 步 Loss 剧烈震荡，说明要么 `lr` 过高（忘了缩小 `3×–10×`！），要么批量太小（`Lion` 依赖大批量才能发挥威力！）。\n\n## 权衡、失效模式与规模表现\n\n- **模态分化：** Lion 在大批量**视觉（ViT/CLIP）和扩散模型**预训练中光芒最盛；而在**文本 LLM** 中，社区受控消融表明 Lion 在小批量下往往与精调 AdamW 打平或略微落后，如今在二维矩阵上也已被 `muon-optimizer` 超越。"
+}

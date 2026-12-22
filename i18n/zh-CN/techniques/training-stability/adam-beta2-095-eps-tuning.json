@@ -1,0 +1,25 @@
+{
+  "source_sha": "1a0ec204597044d4",
+  "name": "1B 以上规模将 Adam β2 降至 0.95（与 ε 调优）",
+  "summary": "在参数量超过约 1B 的模型中，用 beta2=0.95（配合审慎选取的 epsilon）覆盖 PyTorch AdamW 默认的 beta2=0.999，使二阶矩方差估计能迅速响应瞬态梯度尖峰，避免因滞后而导致训练失稳。",
+  "ai_guide": {
+    "tldr": "训 1B 以上大模型时，千万别用 PyTorch AdamW 默认的 `beta2=0.999`，一定要手动改成 `0.95`，让优化器的“刹车减震器”反应快上 50 倍。",
+    "pain_point": "AdamW 通过维护梯度平方的滑动平均 `v_t` 来自动控制每一步迈多大。PyTorch 默认的 `beta2=0.999` 记忆太长了（半衰期约 693 步），就像一辆避震器反应极其迟钝的卡车：当大 batch 训练突然撞上一个异常脏数据批次、梯度猛冲上去时，分子动量 `m_t` 立刻变大，但分母避震器 `v_t` 却还停留在几百步前的老记忆里没反应过来，结果更新步长瞬间过冲、直接翻车引发 Loss Spike。把 `beta2` 调成 `0.95` 后，半衰期缩短到仅约 14 步，避震器能瞬间感知尖峰并压住步长。",
+    "when_to_care": "这是一个典型的“小模型看不出问题、大模型一踩就炸”的默认参数陷阱：只要你的模型达到 1B 及以上或采用大 batch 预训练，几乎都应默认使用 `betas=(0.9, 0.95)`；只有在极小 batch（`<128K` token）的百兆级小实验上，才偶尔保留 `0.98–0.99`。"
+  },
+  "observations": [
+    {
+      "source_label": "2 OLMo 2 Furious（AdamW beta2=0.95 稳定性实践）",
+      "metric": "spike_recovery",
+      "delta": "在 OLMo 2 全系列训练中使用 beta1=0.9, beta2=0.95, eps=1e-8；该配置同样被 DeepSeek-V3 等前沿 LLM 广泛采纳",
+      "notes": "标记为 T4 实践者经验，因为公开报告中很少在多万亿 token 规模下单独剥离 beta2=0.95 与 0.999 的严格对照消融。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告（AdamW 超参数）",
+      "metric": "training_stability",
+      "delta": "使用 AdamW beta1=0.9, beta2=0.95 平稳完成了 14.8T token 训练",
+      "notes": "在前沿 MoE 规模上印证了 OLMo 2 的 beta2=0.95 默认设置。"
+    }
+  ],
+  "body": "## 机制\n\nPyTorch 默认的 `beta2 = 0.999` 使 Adam 的二阶矩缓冲区 `v_t` 具有约 693 步的半衰期。当大 batch LLM 遭遇突然的梯度分布切换或离群 batch 时，`v_t` 会严重滞后于 `m_t`，导致 `m_hat / sqrt(v_hat)` 剧烈过冲并诱发 Loss Spike。将 `beta2` 降至 `0.95` 可把方差半衰期缩短至约 14 步，使自适应分母能够立即阻尼瞬态梯度爆发。\n\n## 极简从零实现伪代码\n\n```python\noptimizer = torch.optim.AdamW(\n    param_groups,\n    lr=3e-4,\n    betas=(0.9, 0.95),  # NOT PyTorch default (0.9, 0.999)\n    eps=1e-8,           # Some ultra-large runs test 1e-15 when grads are tiny; monitor underflow\n    weight_decay=0.1,\n    fused=True,\n)\n```\n\n## 超参数旋钮与安全默认值\n\n- **小 batch / `<500M` 快速实验（speedruns）：** 在极小 batch 规模（`<128K` tokens）下 `beta2 = 0.95` 可能略显嘈杂；此时有时更偏好 `0.98` 或 `0.99`。\n- **大 batch / `>=1B` 规模训练：** `beta2 = 0.95` 是近乎通用的前沿默认配置。\n\n## 100 步冒烟测试\n\n- 核查优化器状态配置日志确实输出了 `betas: [0.9, 0.95]`，并观察梯度范数尖峰的持续时间：尖峰应在 5–20 步内回落到基线，而不是持续震荡。\n\n## 权衡、失效模式与规模行为\n\n- **规模依赖默认陷阱**的教科书级案例：直接套用 PyTorch 默认的 `AdamW(lr=...)` 会悄悄留下 `beta2=0.999`，这在 100M/10B 规模上看似风平浪静，到了 7B+/1T+ 规模却会无声地大幅抬高发散风险。\n"
+}

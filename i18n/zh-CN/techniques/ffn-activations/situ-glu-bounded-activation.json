@@ -1,0 +1,19 @@
+{
+  "source_sha": "6843e5e49eb54093",
+  "name": "SiTU-GLU（Sigmoid Tanh 单元有界门控激活函数）",
+  "summary": "用平滑有界的门控线性单元替代无界 SwiGLU，通过分别对 gate 分支（`beta_1=4`）和 up 分支（`beta_2=25`）施加 `tanh` 软封顶，将专家 FFN 激活值严格限制在 `+-100` 以内，防止极端 MoE 稀疏度下发生低精度溢出。",
+  "ai_guide": {
+    "tldr": "给 SwiGLU 的两条输入支路分别装上平滑的“限速阀（tanh 软封顶）”，保证乘出来的激活值永远不会冲破 ±100，从而防止超大规模稀疏 MoE 在 FP8/FP4 低精度训练时算炸 NaN。",
+    "pain_point": "普通 SwiGLU 是把两条都可能无限变大的支路直接相乘：平时相安无事，但一旦在几百个专家的超高稀疏 MoE 里遇到极端 Token，两条支路同时飙高，相乘后就会呈平方级爆炸！在动态范围很窄的 FP8/FP4 格式下，一个异常尖峰就能撑爆整个分块缩放因子，把同块里的正常数值全压成 0，瞬间触发 NaN 崩溃。就像给高压水管的进水口和增压泵各装一只弹性泄压阀：水压正常时完全不挡水，一旦遇到极端洪峰就平滑限压，绝不让管网爆裂。",
+    "when_to_care": "当你训练超大规模、超高稀疏度的 MoE 模型（如数百上千个专家）并启用 FP8 / MXFP4 等极低精度格式时，SiTU-GLU 是非常强力的防爆手段；如果是 1B 以下的 BF16 稠密小模型，直接用标准 SwiGLU 就完全够用。"
+  },
+  "observations": [
+    {
+      "source_label": "Kimi K3（Moonshot AI）",
+      "metric": "极端稀疏度下的激活稳定性（activation_stability_under_extreme_sparsity）",
+      "delta": "在 896 专家的 Stable LatentMoE 中，通过 SiTU-GLU（beta_1=4.0, beta_2=25.0，最大幅值 100）搭配 up-proj 前置 RMSNorm，实现了 MoE 中间激活值的严格有界控制",
+      "notes": "采用 MXFP4 权重 / MXFP8 激活的 QAT 方案，并配合 BF16 主权重/通信/非 MoE 精度；在 2.8T 训练中防止了乘性 SwiGLU 异常值尖峰撑爆低精度微缩格式，也是 Kimi K3 相比 Kimi K2 实现约 2.5 倍扩展效率提升的组成部分。"
+    }
+  ],
+  "body": "## 机制\n\n在标准的 `SwiGLU(g, u) = (g * sigmoid(g)) * u` 中，两个分支在正输入区域均呈线性增长，因此一旦出现异常值事件，它们的逐元素乘积会呈**二次方（平方级）**暴涨。在超高稀疏度 MoE 路由（数百个专家接收噪声大、出现稀少的 Token）与低精度训练（`FP8` / `MXFP4` / `NVFP4`）的叠加场景下，这些罕见的乘性尖峰会打满块缩放因子，向同块内相邻的正常通道注入巨大量化误差，并触发级联 NaN。\n\n**SiTU-GLU（Sigmoid Tanh Unit GLU）** 在原点附近保留标准 SwiGLU 行为的同时，为两条分支分别施加了独立的 `tanh` 软封顶（soft-cap）：\n\n$$\n\\text{SiTU-GLU}(g, u) = \\left[ \\beta_1 \\tanh\\!\\left(\\frac{g}{\\beta_1}\\right) \\cdot \\sigma(g) \\right] \\odot \\left[ \\beta_2 \\tanh\\!\\left(\\frac{u}{\\beta_2}\\right) \\right]\n$$\n\n- 在零点附近（`|g| << beta_1`、`|u| << beta_2`），有 `beta * tanh(z / beta) ≈ z`，完整恢复标准 `SwiGLU` 的梯度流与表达能力。\n- 在尾部区域，`|tanh(.)| <= 1` 施加了一道**严格且平滑的幅值天花板**：`|SiTU-GLU(g, u)| <= beta_1 * beta_2`。按照 Kimi K3 的设置（`beta_1 = 4.0`, `beta_2 = 25.0`），每一个中间坐标都被严格限制在 **`[-100, 100]`** 之内。\n- 与硬截断（`clamp`）不同，`tanh` 处处无穷可微（不会在截断点突然跳变为零导数平台，不过在极端饱和区梯度会平滑衰减）。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef situ_glu(\n    gate: torch.Tensor,\n    up: torch.Tensor,\n    beta1: float = 4.0,\n    beta2: float = 25.0,\n) -> torch.Tensor:\n    # gate, up: [..., d_ff] — compute in FP32 inside low-precision fused kernels\n    g = gate.float()\n    u = up.float()\n    gated = beta1 * torch.tanh(g / beta1) * torch.sigmoid(g)\n    value = beta2 * torch.tanh(u / beta2)\n    return (gated * value).to(gate.dtype)\n```\n\n## 超参数旋钮与安全默认值\n\n- **`beta1`（gate 软封顶）：** 默认值 **`4.0`**（之所以不对称，是因为 `g` 会乘以 `sigmoid(g)`，设在 4.0 能在不截断典型 `[-2, +3]` 门控动态的情况下干净地抑制尾部）。\n- **`beta2`（up/value 软封顶）：** 默认值 **`25.0`**（为正常激活值保留充裕的线性动态范围，同时彻底消除 `>100` 的离群尖峰）。\n- **组合上限：** `beta1 * beta2 = 100.0`。若收紧至 `~30` 以下，可能导致擅长尖锐记忆检索的专家欠拟合；若放宽至 `~500` 以上，则会丧失对 FP4/FP8 的保护作用。\n- **架构搭配：** Kimi K3 还在 `Stable LatentMoE` 内部紧贴专家 up-projection 之前额外放置了一层 `RMSNorm`。\n\n## 100 步冒烟测试\n\n- 验证即便注入人工合成的 `+-1e4` 极端输入，最大绝对输出 `situ_glu(g, u).abs().max()` 也绝不超过 `beta1 * beta2`。\n- 检查前 100 步内处于饱和区的元素比例（`|g| > 2 * beta1` 或 `|u| > 2 * beta2`）：应保持在极低水平（`<0.5%`）。如果开局就有大比例元素饱和，请调低初始化尺度或检查 pre-norm 缩放。\n- 确认融合算子的反向传播在 FP32 下与有限差分 / PyTorch autograd 参考实现的相对误差 `<1e-4`。\n\n## 权衡、失效模式与规模行为\n\n- **额外的超越函数计算：** 在非融合的 eager PyTorch 中执行两次 `tanh` 加一次 `sigmoid` 会增加 ALU 开销；务必将其融合进 Triton/CUDA 门控激活算子中，使执行保持受限于 HBM 带宽。\n- **饱和梯度消失：** 如果过大的学习率或不当初始化将预激活值远远推过 `beta1`/`beta2`，`sech^2` 会呈指数衰减，拖慢专家恢复速度。\n- **何时 SwiGLU 已经足够：** 在 `<1B` 的 BF16 稠密模型规模下，只要没有极端 MoE 稀疏度或 FP4 量化，标准 `SwiGLU` 的表现几乎完全一致，且算子计算量略少。\n"
+}

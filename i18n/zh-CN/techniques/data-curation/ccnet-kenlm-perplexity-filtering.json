@@ -1,0 +1,25 @@
+{
+  "source_sha": "15a46e26807b2990",
+  "name": "CCNet KenLM N-Gram 困惑度区间过滤（CCNet KenLM N-Gram Perplexity Band Filtering）",
+  "summary": "在干净的参考散文语料（通常为维基百科）上训练轻量级 Kneser-Ney 平滑 5-gram KenLM 模型，仅靠 CPU 即可低成本地为 100 多种语言的原始 Common Crawl 文档打分并按困惑度分桶。保留头部/中部区间而非只取最低困惑度尾部，可在剔除乱码的同时避免重复模板垃圾。",
+  "ai_guide": {
+    "tldr": "用维基百科训一个极轻的统计词频小模型（KenLM），在纯 CPU 上飞速给海量网页算“通顺度分数（困惑度）”，只保留中间和偏通顺的区间——太高的是乱码，太低的是复读机广告模板。",
+    "pain_point": "几十 TB 的多语种网页如果全靠 GPU 大模型来筛垃圾，电费能让人破产；但只靠长度过滤又拦不住乱码和 SEO 关键词堆砌。KenLM 就像图书馆门口按秒查验的初审员，不需要 GPU 就能一眼筛掉胡言乱语的书页；而且聪明的地方在于“卡上下限”——既踢掉完全看不懂的乱码，也拦住把“点击继续”重复五十遍导致分数虚低的复读机。",
+    "when_to_care": "当你需要处理几十 TB 多语种（尤其是中低资源语言）原始 Common Crawl 语料、做低成本 CPU 初筛或给下游神经分类器提供免费元数据特征时非常实用；但千万别拿它直接去筛代码和数学公式。"
+  },
+  "observations": [
+    {
+      "source_label": "CCNet：从网络爬虫数据中提取高质量单语数据集（Wenzek 等，2019）",
+      "metric": "downstream_language_quality_and_cpu_throughput",
+      "delta": "仅使用低成本纯 CPU 的 5-gram KenLM 困惑度分桶（head/middle/tail），便从原始 Common Crawl 快照中产出覆盖 100+ 种语言的干净高质量单语语料",
+      "notes": "被众多主流流水线采用，包括 LLaMA 1（英文 CCNet head 桶）以及 RedPajama-V2 的元数据信号。"
+    },
+    {
+      "source_label": "facebookresearch/cc_net 参考实现",
+      "metric": "operational_adoption",
+      "delta": "标准化了可复现的 Common Crawl 下载、SHA1 段落去重、fastText 语种识别（LID）与 KenLM 困惑度打分流水线",
+      "notes": "Meta/FAIR 官方开源流水线。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n原始网页爬虫中包含海量机器生成的乱语、编码损坏乱码（mojibake）、关键词堆砌的 SEO 页面以及能躲过基础长度检查的破损 HTML 残留。如果要用神经语言模型或 Transformer 分类器在 GPU 上给几十 TB 的多语种 Common Crawl 转储打分，成本高到难以承受，尤其是面对 100 多种中低资源语言时更是如此。\n\nCCNet 仅靠 **CPU** 就解决了这道初筛语言过滤难题：在干净参考散文（如维基百科）上训练的压缩 Kneser-Ney 5-gram KenLM 模型，每个 CPU 核心小时就能给数百万篇文档打分，把自然流畅的文本和乱码噪声区分开来。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n1. **语种识别与段落去重：** 用 fastText（`lid.176.bin`）识别每篇文档的语种，对文本做轻度归一化，并通过滚动 SHA 哈希剔除重复的模板样板段落。\n2. **分语种拟合 KenLM：** 使用小型分语种 SentencePiece 模型对干净参考语料（例如目标语种维基百科）分词，并训练一个量化为紧凑前缀树（trie）的 5-gram 改进 Kneser-Ney 语言模型。\n3. **文档困惑度打分与分桶：** 计算长度归一化的困惑度 `PPL(d) = 10^(-log10 P(d) / N_tokens)`，并按**分语种的分位数阈值**（而非全局一刀切阈值！）将每篇文档划入 `head`、`middle` 或 `tail` 桶。\n4. **区间带通滤波（Band Filtering）：** 丢弃极高困惑度文档（乱码/误判语种），**同时**审计或截断极低困惑度文档（重复 Cookie 横幅、抓取的维基百科镜像、模板垃圾）。\n\n```python\nimport math\n\ndef kenlm_perplexity_band_filter(\n    docs: list[dict],\n    low_ppl_cutoff: float,\n    high_ppl_cutoff: float,\n    keep_middle: bool = True,\n) -> list[dict]:\n    # docs[i] carries precomputed per-language KenLM perplexity 'ppl'\n    kept = []\n    for d in docs:\n        ppl = d[\"ppl\"]\n        if not math.isfinite(ppl):\n            continue\n        # Reject extreme low-PPL repetitive/template boilerplate and high-PPL noise\n        if ppl < low_ppl_cutoff:\n            continue\n        if ppl > high_ppl_cutoff:\n            continue\n        if not keep_middle and d.get(\"bucket\") == \"middle\":\n            continue\n        kept.append(d)\n    return kept\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **只保留最低困惑度尾部会毁掉多样性：** 经典新手错误是按 `ppl` 升序排列后直接取最低的 `X%`。极低困惑度几乎全选进了逐字复制的维基百科克隆页、重复法律免责声明以及清单体模板（“点击此处继续阅读...”）。务必跨分位数人工抽查样本，并同时设置**下限地板（lower floor）**与上限天花板。\n- **参考语料偏见会误杀 STEM 与代码：** 用维基百科训出来的 KenLM 会给 Python 脚本、数学证明、化学式、Reddit/论坛问答以及创意小说打出极差的困惑度分数。绝不要在不先分流代码/数学/标记语言流的情况下全局运行散文 KenLM，或者应严格只把它当作**元数据信号**而不是硬性丢弃闸门。\n- **阈值跨语言不可迁移：** 困惑度高度依赖语言形态、文字系统与 SentencePiece 词表粒度。在英文上标定好的阈值（`ppl < 300`）放到黏着语里会直接清空正常文档，放到分析语里又会放过大量垃圾。必须按语言单独分桶（例如在每个语言分区内部分位数切分）。\n- **重复行通胀陷阱：** 把一句通顺的话重复 50 遍会人为把 KenLM 困惑度压到趋近于零——务必在困惑度打分*之前*或同步执行精确/行级去重。\n- **维基百科泄漏风险：** 以维基百科为参照打分天然会过度偏好网上的维基镜像站；后续务必配合严格去重（`minhash-and-exact-deduplication`）与去污染（`benchmark-decontamination-and-canary-probes`）。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| N-gram 阶数 | `5`-gram（改进 Kneser-Ney） | 低 | CCNet 在上下文建模与内存占用之间的标准甜点 |\n| 量化方式 | Trie + `8-bit` 量化概率/回退权重 | 低 | 极大节省内存且排序漂移微乎其微 |\n| 分桶方案 | 按语种划分 `head`（前 ~33%）、`middle`（~33%）、`tail`（~33%） | 高 | 为每种语言和领域分别调优截断阈值 |\n| 困惑度下限 | 人工检视最低 `1-5%` 分位数后经验设定 | 高 | 剥离重复模板与样板页脚 |\n| 参考语域 | 维基百科（或精选多领域参考混合） | 高 | 多领域参考语料可缓解百科腔偏见 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- **按每种语言**分别从 `0–2%`、`10–20%`、`40–60%`、`80–90%` 和 `98–100%` 困惑度分位数中各随机抽取 25 篇文档，人工肉眼通读后再决定丢弃任何分片。\n- 确认代码、LaTeX 数学与表格网页已被路由绕过维基百科 KenLM，或仅打标签而非静默删除。\n- 核查保留的 `head`/`middle` 桶的语种识别置信度分布，以捕获被误判的转写/拉丁化文本。\n\n## 何时不要使用（When NOT to Use）\n\n- 过滤原始代码仓库、结构化 JSON/表格或满篇公式的科学 PDF（请改用 AST/启发式过滤器与领域分类器）。\n- 当候选池上已经具备 GPU 或高速 CPU 神经质量分类器（`model-based-quality-filtering`）进行最终精排时——仅保留 KenLM 作为廉价上游元数据特征或粗粒度垃圾闸门即可。\n"
+}

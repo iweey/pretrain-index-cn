@@ -1,0 +1,25 @@
+{
+  "source_sha": "6d17daedd2aa8e2c",
+  "name": "Kronecker 分解矩阵预条件（Shampoo 与 SOAP）",
+  "summary": "为二维权重矩阵维护左、右 Kronecker 梯度协方差预条件矩阵 L_t、R_t（Shampoo），并在 Shampoo 的特征基内部直接运行 AdamW（SOAP），相比 AdamW 减少约 35%–40% 的迭代步数，也是 Muon 背后的直接理论谱系。",
+  "ai_guide": {
+    "tldr": "AdamW 只单独看矩阵里每个数字的起伏，而 Shampoo 和 SOAP 会先找出矩阵行与列之间真正的“倾斜主轴”把坐标系转正，再在转正后的坐标系里跑 AdamW，迭代步数能直接砍掉 40%。",
+    "pain_point": "Transformer 的二维权重矩阵里，行和列之间高度相关，损失地形往往是斜着拉长的狭长峡谷。AdamW 只能沿着横纵坐标轴缩放步长，面对斜峡谷依然走得磕磕绊绊。Shampoo 用左右两个协方差矩阵把斜峡谷拉正，但算矩阵 -1/4 次方根既费劲又脆弱；SOAP 灵光一闪——既然把梯度旋转到特征基 `Q_L, Q_R` 里之后地形已经摆正了，干脆直接在旋转后的坐标系里跑稳定成熟的 AdamW，再转回原空间！有趣的是，把 Shampoo 的历史记忆清零，就正好演化出了如今爆火的 Muon。",
+    "when_to_care": "在数据受限或中小规模（<10B）、追求极致单 Token 收敛效率且显存宽裕的场景下，SOAP 仍是顶级强基线；但在 100B+ 超大规模集群上，由于 SOAP 要在 Adam 的 `m, v` 之外多存四个协方差/特征基矩阵，系统工程与显存开销显著高于无额外状态矩阵的 Muon。"
+  },
+  "observations": [
+    {
+      "source_label": "Shampoo: Preconditioned Stochastic Tensor Optimization（Gupta et al., Google, ICML 2018）",
+      "metric": "steps_to_target_loss",
+      "delta": "通过用 L_t^(-1/4) G_t R_t^(-1/4) 对二维梯度做预条件，达到目标困惑度所需迭代次数相比 Adam/SGD 近乎减半",
+      "notes": "历史上在 LLM 中广泛落地受阻，直到 Distributed Shampoo（2020–2023）将矩阵根逆计算异步摊销到各工作节点。"
+    },
+    {
+      "source_label": "SOAP: Improving and Stabilizing Shampoo using Adam（Vyas et al., Harvard/Stanford, ICLR 2025）",
+      "metric": "iterations_and_wallclock_vs_adamw",
+      "delta": "通过在 Shampoo 周期性更新的特征基 Q_L、Q_R 内部运行 AdamW，相比精调 AdamW 迭代次数减少 >40%、实际耗时减少 >35%（相比 Shampoo 约减少 20%）",
+      "notes": "揭示了带动量的 Shampoo 在数学上等价于在 Shampoo 特征基中运行 Adafactor；将其升级为该基下的完整 AdamW，一举消除了 Shampoo 脆弱的 grafting 和根逆敏感性！"
+    }
+  ],
+  "body": "## 机制\n\nAdamW 独立地对每个矩阵元素做预条件（对角曲率近似），忽略了二维 Transformer 权重中强烈的行/列相关性。**Shampoo** 追踪两个小得多的协方差矩阵 `L_t = EMA(G G^T) ∈ R^{m×m}` 和 `R_t = EMA(G^T G) ∈ R^{n×n}`，并通过 `L_t^(-1/4) G_t R_t^(-1/4)` 进行预条件。\n\n**SOAP** 凭借一个简洁的洞察改进并稳定了 Shampoo：\n1. 维护 `L_t, R_t` 的正交特征基 `Q_L, Q_R`（每隔 `f = 10–50` 步通过低成本的周期性 QR/幂迭代更新，避免不稳定的矩阵 `-1/4` 次方根！）。\n2. 将原始梯度旋转到特征基中：`G' = Q_L^T G Q_R`。\n3. 在该旋转基内部运行标准 **AdamW**（一阶和二阶矩 `m', v'`），得到 `U'`。\n4. 将更新旋转回参数空间：`U = Q_L U' Q_R^T`，并施加解耦权重衰减！\n\n*（注：将 Shampoo 在当前动量矩阵上的 EMA 衰减设为 `0`，即可直接还原出 `muon-optimizer`——极正交化 `(G G^T)^(-1/2) G`！）*\n\n## 极简净室伪代码\n\n```python\nimport math\n\n# Conceptual SOAP step for a 2D weight matrix (update Q_L, Q_R every `precond_freq` steps)\ndef soap_step(G, Q_L, Q_R, m, v, step: int, beta1=0.95, beta2=0.95, eps=1e-8):\n    G_rot = Q_L.T @ G @ Q_R\n    m.mul_(beta1).add_(G_rot, alpha=1.0 - beta1)\n    v.mul_(beta2).addcmul_(G_rot, G_rot, value=1.0 - beta2)\n    bc1 = 1.0 - beta1 ** step\n    bc2 = 1.0 - beta2 ** step\n    U_rot = (m / bc1) / ((v.sqrt() / math.sqrt(bc2)) + eps)\n    return Q_L @ U_rot @ Q_R.T  # Rotate bias-corrected Adam update back to parameter space\n```\n\n## 超参数旋钮与安全默认值\n\n- **预条件器更新频率 `f`：** `f = 10` 到 `50` 步即可将 QR/特征分解计算摊销至 `<5–10%` 的单步开销。\n- **超大矩阵采用单侧 SOAP：** 如果某一维极大（例如 `d_ff = 16384` 或词表 `128K`），仅在较小的维度（`<= 4096`）上维护预条件器，以封顶 HBM 占用和 `O(d^3)` 特征分解成本。\n\n## 100 步冒烟测试\n\n- 验证 `Q_L` 和 `Q_R` 始终保持正交（FP32 下 `||Q_L^T Q_L - I|| < 1e-4`），并确认在 `150M` 代理模型上 SOAP 在第 `500–1,000` 步前即可达到低于 AdamW 的训练 Loss。\n\n## 权衡、失效模式与规模表现\n\n- **显存成本：** 在 Adam 的 `m, v` 之外还需额外存储 `L, R, Q_L, Q_R`（`2 * (m^2 + n^2)` 个浮点数）——这意味着**优化器 HBM 占用显著高于 `muon-optimizer`**（Muon 完全不需要 `L/R/Q` 状态，并在 2025–2026 年的大规模系统易用性上胜过了 SOAP）。\n- 在单 Token 计算效率优先于优化器显存的数据受限或中等规模（`<10B`）训练中，仍然是顶级的强基线。"
+}

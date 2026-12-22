@@ -1,0 +1,37 @@
+{
+  "source_sha": "0057b2c8cec7dbdb",
+  "name": "原生 FP4 / NVFP4 预训练（2D 分块缩放 + 随机 Hadamard 变换 + 随机舍入）",
+  "summary": "通过组合 16 元素微块与 E4M3 缩放因子、2D 16x16 权重块缩放、用于旋转离群值的随机 Hadamard 变换（RHT）、梯度上的随机舍入（SR）以及选择性保留 BF16/FP8 层，在 Blackwell 级别 GPU 上实现端到端的 4-bit 浮点（E2M1）预训练。",
+  "ai_guide": {
+    "tldr": "NVFP4 是一套让大模型直接用 4-bit 浮点数（每个数只有 16 种取值）从头训练还不崩盘的组合拳，靠极细的分块缩放、数学旋转摊平异常值和抛硬币式随机舍入，在 Blackwell 显卡上大幅提速。",
+    "pain_point": "4-bit 浮点数粗糙到只有 ±{0, 0.5, 1, 1.5, 2, 3, 4, 6} 这 16 个刻度，拿它直接训练就像只用一把最小刻度 1 米的尺子造精密手表：异常大数会撑爆量程，微小梯度全被四舍五入抹成 0，前向反向转置还会对不上号。NVFP4 用四招破局：把尺子细分到每 16 个数一把、用二维方格保证正反转置刻度一致、用 Hadamard 旋转把突兀高峰“搓平”再量，最后对微小梯度用概率随机舍入，确保百万步平均下来分毫不差。",
+    "when_to_care": "当你拥有 Blackwell（SM 10.0+）或 AMD MI355X 等原生支持 FP4 硬件算力的集群，准备进行万亿级 token 的大规模预训练并希望压榨出比 FP8 高得多的吞吐与推理效率时。"
+  },
+  "observations": [
+    {
+      "source_label": "Pretraining Large Language Models with NVFP4 (NVIDIA)",
+      "metric": "相对 FP8 的验证集损失与下游表现（val_loss_and_downstream_vs_fp8）",
+      "delta": "在完整的 10 万亿 token（10T）训练中追平了 FP8 基线的验证集 loss 以及 MMLU-Pro / 代码 / 数学精度；移除随机舍入（SR）或 RHT 均会导致明显的 loss 退化",
+      "notes": "约 ~15% 的线性层（主要集中在网络末端，加上 embedding/lm_head/归一化层/注意力层）保留在更高精度（BF16/FP32），且在最终冷却阶段切换回高精度可消除残余差距。"
+    },
+    {
+      "source_label": "Pretraining large language models with MXFP4 on Native FP4 Hardware (Cim et al., 2026)",
+      "metric": "Wgrad 发散与 Hadamard 稳定性（wgrad_divergence_and_hadamard_stability）",
+      "delta": "量化 Wgrad 是收敛退化的主要诱因（仅量化 Fprop+Dgrad 只带来很小的 token 开销）；随机舍入和随机 Hadamard 在 Wgrad 上失效，而确定性 Hadamard 能够稳定恢复收敛",
+      "notes": "在原生 MXFP4 硬件（AMD Instinct MI355X）上无软件模拟地在 C4 数据集开展了渐进式对照研究（Fprop -> Dgrad -> Wgrad）；表明不稳定性源于敏感梯度路径上结构化的微缩放误差。"
+    },
+    {
+      "source_label": "What Matters for NVFP4 Training? (Agrusa et al., 2026)",
+      "metric": "相对 BF16 的损失差距（loss_gap_vs_bf16）",
+      "delta": "在 8B 稠密模型与 30B-A3B MoE 模型、长达 1T token 的训练中，通过比随机舍入量化误差更低的无偏梯度估计，取得了当时报道的最小 FP4 相对 BF16 损失差距",
+      "notes": "证实了在大规模下依然需要选择性保留高精度层，且不同反向张量从去偏（de-biasing）中获得的收益并不均等。"
+    },
+    {
+      "source_label": "Nemotron 3 Ultra (NVIDIA, 2026)",
+      "metric": "前沿生产级落地（frontier_production_adoption）",
+      "delta": "在 550B 总参 / 55B 激活参的前沿 MoE 规模上结合 LatentMoE 与 MTP 完成了 20T token（1M 上下文）的 NVFP4 预训练，推理吞吐相比同类开源 LLM 提升高达 ~6x",
+      "notes": "采用混合 Mamba-Attention MoE 架构，并开源了基座、后训练及量化检查点。"
+    }
+  ],
+  "body": "## 机制\n\nFP4（`E2M1`）总共只有 **16 个可表示数值**（`±{0, 0.5, 1, 1.5, 2, 3, 4, 6}`），因此朴素的 FP4 预训练会遭遇严重的量化偏差、离群值裁剪以及前向/反向转置不匹配。NVIDIA 的 NVFP4 预训练配方同时解决了这四种失效模式：\n\n1. **带 E4M3 缩放因子的微块 FP4**：每 `16` 个连续数值组成一个 `E2M1` 微块，配以更高精度的 `E4M3` 块级缩放因子（优于 MXFP4 较粗糙的 32 元素、2 的幂次 `UE8M0` 缩放因子），外加一个全局 FP32 张量级缩放因子。\n2. **2D `16 × 16` 权重块缩放**：权重在前向（`X W^T`）和输入梯度 dgrad（`dY W`）之间会被转置；1D 行向缩放会导致前向与反向反量化出来的权重不一致。按对称的 `16 × 16` 2D 方块缩放权重，使前向与反向的量化结果严格完全一致！\n3. **随机 Hadamard 变换（Random Hadamard Transform, RHT）**：对 `Wgrad`（和/或激活）GEMM 的内层维度施加快速正交的 `16 × 16` 随机符号 Walsh-Hadamard 旋转（`H D`），在量化前把罕见的超大离群值均匀摊平到全部 16 个元素中（`(X H)(H^T W)` 严格保持内积不变）。\n4. **梯度上的随机舍入（Stochastic Rounding, SR）**：在数百万训练步中，最近舍入（round-to-nearest）会系统性地把小于半个 FP4 最小刻度（ULP）的微小梯度更新全部清零。对反向梯度张量应用无偏随机舍入可以防止模型过早陷入收敛停滞。\n5. **选择性高精度孤岛**：将 embedding、`lm_head`、归一化层、注意力层以及一小部分敏感模块（特别是最初和最后几层）保留在 BF16/FP8，并可在最终的 WSD 退火冷却阶段切回 BF16/FP8。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef stochastic_round_to_grid(x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:\n    # Conceptual unbiased stochastic rounding onto sorted representable FP4 values (E2M1)\n    idx_hi = torch.searchsorted(grid, x).clamp(1, grid.numel() - 1)\n    idx_lo = idx_hi - 1\n    lo, hi = grid[idx_lo], grid[idx_hi]\n    prob_hi = ((x - lo) / (hi - lo + 1e-12)).clamp(0.0, 1.0)\n    choose_hi = torch.rand_like(x) < prob_hi\n    return torch.where(choose_hi, hi, lo)\n```\n\n## 超参数旋钮与安全默认值\n\n- **块大小（Block size）**：激活/梯度采用 `1 × 16`，权重采用 `16 × 16` 2D 块（Blackwell `sm_100` 上 NVFP4 硬件原生支持）。\n- **Hadamard 块大小**：在 `Wgrad` GEMM 输入（`dY^T X`）上应用 `16 × 16` RHT 是最关键的离群值防护措施。\n- **高精度冷却（High-precision cooldown）**：在最后 5–10% 的冷却 token 中从 NVFP4 切换至 BF16/FP8，几乎可以完全抹平残余的量化误差下限。\n\n## 100 步冒烟测试\n\n- 在完全相同的微批次（micro-batches）上与 BF16/FP8 进行 500 步对照实验：验证各层平均梯度范数**零偏差**，确认前向与反向的权重反量化结果逐比特完全一致（`2D 16×16` 校验），并验证相对 loss 差距维持在 `< 1%` 以内（如果第 100 步之后 loss 剧烈发散，通常意味着反向梯度上的随机舍入缺失或实现有误）。\n\n## 权衡、失效模式与规模表现\n\n- 需要 Blackwell（`sm_100`）或更新一代原生 FP4 Tensor Core 才能获得真实的端到端耗时加速；在 Hopper/Ampere 上软件模拟 FP4 仅可用于数值/损失消融实验，无法提速。\n- 将 NVFP4 与正交化优化器（`muon-optimizer`）进行协同设计仍是活跃的开放前沿（参见 `open-problems/fp4-orthogonal-optimizer-co-design`）。"
+}

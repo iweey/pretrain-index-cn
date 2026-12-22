@@ -1,0 +1,19 @@
+{
+  "source_sha": "257dc99a5a00f6c3",
+  "name": "Soren：基于软 Newton-Schulz 的 Sigmoid 谱重塑优化器",
+  "summary": "用有限深度软 Newton-Schulz（SNS）多项式实现的单调有界 Sigmoid 谱映射（无需 SVD），替代 Muon 将所有奇异值近乎拍平为 1 的做法，从而在压缩主导方向的同时保留主模态与尾部噪声模态的相对大小顺序，并具备相对光滑与 PL 收敛保证。",
+  "ai_guide": {
+    "tldr": "Muon 的“温和升级版”：不只把梯度矩阵的所有特征方向硬拉成一样大，而是用平滑的 Sigmoid 曲线压住过猛的主方向，同时避免把原本很微弱的尾部噪声也放大成主信号。",
+    "pain_point": "Muon 会把所有奇异值几乎全都拉平到 1，就像把录音里极细微的底噪和人声调到一样响，反而放大了尾部噪声。Soren 像一个平滑压缩器：大声压柔和、小底噪继续保持轻声，既稳又准。",
+    "when_to_care": "当你已经在使用 Muon 并想研究其前沿稳定性改进时值得关注；但由于发表时间很新，在大规模生产落地前建议先跟 Muon / NorMuon 做小规模头对头消融。"
+  },
+  "observations": [
+    {
+      "source_label": "通过 Sigmoid 谱重塑实现 Muon 优化的正交见证控制（Van 等，2026）",
+      "metric": "相对 Muon 的损失与鲁棒性",
+      "delta": "在 LLM 预训练、SFT 与 DPO 基准上相对现有主流优化器提升了有效性与鲁棒性（具体表格数值待完整 PDF 核对后补充）",
+      "notes": "提出 Sigmoid 谱映射的有限深度软 Newton-Schulz（SNS）多项式实现，并在相对光滑与度量 PL 几何下给出收敛保证。"
+    }
+  ],
+  "body": "## 机制\n\n标准 `muon-optimizer` 通过 Newton-Schulz 迭代将梯度动量矩阵 $G = U \\Sigma V^\\top$ 的所有奇异值推向近乎恒定的常数（`≈1`），近似求解极因子 $U V^\\top$。虽然这避免了主导方向独占优化步长，但**把整个奇异值谱完全拍平会丢弃相对幅值信息**——把微小、充满噪声的尾部奇异值硬生生放大到与强有效信号相同的更新幅度。\n\n**Soren（谱正交重塑，Spectral Orthogonal Reshaping）**保留梯度动量矩阵的奇异子空间 $U, V$，但对其奇异值施加一个**有界、单调递增的 Sigmoid 谱重塑函数** $\\phi(\\sigma)$：\n\n$$\n\\text{Soren}(G) = U \\, \\phi(\\Sigma) \\, V^\\top, \\quad \\phi(\\sigma) \\text{ monotone, bounded, smoothly compressing large } \\sigma\n$$\n\n- **保留相对大小次序：** 较大的奇异值被平滑压缩（防止谱步长爆炸），而微小的噪声尾部奇异值依然严格小于主导模态，不再被盲目吹大到 `1.0`。\n- **正定预条件理论保障：** 将 Soren 视为正定预条件梯度法，可在相对光滑性（Relative Smoothness）与度量 Polyak-Lojasiewicz（PL）几何假设下获得严谨的收敛保证。\n- **无 SVD 软 Newton-Schulz（SNS）：** 利用**有限深度矩阵多项式迭代**近似实现 $\\phi(\\Sigma)$（全程无需显式 SVD），保持与标准 Muon 相当的 GPU Tensor Core 高吞吐。\n\n## 极简从零实现伪代码\n\n```python\nimport torch\n\ndef soren_sigmoid_spectral_ref(\n    g: torch.Tensor,\n    temperature: float = 1.0,\n) -> torch.Tensor:\n    \"\"\"Exact SVD reference illustrating Soren's monotone bounded sigmoid spectral map.\n\n    Production training replaces explicit SVD with a finite-depth Soft Newton-Schulz\n    (SNS) polynomial approximation as derived in arXiv:2609.33194.\n    \"\"\"\n    gf = g.float()\n    # Normalize by Frobenius norm so singular values lie on a stable dimensionless scale\n    frob = gf.norm().clamp_min(1e-8)\n    gn = gf / frob\n    u, s, vh = torch.linalg.svd(gn, full_matrices=False)\n    # Odd monotone bounded map: tanh(s / tau) preserves sign/order, suppresses tiny noise,\n    # and smoothly saturates dominant modes (equivalent to 2*sigmoid(2*s/tau) - 1)\n    s_new = torch.tanh(s / temperature)\n    return ((u * s_new.unsqueeze(-2)) @ vh).to(g.dtype)\n```\n\n## 超参数旋钮与安全默认值\n\n- **谱温度 / 柔和度（`temperature`）：** 控制在线性类 SGD 更新（大温度，近似保留原始比例）与硬 Muon 正交化（小温度，将谱压平至 `1.0`）之间的平滑插值。\n- **SNS 多项式深度：** 初始吞吐基线可对齐标准 Newton-Schulz 迭代预算（`5` 次矩阵迭代），并在典型梯度矩阵上检查与精确 SVD 曲线的逼近误差。\n\n## 100 步冒烟测试\n\n- 在奇异值谱为 `[10, 1, 0.1, 0.01]` 的矩阵上对比 `soren_sigmoid_spectral_ref(G)` 与标准 Newton-Schulz 的输出奇异值：确认输出保持**严格单调递增**（尾部 `0.01` *不会被放大*到与主导项 `10` 一致）且具有明确上界。\n- 确认每一步的内积 $\\langle \\text{Soren}(G), G \\rangle > 0$（严格下降方向保证）。\n\n## 权衡、失效模式与规模行为\n\n- **前沿规模数值待核验：** 目前仅收录了 `arXiv:2609.33194` 摘要级结论，完整实验表格与 `10B–100B+` 前沿规模评测仍有待补充；放量前务必与 `muon-optimizer` 和 `polar-express-and-normuon` 做头对头消融。\n- **多项式逼近区间敏感性：** 有限深度 SNS 多项式依赖可靠的输入范数缩放，以确保矩阵奇异值始终落在多项式的单调收敛区间内。"
+}

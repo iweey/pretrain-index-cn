@@ -1,0 +1,25 @@
+{
+  "source_sha": "40aa11f5867b2232",
+  "name": "Sophia：随机裁剪二阶对角 Hessian 优化器",
+  "summary": "每隔若干步低频估计一次对角 Hessian 曲率（Hutchinson 或 Gauss-Newton-Bartlett）来对动量做预条件缩放，并施加逐元素裁剪（`clip(m / max(rho * h, eps), -1, 1)`），以极低显存开销应对大模型各层异构曲率。",
+  "ai_guide": {
+    "tldr": "每隔 10 步顺手估算一下损失地形的“陡峭弯曲程度”（对角二阶导数），在平缓方向敢迈大步、在险峻方向自动踩刹车并加安全限幅。",
+    "pain_point": "AdamW 只看梯度大小波动，分不清平缓长坡和陡峭窄沟。Sophia 试图用极低内存成本引入二阶曲率信息；不过后续严格公平调参评测发现，若给 AdamW 同等调参预算，Sophia 的提速幅度明显收窄，且对超参较敏感。",
+    "when_to_care": "适合作为二阶对角优化器思想的经典参考；但在实际百亿级生产预训练中，如今往往优先选择更稳健的调优 AdamW、Muon 或 SOAP。"
+  },
+  "observations": [
+    {
+      "source_label": "Sophia：面向 LLM 预训练的可扩展随机二阶优化器（Liu 等，2023）",
+      "metric": "达到目标验证 Loss 所需步数与算力",
+      "delta": "在 GPT-2 125M–1.5B 上使用每 k=10 步更新一次的 Gauss-Newton-Bartlett（Sophia-G）对角 Hessian，报告相比 AdamW 提速约 2 倍",
+      "notes": "引入逐元素裁剪阈值 `rho` 以抵御非凸地形及陈旧/带噪的 Hessian 估计项。"
+    },
+    {
+      "source_label": "Fantastic Pretraining Optimizers and Where to Find Them（Wen 等，2025）",
+      "metric": "同等调参预算下相对 AdamW 的公平加速比",
+      "delta": "在 0.1B–1.2B（1x–8x Chinchilla）上进行同等预算超参网格搜索并在完整学习率冷却后评测，Sophia 的优势大幅缩水（常持平或略逊于充分调优的 AdamW），且超参敏感度更高",
+      "notes": "指出早期对比直接套用了 AdamW 默认超参，未能对 AdamW 做同等力度的公平调优。"
+    }
+  ],
+  "body": "## 问题与动机\n\nAdamW 这类一阶自适应方法按梯度均方根 $\\sqrt{v_t}$ 对梯度归一化，本质上是梯度方差的粗略对角代理，而非真正的损失曲面曲率。在 Transformer 预训练中，不同坐标与不同网络层的曲率差异极大（陡峭方向反复震荡，平坦方向寸步难行）。**Sophia** 每隔 $k$ 步直接低成本估计一次**对角 Hessian** 预条件向量 $h_t$，再搭配**逐元素裁剪（Element-wise Clipping）**，确保负曲率或近零曲率不会引发爆炸式牛顿步长。\n\n## 机制与从零架构\n\n在每一步 $t$：\n\n1. 更新动量指数滑动平均：$m_t = \\beta_1 m_{t-1} + (1 - \\beta_1) g_t$。\n2. 每隔 $k$ 步（通常 `k = 10`），估计对角 Hessian $\\hat{h}_t$：\n   - **Sophia-G（Gauss-Newton-Bartlett，LLM 首选）：** 从模型当前输出分布采样合成标签 $\\hat{y} \\sim p_\\theta(\\cdot \\mid x)$，在小微批次 `B_h` 上计算交叉熵对 $\\hat{y}$ 的梯度 $\\hat{g}$，并令 $\\hat{h}_t = B_h \\cdot \\hat{g}^2$（数学上保证非负！）。\n   - **Sophia-H（Hutchinson）：** 借助 Rademacher 随机向量 $u \\in \\{\\pm 1\\}^d$ 计算二阶 Hessian-向量积：$\\hat{h}_t = u \\odot (\\nabla^2 \\mathcal{L} u)$。\n   更新 EMA：$h_t = \\beta_2 h_{t-1} + (1 - \\beta_2) \\hat{h}_t$。\n3. 施加解耦权重衰减与**裁剪对角牛顿步**：\n\n$$\n\\theta_{t+1} = \\theta_t - \\eta_t \\lambda \\theta_t - \\eta_t \\cdot \\text{clip}\\!\\left(\\frac{m_t}{\\max(\\rho h_t,\\; \\epsilon)},\\; -1,\\; 1\\right)\n$$\n\n注：论文中将 $\\rho$ 记作 $\\gamma$（Sophia-G 默认 `0.05`，Sophia-H 默认 `0.01`）；官方 `Liuhong99/Sophia` 代码将 `rho` 写在分母中，并省略了对 $m_t$ 的偏差修正。\n\n```python\nimport torch\n\n@torch.no_grad()\ndef sophia_update_hessian_ema(params, gnb_grads, hess_states, beta2: float = 0.99, hess_bs: int = 256):\n    \"\"\"Call every k steps using gradient g_hat from labels sampled from model's own softmax.\"\"\"\n    for p, g_hat, h in zip(params, gnb_grads, hess_states):\n        # Diagonal Gauss-Newton-Bartlett estimator (guaranteed >= 0)\n        h.mul_(beta2).addcmul_(g_hat, g_hat, value=(1.0 - beta2) * hess_bs)\n\n@torch.no_grad()\ndef sophia_step(params, grads, m_states, h_states, lr: float, wd: float, beta1: float = 0.965, rho: float = 0.04, eps: float = 1e-15):\n    for p, g, m, h in zip(params, grads, m_states, h_states):\n        m.mul_(beta1).add_(g, alpha=1.0 - beta1)\n        if wd != 0.0:\n            p.mul_(1.0 - lr * wd)\n        # Clipped preconditioned update matching arXiv:2305.14342 & Liuhong99/Sophia\n        # (rho scales h inside the denominator; omits m bias correction)\n        ratio = (m / (rho * h).clamp_min(eps)).clamp_(-1.0, 1.0)\n        p.add_(ratio, alpha=-lr)\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **误用真实标签代替采样标签 $\\hat{y}$：** 若给 `sophia_update_hessian_ema` 传入真实标签，算出来的是经验 Fisher（`g^2`，本质退化成 Adam！）而非 Gauss-Newton 对角 Hessian（`E_{\\hat{y} \\sim p}[g_{\\hat{y}}^2]`）。务必按 $\\hat{y} \\sim \\text{Categorical}(\\text{softmax}(\\text{logits}))$ 采样。\n- **漏乘 `hess_bs` 系数：** 精确的 GNB 恒等式为 $B_h \\cdot \\big(\\frac{1}{B_h} \\sum_i \\nabla \\ell_i\\big)^2$。忘记乘以批大小会把 $h$ 缩小 $1/B_h$ 倍，导致几乎 100% 的坐标撞上 `±1` 裁剪线（直接退化为 SignSGD/Lion！）。\n- **监控裁剪比例：** 如果 `95%+` 的元素都在撞 `±1`，Sophia 就悄悄退化成了 `lion-sign-momentum` / SignSGD。健康的 Sophia 训练裁剪比例通常在 `10%–50%` 之间波动。\n- **公平调参警示（`2509.02046`）：** Wen 等人（2025）证明，一旦给 AdamW 相同的超参搜索预算并在学习率完全冷却后评测，Sophia 宣传的 2 倍加速会大幅缩水甚至消失。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 安全默认值 | 常见范围 | 耦合与调优说明 |\n|---|---|---|---|\n| `rho`（Hessian 缩放/裁剪阈值） | `0.04`（Sophia-G） | `0.01 – 0.1` | 位于分母 `clip(m / (rho * h), -1, 1)`：`rho` *越小*，未裁剪步长*越大*且**触发裁剪越多**——需与 `lr` 联合调优。 |\n| `k`（Hessian 更新间隔） | `10` | `5 – 20` | 增大 `k` 可摊薄额外采样标签反向传播开销；过大则导致 `h` 过期。 |\n| `beta1`, `beta2` | `0.965`, `0.99` | `beta1: 0.9–0.98`, `beta2: 0.95–0.999` | 注意 `beta1` 高于 AdamW 常用的 `0.9`。 |\n| `wd` | 约 `2x` AdamW（如 `0.2`） | `0.1 – 0.3` | 配合低于 AdamW 的学习率，并与 `rho` 联合调优。 |\n\n## 100 步冒烟测试\n\n1. 确认 `h.min() >= 0.0`（GNB），并打印**被裁剪坐标占比** `mean(|ratio| >= 1.0)`：预期大约在 `0.1 – 0.6` 之间（若 `>0.98` 或 `<0.01`，说明 `hess_bs` 缩放或 `rho` 配错了！）。\n2. 确认针对 $\\hat{y}$ 的额外反向传播仅在 `step % k == 0` 触发，保证平均单步时间增幅低于 `~10%`。\n3. 投入大规模算力前，在第 100 步及完整冷却后与同等调优的 `adamw-decoupled` 基线直接同台对比。\n\n## 何时不该使用\n\n- **切勿**在未于冷却期末端验证其确实优于充分调优的 AdamW 或 `muon-optimizer` / `shampoo-and-soap-preconditioning` 之前，直接将其用于 `10B+` 大型分布式集群（`2509.02046`）。\n- 若自定义 FSDP/流水线钩子让额外的非标准采样标签反向传播变得脆弱或缓慢，应避免使用。"
+}

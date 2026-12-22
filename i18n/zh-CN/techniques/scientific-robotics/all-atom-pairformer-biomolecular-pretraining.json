@@ -1,0 +1,31 @@
+{
+  "source_sha": "d7a55d0417bbb198",
+  "name": "进化对表征与开源全原子协同折叠（AlphaFold 2 Evoformer / Boltz-1 / Boltz-2 / Chai-1）（Evolutionary Pair Representations & Open All-Atom Co-Folding）",
+  "summary": "概括独立于纯力场 MLIP 的结构生物学主干架构：从 AlphaFold 2 Evoformer 中的迭代 MSA-对表征三角乘法更新与不变点注意力（IPA），演进到开源全原子 Pairformer + 扩散协同折叠架构（Boltz-1、Chai-1），并进一步引入物理启发式推理引导势函数与蛋白-配体结合亲和力联合预测（Boltz-2）。",
+  "ai_guide": {
+    "tldr": "AlphaFold 2 和 Boltz/Chai 家族的核心秘密：维护一张二维“原子对距离关系表”，反复用三角形几何法则（A 近 B、B 近 C 则 A 近 C）推理三维空间，再用扩散模型生成蛋白质和药物小分子的精确全原子结合结构，甚至直接预测药效亲和力。",
+    "pain_point": "普通一维序列 Transformer 处理蛋白质时，注意力矩阵每次算完就忘，没有持久的空间记忆去守住最基本的三维几何常识——“三角形两边之和大于第三边”，结果折出来的分子空间上自相矛盾。Evoformer 和 Pairformer 就像给模型配了一张随身携带的二维城市里程表，每一步都检查任意三座城市（i, j, k）的距离是否自洽；而最新的 Boltz-1/2 还给扩散解码器加上了“物理防撞栏”（防止原子穿模或左右手性翻转）和“药效打分器”，让预测出的复合物真正能用于新药筛选。",
+    "when_to_care": "当你从事蛋白质、DNA/RNA、小分子药物复合物的三维全原子结构预测或结合亲和力排序（AI 制药 / 结构生物学）时，这是绝对的核心主干架构；但如果是跑微秒级连续分子动力学（MD）模拟或几秒内粗筛上亿条序列，则应分别选用 MLIP 力场或一维蛋白语言模型（ESM）。"
+  },
+  "observations": [
+    {
+      "source_label": "AlphaFold 2（Jumper 等人，DeepMind，Nature 2021）",
+      "metric": "protein_structure_prediction_gdt_lddt",
+      "delta": "通过一维/二维 MSA 轨道与三角乘法对表征之间的迭代耦合，以接近实验解析的精度解决了单链蛋白质结构预测问题",
+      "notes": "确立了三角更新（强制满足欧几里得三角不等式的 O(L^3) 成对推理）作为结构生物学领域的经典主干架构。"
+    },
+    {
+      "source_label": "Boltz-1（Wohlwend 等人，MIT，2024）与 Chai-1（Chai Discovery，2024）",
+      "metric": "open_all_atom_complex_cofolding",
+      "delta": "通过开源权重与代码普及了 AlphaFold-3 级别的全原子生物分子协同折叠（蛋白质、核酸、小分子配体）；Boltz-1 引入了推理时物理引导势函数，Chai-1 则支持多模态单序列/可选 MSA 折叠",
+      "notes": "直接解决了纯粹无引导坐标扩散中常见的空间位阻冲突（原子穿模）与立体化学手性伪影问题。"
+    },
+    {
+      "source_label": "Boltz-2（MIT / Recursion，2025）",
+      "metric": "protein_ligand_binding_affinity",
+      "delta": "将开源全原子协同折叠从静态构象预测拓展至蛋白-配体结合亲和力联合估计，所需算力远低于基于物理的自由能微扰（FEP）模拟",
+      "notes": "弥合了几何对接精度与药物研发效价排序之间的重大鸿沟。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准的一维序列 Transformer（例如 `protein-language-model-pretraining-esm`）仅在点积注意力图内部对称地处理残基对 `(i, j)`——它们没有持久的几何记忆来强制保证**如果 `A` 靠近 `B` 且 `B` 靠近 `C`，那么 `A` 必然靠近 `C`**（即欧几里得**三角不等式**！）。\n\n**AlphaFold 2 的 Evoformer** 通过维护一张显式的**二维成对表征矩阵 `Z ∈ R^{L × L × C_z}`**，并借助**三角乘法更新（triangle multiplicative updates）**与**三角轴向注意力（triangle axial attention）**持续更新它，从而解决了这一难题。现代开源全原子协同折叠模型（**Boltz-1**、**Chai-1**、**Boltz-2**）将繁重的 MSA 轨道简化为更轻量的 **Pairformer** 主干，并与非等变的**全原子坐标扩散解码器**耦合，将建模范围从蛋白质扩展至 DNA、RNA、共价离子与小分子药物——同时引入**物理启发式引导势函数（steering potentials）**和**联合结合亲和力预测头**，把预测出的结构真正转化为可用于药物筛选的实用工具。\n\n## 机制与净室架构\n\n1. **Evoformer → Pairformer 的演进：**\n   - **AlphaFold 2 Evoformer：** 在深层 **MSA 轨道**（`S × L × C_m`）上交替执行行/列注意力，并通过外积均值（outer-product-mean）更新注入**对表征轨道**（`L × L × C_z`），最终送入 **SE(3)-等变的不变点注意力（Invariant Point Attention, IPA）** 结构模块。\n   - **全原子 Pairformer（Boltz-1/2、Chai-1）：** 先用一个紧凑的初始 MSA 模块压缩进化多序列比对信息，随后直接在 `(单表征 s_i, 对表征 z_ij)` 上运行 **48 层以上的 Pairformer 块**——用**三角乘法（出边与入边）**和**三角自注意力（起始节点与终止节点）**更新 `z_ij`，同时 `s_i` 执行**直接受 `z_ij` 偏置引导**的自注意力。\n2. **全原子扩散解码器与引导势函数（`Boltz-1`）：** 以 `(s, z)` 为条件训练原子级坐标去噪器，并在训练期施加随机 SE(3) 刚体增强。推理时可选择性注入**可微物理引导梯度**（惩罚原子间空间位阻冲突、断裂的共价键以及翻转的四面体立体化学/手性中心）。\n3. **亲和力预测头（`Boltz-2`）：** 将预测出的口袋/配体复合物坐标与冻结或适配后的对表征 `z_ij` 送入专用的**亲和力 Pairformer + 池化头**，在结合亲和力（`IC50 / Kd / Ki`）回归与活性分子/诱饵分子二分类排序上联合训练。\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass TriangleMultiplicationOutgoing(nn.Module):\n    \"\"\"Canonical Evoformer/Pairformer O(L^3) pair update enforcing triangle consistency:\n    z'_ij <- sum_k (a_ik * b_jk) gated by c_ij.\n    \"\"\"\n    def __init__(self, c_z: int, c_hid: int = 128):\n        super().__init__()\n        self.norm_in = nn.LayerNorm(c_z)\n        self.a_proj = nn.Linear(c_z, c_hid)\n        self.a_gate = nn.Linear(c_z, c_hid)\n        self.b_proj = nn.Linear(c_z, c_hid)\n        self.b_gate = nn.Linear(c_z, c_hid)\n        self.g_out = nn.Linear(c_z, c_z)\n        self.norm_out = nn.LayerNorm(c_hid)\n        self.proj_out = nn.Linear(c_hid, c_z)\n\n    def forward(self, z: torch.Tensor) -> torch.Tensor:\n        # z: [B, L, L, C_z]\n        zn = self.norm_in(z)\n        a = self.a_proj(zn) * torch.sigmoid(self.a_gate(zn))            # [B, L, L, C_h]\n        b = self.b_proj(zn) * torch.sigmoid(self.b_gate(zn))            # [B, L, L, C_h]\n        # O(L^3) contraction over shared anchor index k!\n        tri = torch.einsum(\"bikc,bjkc->bijc\", a.float(), b.float())     # [B, L, L, C_h]\n        out = self.proj_out(self.norm_out(tri.to(z.dtype)))\n        return torch.sigmoid(self.g_out(zn)) * out\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **`O(L^3)` 计算与 `O(L^2)` 显存爆炸：** 即便是一个中等规模的 2,000 残基多链复合物，每层也会产生 `2000^2 = 4M` 个成对单元！如果不采用**分块/平铺（chunked/tiled）三角乘法**、激活检查点（activation checkpointing）以及融合 Triton/CUEquivariance 三角算子内核，GPU HBM 在训练或推理时会瞬间爆显存。\n- **三角 Einsum 内部的 FP16 溢出：** 在 `L = 1,000+` 个残基上累加乘积 `a_ik * b_jk` 极易冲破 `fp16` 上限（`max 65504`）！务必将三角缩并转换到 **`float32`**（或对 `c_z` 输入严格归一化后使用 `bf16`）。\n- **空间位阻冲突与手性翻转：** 非等变的全原子坐标扩散模型（Boltz-1/AF3 风格）缺乏显式的硬键角约束；除非在推理时施加**引导势函数**（Boltz-1）或事后能量最小化，否则配体偶尔会出现 L/D 立体中心翻转或撞入蛋白侧链的情况。\n- **高构象置信度 ≠ 高结合亲和力：** 协同折叠模型完全可能同时为无活性诱饵分子和纳摩尔级强效结合剂都预测出*完全正确的晶体构象*（低 RMSD）——绝不要把结构置信度 `pLDDT / ipTM` 当作结合亲和力的替代指标，必须使用经过专门校准的亲和力预测头（`Boltz-2`）。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 备注 |\n| --- | --- | --- |\n| `pair_dim`（`C_z`） | `128` | 保持紧凑，因为显存占用按 `O(L^2 * C_z)` 扩展。 |\n| `msa_conditioning` | 可选（Chai-1 支持单序列） | 深度 MSA 对孤儿蛋白与复杂界面仍有显著助益。 |\n| `triangle_einsum_dtype` | `float32`（或 `bf16`） | 防止在大 `L` 下发生 `fp16` 溢出。 |\n| `recycling_steps` | `3 – 10`（推理期） | 迭代精炼对表征与三维坐标之间的一致性。 |\n| `steering_potentials` | 针对配体位阻冲突/手性开启 | 在推理阶段显著提升化学合理性（`Boltz-1`）。 |\n\n## 100 步冒烟测试\n\n1. **三角 Einsum 精度与形状测试：** 在 `L = 256` 和随机单位范数 `z` 上运行 `TriangleMultiplicationOutgoing`；确认零 `NaN/Inf`，且出边与入边分支的梯度范数有限且数量级匹配。\n2. **坐标 SE(3) 增强合理性检查：** 对真实标签坐标施加随机旋转/平移，验证扩散分数损失在期望上保持不变。\n3. **化学合法性探针（评测期）：** 经过短程训练后，检查生成的配体复合物是否存在严重原子重叠（`d < 1.0 Å`）或翻转的手性中心。\n\n## 何时不应使用\n\n- **当需要模拟连续微秒级分子动力学（MD）轨迹与严格能量守恒时：** Evoformer/Pairformer 协同折叠预测的是*静态平衡结构/构象*而非物理势能面——应改用通用 MLIP 力场（`universal-mlip-and-crystal-diffusion-pretraining`、`equivariant-3d-molecular-pretraining`）。\n- **当需要在几秒内对 1 亿+ 条序列进行超高通量虚拟初筛时：** `O(L^3)` 对表征堆叠对于蛋白质组级海量扫描实在太慢——应先用一维蛋白语言模型初筛（`protein-language-model-pretraining-esm`）。\n"
+}

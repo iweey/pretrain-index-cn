@@ -1,0 +1,25 @@
+{
+  "source_sha": "7afc8feb0c3c06ac",
+  "name": "分阶段序列长度课程与长上下文数据工程（Staged Sequence-Length Curriculum, 4K → 32K → 128K）",
+  "summary": "将 85%-95% 的预训练 token 放在短上下文（4K-8K）下运行以压低 $O(S^2)$ 注意力算力开销，随后在最后 5%-15% 的 token 中借助按领域过采样的连贯长文档、RoPE 基频缩放/YaRN 以及文档内掩码，分阶段逐步扩展至 32K-128K+。",
+  "ai_guide": {
+    "tldr": "前面 90% 的时间先用省电省钱的短上下文（4K–8K）把绝大部分知识学完，最后 10% 的时间再像“拉抻筋骨”一样，分步把窗口扩展到 32K、128K，配合真正连贯的长文章把长距离记忆力练出来。",
+    "pain_point": "Transformer 注意力的计算量随序列长度平方（$O(S^2)$）暴涨。如果一上来就把全部 15T token 都按 128K 长度来训练，大部分算力都会白白烧在短网页拼出来的无效跨度上，就像刚学骑车就全程背着 100 斤沙袋跑马拉松，既慢又费显存。",
+    "when_to_care": "几乎所有需要支持 32K、128K 乃至 1M 长上下文的语言模型、视频模型或多模态模型，都应采用这种“先短后长”的分阶段课程，既大幅节省训练算力，又不伤短上下文表现。"
+  },
+  "observations": [
+    {
+      "source_label": "Data Engineering for Scaling LLMs to 128K Context（Fu 等人，ICML 2024）",
+      "metric": "long_context_niah_and_short_eval",
+      "delta": "在保持原始领域配比（书籍、仓库级代码、论文）的同时过采样自然长文档，仅用 <5B token 即解锁接近 100% 的 128K 检索能力，且不损害短上下文 MMLU",
+      "notes": "关键负面发现：如果简单粗暴地只筛选 >64K 的文档，数据分布会严重偏向书籍，若不维持各领域平衡，会导致代码与通用短上下文能力崩塌！"
+    },
+    {
+      "source_label": "The Llama 3 Herd of Models（Meta — 6 阶段 8K -> 128K）",
+      "metric": "compute_savings_and_128k_retrieval",
+      "delta": "将 95% 的 token 放在 8K 下训练，随后在约 800B token 上分 6 个阶段从 8K 逐步扩展至 128K，节省了巨额二次方注意力 FLOPs，同时实现了强劲的 128K 检索能力",
+      "notes": "类似地，DeepSeek-V3 先在 4K 下训练了 14.8T token，然后仅运行两个极短的 YaRN 阶段（32K 跑 1000 步、128K 跑 1000 步）即达到 128K 上下文！"
+    }
+  ],
+  "body": "## 机制原理\n\n注意力机制的 FLOPs 按 `O(S^2)` 增长，而 MLP 的 FLOPs 按 `O(S)` 增长。如果在 `128K` 上下文下把全部 15T token 从头训到尾，集群绝大多数算力都会浪费在拼在一起的 1K–2K 短网页文档的注意力分数计算上！\n\n**分阶段序列长度课程（Staged Sequence-Length Curriculum）** 将绝大部分预训练（`85%–95%` 的 token）放在 `4K` 或 `8K` 下运行（此时注意力仅占总 FLOPs 的 `<15%`，且 `CP = 1`），然后再分阶段阶梯式拉长序列长度（`4K → 32K → 128K` 或 `8K → 16K → 32K → 64K → 128K`）：\n1. **RoPE 调整：** 在每次上下文切换节点上调大 RoPE `base`（`10K → 500K → 1M+`）或启用 `YaRN`（`rope-and-context-extension`）。\n2. **逐领域长度过采样（Fu 等人，2024）：** **在每个领域内部**过采样自然连贯的长文档（按导入依赖图排序的多文件 GitHub 仓库、完整书籍、长篇论文、多轮对话记录），同时保持整体领域比例（`web`、`code`、`math`、`books`）不变。\n3. **保持 `batch_size_tokens` 恒定：** 每次将序列长度 `S` 翻倍时，将 micro-batch 序列条数 `B` 减半并开启 `context-parallelism-ring-ulysses`，使每步全局 token 总数保持不变！\n\n## 极简净室伪代码\n\n```python\n# Staging rule: keep global tokens/step invariant across sequence-length transitions\ndef stage_batch_config(target_global_tokens: int, seq_len: int, dp_size: int, micro_seqs_per_gpu: int = 1):\n    tokens_per_micro = seq_len * micro_seqs_per_gpu * dp_size\n    grad_accum = max(1, target_global_tokens // tokens_per_micro)\n    return {\"seq_len\": seq_len, \"grad_accum\": grad_accum, \"actual_global_tokens\": grad_accum * tokens_per_micro}\n```\n\n## 超参数旋钮与安全默认值\n\n- **哪怕在极速复现（speedrun）里也要短上下文预热：** 连 `modded-nanogpt` 都会在训练早期（局部 n-gram 统计占主导时）从较短的序列/窗口长度起步，再逐步升温到完整窗口大小——省下早期注意力 FLOPs！\n- **切勿用随机拼接的无关短文档来伪造 128K：** 真正的长距离依赖学习需要天然连贯的长文档（按目录/依赖顺序拼接的仓库级代码是信噪比最高的 128K 数据源之一！）。\n\n## 100 步冒烟测试\n\n- 在刚从 `4K → 32K` 或 `32K → 128K` 切换完后，立即运行一次 10 分钟的**大海捞针（Needle-in-a-Haystack）/ RULER** 深度×长度热力图测试，**同时**检查短上下文 `4K` 验证 BPB：新长度上的检索准确率应在 `200–1,000` 步内大幅跃升，而 `4K` BPB 保持平稳（如果 `4K` BPB 飙升，说明 RoPE base/YaRN 缩放参数或学习率没对齐！）。\n\n## 权衡、失效模式与规模表现\n\n- 在 `>= 32K–64K` 时需要开启 `context-parallelism-ring-ulysses`，否则极易触发 HBM OOM。\n- 以过高学习率一步从 `4K` 直接跳到 `128K` 容易破坏注意力梯度稳定性；安排 2–3 个过渡阶段（或在扩展阶段降低学习率）收敛会干净得多。"
+}

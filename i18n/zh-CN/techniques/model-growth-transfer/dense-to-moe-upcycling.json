@@ -1,0 +1,31 @@
+{
+  "source_sha": "bcde93d7c4203953",
+  "name": "稀疏升级改造（Sparse Upcycling / 从预训练稠密模型初始化 MoE）",
+  "summary": "将已有的预训练稠密 Transformer 转换为稀疏 MoE：直接复用其注意力与嵌入权重，将其 FFN 权重复制（或切分并部分重新初始化）为 E 个专家并挂载全新路由器，回收 40%–60% 的稠密训练算力以实现 MoE 快速收敛。",
+  "ai_guide": {
+    "tldr": "不用从随机乱码重新练 MoE，直接把练好的稠密大模型“拆解扩容”——把原来的 FFN 复制或切分给多个专家，再装个新路由器接着练，能省下一半以上的训练算力。",
+    "pain_point": "从零训练一个稀疏 MoE 模型非常昂贵，而很多团队手里其实早就有花大价钱练好的稠密模型（比如 7B 或 14B）。Sparse Upcycling 就像扩建一家生意火爆的餐厅：不用把老店推倒重建，而是直接保留成熟的后厨底座（注意力层和词表），把原有大厨的经验拷贝或拆分给 8 个新档口（专家），再招一位前台分流员（路由器），开业第一天就能维持原有出品水准并快速分化出各色招牌菜。",
+    "when_to_care": "当你手里已经有一个高质量的预训练稠密模型，且接下来的继续预训练预算有限（例如 `< 2T` tokens）、想低成本升级为推理更快、容量更大的 MoE 架构时，这是性价比极高的成熟路径。"
+  },
+  "observations": [
+    {
+      "source_label": "Sparse Upcycling (Komatsuzaki et al., Google, ICLR 2023)",
+      "metric": "compute_savings_vs_from_scratch",
+      "delta": "在超越从零训练的 MoE 和继续训练的稠密模型的同时，所需算力预算不到从零训练 MoE 的 50%",
+      "notes": "直接拷贝注意力层、归一化层与嵌入层；将稠密 FFN 复制给每个专家并对 top-k 权重归一化，从而保持第 0 步函数输出不变。"
+    },
+    {
+      "source_label": "Qwen1.5-MoE-A2.7B 发布（阿里 Qwen 团队——细粒度共享专家升级改造）",
+      "metric": "training_cost_and_inference_speed",
+      "delta": "将稠密 Qwen-1.8B 升级改造为 14.3B 总参数 / 2.7B 活跃参数的细粒度 MoE，以约 25% 的训练资源追平 7B 稠密模型（Qwen1.5-7B / Mistral 7B），同时推理提速约 1.74 倍",
+      "notes": "通过结合细粒度专家与常驻共享专家，证明了在中等持续预训练算力预算下的显著节省效果。"
+    },
+    {
+      "source_label": "Drop-Upcycling 与前沿超长周期权衡",
+      "metric": "long_horizon_specialization",
+      "delta": "完全克隆权重会拖慢超长继续预训练期间的专家对称性破缺；对复制后的专家权重进行部分重新初始化（Drop-Upcycling）可加速专精化并超越朴素升级改造",
+      "notes": "对于 10T+ token 的超长前沿模型训练（例如 DeepSeek-V3 671B），直接从零训练稀疏 MoE 可彻底避免对称性破缺的拖累。"
+    }
+  ],
+  "body": "## 机制\n\n当你已经花大价钱预训练好一个强大的稠密 Transformer（例如 `7B` 或 `14B`）时，**稀疏升级改造（Sparse Upcycling）**可以在不从随机噪声重头开始的前提下将其转化为稀疏 MoE：\n1. 直接从稠密 checkpoint 拷贝词嵌入层、注意力层和归一化层。\n2. 将每个稠密 FFN 转化为 `E` 个专家——可以直接克隆整个稠密 FFN（粗粒度升级改造），也可以将其隐藏神经元切分为 `G` 个细粒度块（`moe-granularity-scaling-laws`）并平铺/重新初始化其中一部分（`Drop-Upcycling`）以立即打破对称性。\n3. 用较小的方差（`std ~ 0.01–0.02`）初始化路由器 `W_router`，并将 top-`k` 门控权重归一化使其和为 `1.0`，从而保证在第 0 步时 MoE 的输出精准逼近原始稠密模型（几乎零初始 loss 冲击！）。\n\n## 精简伪代码实现\n\n```python\nimport torch\n\n@torch.no_grad()\ndef upcycle_dense_ffn_to_fine_experts(w_dense: torch.Tensor, n_experts: int, granularity: int, reinit_frac: float = 0.25):\n    # w_dense: [d_ff, d_model]; slice into `granularity` chunks, tile to `n_experts`, reinit fraction for symmetry breaking\n    chunks = w_dense.chunk(granularity, dim=0)\n    experts = torch.stack([chunks[i % granularity].clone() for i in range(n_experts)], dim=0)\n    if reinit_frac > 0:\n        mask = torch.rand(n_experts, chunks[0].size(0), 1, device=w_dense.device) < reinit_frac\n        noise = torch.randn_like(experts) * w_dense.std()\n        experts = torch.where(mask, noise, experts)\n    return experts\n```\n\n## 超参数旋钮与安全默认值\n\n- **学习率重新预热（LR re-warmup）：**在 `1,000–2,000` 步内将学习率从 `0` 重新预热至温和峰值（约为从零训练峰值 LR 的 `~0.3×–0.5×`，而对新初始化的路由器可设更高的 LR！），防止新路由器的剧烈梯度破坏预训练好的注意力权重。\n- **打破对称性：**纯粹一模一样的克隆会延缓专家分化；将稠密 FFN 神经元切分后分配给各专家（`Qwen1.5-MoE` / `Drop-Upcycling`）能够大幅加速专家专精化。\n\n## 100 步冒烟测试\n\n- 验证升级改造后的 MoE 在第 0 步的验证集 loss 与源稠密 checkpoint 偏差在 `+0.05` nats 以内（如果 loss 骤升至 `>5.0`，说明你的 top-k 路由权重没有做归一化以保持稠密输出尺度！），并在前 `2,000` 步内持续追踪各专家权重间的两两余弦相似度，确认专家们确实正在发生分化。\n\n## 权衡、失效模式与规模行为\n\n- **何时升级改造 vs 何时从零训练：**当你拥有固定/中等算力预算（`< 2T` tokens）以及现成的强力稠密 checkpoint 时，Upcycling 占据绝对优势。但如果要训练全新的 `10T–15T` 前沿大模型（如 DeepSeek-V3 或 Kimi K2），直接**从零训练** MoE 可以避免对称性破缺带来的拖累，效果干净地追平甚至超越 Upcycling。\n"
+}

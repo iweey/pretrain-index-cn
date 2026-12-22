@@ -1,0 +1,25 @@
+{
+  "source_sha": "56dde51102fd9efc",
+  "name": "LARS 与 LAMB（超大批量逐层信任比优化器）",
+  "summary": "通过按信任比 `||w_l|| / ||u_l||` 缩放每一层的优化器更新（LARS 用于 SGD+动量，LAMB 用于 AdamW），使各层相对步长保持均衡，从而稳定超大批量预训练（例如 32K–64K 序列）。",
+  "ai_guide": {
+    "tldr": "在几万样本的超大批量训练中，给每一层都按“自己当前权重有多大”来定步幅上限，防止有的层一步迈太大直接爆炸、有的层却纹丝不动。",
+    "pain_point": "想用几百上千张卡把批量（batch size）拉到 32K 甚至 64K 来加速训练时，必须大幅调高学习率，但不同层的权重和梯度尺度相差好几个数量级——结果权重小的层一步就迈飞了直接 NaN，权重大的层还没挪窝。这就像给一支身高从 1 米到 2 米的队伍下达统一口令“往前迈 1 米”，矮个子直接劈叉摔倒；LARS/LAMB 把口令改成“每人往前迈自己身高的 1%（信任比 `||w|| / ||u||`）”，全队就能齐步狂奔不掉队。",
+    "when_to_care": "当你被迫使用远超临界批量（如每次迭代数千万 Token、64K 序列）来喂饱超大规模 TPU/GPU 阵列（典型如 BERT/ResNet 极速训练）时非常有用；但在现代常规批量（2M–16M Token）的自回归 LLM 预训练中，精调的 AdamW（配合 QK-Norm、beta2=0.95、学习率预热）或 Muon 往往样本效率更高、最终 Loss 更低。"
+  },
+  "observations": [
+    {
+      "source_label": "Large Batch Training of Convolutional Networks（LARS, You et al., 2017）",
+      "metric": "top1_accuracy_at_32k_batch",
+      "delta": "使用逐层信任比 `eta * ||w|| / ||g + wd * w||`，在 ImageNet 上将 SGD+动量的批量大小扩展到 32K 图像且准确率无损",
+      "notes": "当各层梯度与权重之比跨越多个数量级时，实现了高速数据并行视觉预训练。"
+    },
+    {
+      "source_label": "Large Batch Optimization for Deep Learning: Training BERT in 76 Minutes（LAMB, You et al., ICLR 2020）",
+      "metric": "time_to_target_BERT_MLM_loss",
+      "delta": "使用 65,536 的批量大小，在 TPUv3 Pod 上将 BERT-Large 预训练实际耗时从约 3 天压缩至 76 分钟，且未损失 GLUE/SQuAD 准确率",
+      "notes": "必须将偏置和 LayerNorm 增益参数排除在信任比缩放与权重衰减之外。"
+    }
+  ],
+  "body": "## 问题与动机\n\n当激进地扩大 mini-batch 大小（例如 `32K–64K` 条序列以打满数千张加速器）时，工程师会相应提高学习率——却常常遭遇发散，因为不同层（词嵌入 vs 浅层注意力投影 vs 最终分类头）的权重范数与更新范数之比 $\\|w_l\\| / \\|u_l\\|$ 相差**多个数量级**。$\\|w_l\\|$ 较小的层迈出的相对步幅极大，在深层几乎还没动之前就率先爆炸。\n\n**LARS**（面向 SGD+动量）和 **LAMB**（面向 AdamW）通过引入**信任比（trust ratio）** $\\phi_l$，将每一层的更新向量归一化以匹配其自身的参数范数，从而解决了这一问题。\n\n## 机制与净室架构\n\n对于每个符合条件的张量（层）$l$，设其权重为 $w_l$，基础优化器更新为 $u_l$（包含解耦权重衰减 $\\lambda w_l$）：\n\n- **AdamW 基础方向（LAMB）：** $u_l = \\frac{\\hat{m}_l}{\\sqrt{\\hat{v}_l} + \\epsilon} + \\lambda w_l$\n- **SGD+动量基础方向（LARS）：** $u_l = v_l + \\lambda w_l$\n- **信任比缩放：**\n\n$$\n\\tau_l = \\begin{cases} \\mathrm{clip}\\!\\left(\\dfrac{\\|w_l\\|_2}{\\|u_l\\|_2},\\; 0,\\; \\tau_{\\max}\\right) & \\text{if } \\|w_l\\|_2 > 0 \\text{ and } \\|u_l\\|_2 > 0 \\\\ 1 & \\text{otherwise} \\end{cases}\n$$\n\n$$\nw_l \\leftarrow w_l - \\eta_t \\cdot \\tau_l \\cdot u_l\n$$\n\n注意：每一层每步移动的幅度都被精准控制在自身欧几里得权重范数的约 $\\eta_t$ 比例。\n\n```python\nimport math\nimport torch\n\n@torch.no_grad()\ndef lamb_layer_step(\n    param: torch.Tensor,\n    grad: torch.Tensor,\n    m: torch.Tensor,\n    v: torch.Tensor,\n    step: int,\n    lr: float,\n    wd: float = 0.01,\n    beta1: float = 0.9,\n    beta2: float = 0.999,\n    eps: float = 1e-6,\n    apply_trust_ratio: bool = True,  # False for bias / LayerNorm / RMSNorm!\n    trust_clip: float = 10.0,\n):\n    m.mul_(beta1).add_(grad, alpha=1.0 - beta1)\n    v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)\n    bc1 = 1.0 - beta1 ** step\n    bc2 = 1.0 - beta2 ** step\n    update = (m / bc1) / ((v.sqrt() / math.sqrt(bc2)).add_(eps))\n    if wd != 0.0:\n        update.add_(param, alpha=wd)\n\n    if apply_trust_ratio:\n        w_norm = param.norm(2)\n        u_norm = update.norm(2)\n        if w_norm > 0 and u_norm > 0:\n            trust_ratio = (w_norm / u_norm).clamp(max=trust_clip)\n        else:\n            trust_ratio = 1.0\n    else:\n        trust_ratio = 1.0\n\n    param.add_(update, alpha=-lr * trust_ratio)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **零初始化偏置/投影坍缩：** 如果某层被初始化为零（`||w_l|| == 0`，例如零初始化残差投影 `W_O`/`W_down` 或偏置），信任比会返回 **`0.0`**，导致该参数永久冻结！务必将偏置、归一化层和零初始化参数排除在信任比缩放之外（或在 `w_norm == 0` 时回退到 `trust_ratio = 1.0`）。\n- **缺少 `trust_clip`（`10.0`）：** 极小梯度或罕见更新可能导致 `u_norm` 趋近于零，从而产生巨大的 `w_norm / u_norm` 比值并引发突发层爆炸。务必对 `trust_ratio` 设置上限（通常为 `10.0`）。\n- **融合/全局范数 vs 逐矩阵范数：** 对融合后的 `[3*d, d]` QKV 矩阵计算信任比，与拆分开的独立张量对 Q、K、V 范数的耦合方式不同——请与你的架构保持一致。\n- **相对 AdamW 的隐性学习率偏移：** 因为 `trust_ratio` 直接乘在 `lr` 上（在大型矩阵上往往比 `1.0` 大 `~10–100x`！），LAMB/LARS 需要比 AdamW **高得多的名义学习率**（例如 BERT-Large 用 `1e-3 – 3e-3`，而 AdamW 是 `1e-4`）。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 常见范围 | 耦合与重调说明 |\n|---|---|---|---|\n| `trust_clip` | `10.0` | `1.0 – 50.0` | 防止更新范数瞬时骤降时缩放失控。 |\n| `exclude_params` | 偏置、RMSNorm/LayerNorm、零初始化门控 | 强制排除 | 绝不允许 `w_norm == 0` 冻住任何可学习张量。 |\n| `lr`（峰值） | `~sqrt(B)` 缩放规则 | `5e-4 – 5e-3`（LAMB） | 不要直接照搬 AdamW 的 LR；须按信任比量级重调。 |\n| `wd` | `0.01` | `0.0 – 0.1` | 注意在标准 LAMB 中，WD 是在信任比归一化*之前*进入 `u_l` 的。 |\n\n## 100 步冒烟测试\n\n1. 在第 1–100 步记录各层的 `trust_ratio`：确认没有任何可训练层出现 `trust_ratio == 0.0`（零初始化冻结 bug！），也没有层持续顶死在 `trust_clip` 上限。\n2. 检查词嵌入、Q/K/V/O 和 MLP 投影是否都保持可比的相对更新比 `||Δw_l|| / ||w_l||`。\n3. 验证偏置与 LayerNorm/RMSNorm 参数已绕过信任比缩放与权重衰减。\n\n## 何时不要使用\n\n- 在标准批量自回归 LLM 预训练（`<= 4M` Token/步）中**不要**使用 LAMB/LARS——精调的 `adamw-decoupled`（配合 `critical-batch-size-and-batch-warmup`）或 `muon-optimizer` 几乎总能以更低的单位 Token 成本达到严格更低的最终验证 Loss。\n- 避免在使用零初始化残差投影（`fixup-rezero-and-smallinit`、`adaln-zero`）的模型上使用，除非显式将这些矩阵排除在信任比乘法之外。"
+}

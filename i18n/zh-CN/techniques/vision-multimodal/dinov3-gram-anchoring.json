@@ -1,0 +1,25 @@
+{
+  "source_sha": "9d040284ecf5e1eb",
+  "name": "DINOv3 Gram 锚定（稠密 Patch 特征保真）",
+  "summary": "通过将学生的成对余弦相似度 Patch Gram 矩阵（`X_S X_S^T`）正则化向更早期清晰 EMA 快照（“Gram 教师”，`X_G X_G^T`）对齐，防止大型自监督 ViT 在超长训练调度下发生稠密空间特征塌缩。",
+  "ai_guide": {
+    "tldr": "给超大规模视觉自监督模型保留一份早期“几何眼神最锐利”的快照，在后期训练时只约束各图像块之间的相对相似度关系不变形，既让它继续提升全局分类理解，又绝不丢失局部像素边界的锋利度。",
+    "pain_point": "把 DINOv2 放大到 70 亿参数、训上百万步后，研究人员发现一个反直觉的退化：模型认整张图（分类）越来越准，但看局部细节（分割边界、深度估计）反而越来越糊——因为全局分类压力悄悄把同一物体甚至背景里的 Patch 特征拉得越来越雷同。Gram 锚定就像允许画师后期自由调整整幅画的色调和风格（特征空间可以自由旋转升级），但要求画中“谁和谁属于同一块轮廓”的相对关系表（Gram 矩阵）必须忠于早期最清晰的那张线稿。",
+    "when_to_care": "在超大规模（ViT-g / ViT-7B）和超长步数（数十万至上百万迭代）下预训练自监督视觉主干，且希望同时保住顶尖全局分类和顶尖像素级分割/深度/3D 对应能力时。"
+  },
+  "observations": [
+    {
+      "source_label": "DINOv3（Meta FAIR）",
+      "metric": "long_horizon_dense_feature_quality",
+      "delta": "防止了在约 200K–1M 迭代之后即便全局 CLS 准确率仍在上升时出现的稠密 Patch 级退化（分割、深度、对应任务）",
+      "notes": "在约 1M 迭代附近引入损失 L_Gram = ||X_S X_S^T - X_G X_G^T||_F^2，并在精修阶段定期同步 Gram 教师（例如每 10k 步）；配合 2D 轴向 RoPE + 抖动（jittering）。"
+    },
+    {
+      "source_label": "DINOv2（前代背景）",
+      "metric": "dense_and_global_ssl_baseline",
+      "delta": "确立了联合 DINO + iBOT + KoLeo + Sinkhorn-Knopp 的 SSL 基线；但缺乏针对超长 7B 调度的显式稠密几何锚定",
+      "notes": "当训练从 ViT-g 调度继续扩展至 ViT-7B 与 LVD-1689M 时，稠密特征退化变得尤为突出。"
+    }
+  ],
+  "body": "## 机制\n\n当将判别式自监督视觉 Transformer（基础 DINO+iBOT+KoLeo+Sinkhorn-Knopp 配方参见 `dinov2-self-distillation-vision`）扩展至 `7B` 参数与超长迭代预算（`LVD-1689M`，`>1M` 步）时，会出现一种隐蔽的**验证-下游失配（val-downstream mismatch）**：全局图像级 `[CLS]` 指标持续攀升，**而稠密空间任务**（语义分割、单目深度、3D 点对应）在约 `~200K–1M` 步之后稳步恶化，因为局部 Patch 嵌入逐渐漂移向过度的全局同质化。\n\n**Gram 锚定（Gram Anchoring）** 通过将成对 Patch 的*相对关系*——而非原始嵌入坐标——锚定到一个更早期的清晰 EMA 快照（称为 **Gram 教师**），从而将**全局语义提升**与**局部几何保持**解耦：\n\n1. 令 $X_S \\in \\mathbb{R}^{P \\times D}$ 为学生的 $L_2$ 归一化稠密 Patch Token，$X_G \\in \\mathbb{R}^{P \\times D}$ 为冻结的早期 **Gram 教师**的 $L_2$ 归一化 Patch Token（无梯度）。\n2. 计算 $P \\times P$ 的成对余弦相似度 Gram 矩阵 $G_S = X_S X_S^\\top$ 与 $G_G = X_G X_G^\\top$。\n3. 最小化二者之间的平方 Frobenius 距离：\n\n   - 最小化学生与 Gram 教师 Patch 相似度矩阵之间的平方 Frobenius 距离：$\\mathcal{L}_{\\text{Gram}} = \\| X_S X_S^\\top - X_G X_G^\\top \\|_F^2$。\n\n由于该损失仅约束**Patch 之间的相对夹角**，学生的潜在空间完全可以自由旋转、锐化语义并提升 `[CLS]` 分类能力，同时无限期保持锐利的物体边界相似度图。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef gram_anchoring_loss(\n    student_patches: torch.Tensor,      # [B, P, D] dense patch tokens (excl. CLS/register)\n    gram_teacher_patches: torch.Tensor, # [B, P, D] from frozen earlier EMA snapshot\n    max_patches: int | None = None,\n) -> torch.Tensor:\n    if max_patches is not None and student_patches.size(1) > max_patches:\n        idx = torch.randperm(student_patches.size(1), device=student_patches.device)[:max_patches]\n        student_patches = student_patches[:, idx, :]\n        gram_teacher_patches = gram_teacher_patches[:, idx, :]\n\n    # Compute in FP32 to avoid BF16 precision loss on pairwise cosine differences\n    xs = F.normalize(student_patches.float(), p=2, dim=-1)\n    xg = F.normalize(gram_teacher_patches.detach().float(), p=2, dim=-1)\n    gram_s = xs @ xs.transpose(-1, -2)  # [B, P, P]\n    gram_g = xg @ xg.transpose(-1, -2)  # [B, P, P]\n    return F.mse_loss(gram_s, gram_g)\n```\n\n## 超参数旋钮与安全默认值\n\n- **启用时机：** 在训练后期开启 Gram 锚定（DINOv3 在约 **`~1M` 迭代**附近引入），此时早期稠密 Patch 特征图已经清晰锐利，且恰好处于塌缩加速之前。\n- **Gram 教师同步周期：** 冻结 Gram 教师快照，并在精修阶段定期从进化后的 EMA 教师重新同步（例如每 **`10K` 步**）。\n- **Patch Token 筛选：** 排除 `[CLS]` 与寄存器 Token——严格只在空间 Patch Token 上计算 Gram 矩阵。\n- **数值精度：** 在构造 `X @ X.T` 并计算 MSE/Frobenius 损失前，将归一化 Patch 转为 **FP32**。\n\n## 100 步冒烟测试\n\n- 验证**严格旋转不变性**：对 `student_patches` 施加随机正交矩阵 `Q`，断言 `gram_anchoring_loss(student @ Q, teacher) ≈ gram_anchoring_loss(student, teacher)`（差值 `<1e-5`）。\n- 检查 `gram_teacher_patches` 收到零梯度，且其权重在两次计划同步之间保持严格冻结。\n- 在留出验证图上可视化一个前景 Patch 的空间余弦相似度热力图；物体边界应保持紧致清晰，而非渗漏扩散到背景中。\n\n## 权衡、失效模式与规模表现\n\n- **显存与 FLOP 开销：** 需要在显存中保留一份额外的冻结前向 **Gram 教师**模型（或在批次间卸载/缓存）外加每精修步一次额外前向传播，且需物化 `[B, P, P]` 矩阵（在 `>=518px` 高分辨率下需警惕显存；必要时对 Patch 子采样）。\n- **过早锚定：** 在教师尚未形成清晰几何结构前就启用 Gram 锚定，会把模糊、欠训练的空间相关性死锁住。\n- **规模区间：** 在 `<100K` 步的短期 ViT-B/L 消融上收益甚微；在超长程数十亿参数 SSL 训练（`ViT-g` / `ViT-7B`）中则至关重要。"
+}

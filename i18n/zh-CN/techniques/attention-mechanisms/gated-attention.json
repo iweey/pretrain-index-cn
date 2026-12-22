@@ -1,0 +1,25 @@
+{
+  "source_sha": "26f01b21cdc8388a",
+  "name": "SDPA 后逐头门控注意力（Post-SDPA Head-Specific Gated Attention）",
+  "summary": "在缩放点积注意力（SDPA）输出之后、输出投影 W_O 之前，乘上一个依赖查询的逐头 sigmoid 门控，从而引入非线性与输入相关的稀疏性，彻底消除注意力汇聚（attention sinks）、抑制巨型激活值并提升最大稳定学习率。",
+  "ai_guide": {
+    "tldr": "在注意力刚算完结果、还没汇总输出之前，给每个注意力头装一个由当前输入控制的“水龙头阀门（sigmoid 门控）”，不需要信息时直接把阀门关小甚至关零。",
+    "pain_point": "普通注意力有两个老毛病：一是 softmax 权重必须加起来等于 1，没东西可看时只能把垃圾权重全倒在第一个词上，催生极端离群值；二是 Value 投影和输出投影之间夹着纯线性加权，表达力受限。在 SDPA 后面直接乘一个 sigmoid 门控，就像给水龙头装了精密调流阀——既能在不需要上下文时干脆输出 0（彻底消灭注意力汇聚），又在两个线性层之间插进了非线性。",
+    "when_to_care": "几乎适用于从小规模（124M）到 15B+ 甚至前沿规模的所有新架构预训练！它改动极小、完全兼容标准 FlashAttention，还能顺带消灭离群激活值，为后续 FP8/FP4 低精度训练和量化铺平道路。"
+  },
+  "observations": [
+    {
+      "source_label": "Gated Attention for LLMs (Qiu et al., Qwen / NeurIPS 2025 Best Paper)",
+      "metric": "val_loss_and_attention_sinks",
+      "delta": "在 30+ 项门控消融实验中稳定降低困惑度，并提升 MMLU/GSM8K 与长上下文外推表现；大幅减少首 Token 注意力汇聚质量并消除了巨型激活尖峰",
+      "notes": "紧接 SDPA 之后（W_O 之前）的逐元素/逐头 sigmoid 门控优于门控 Q、K、V 或 W_O 之后的位置，且能在不触发 Loss Spike 的情况下承受显著更高的峰值学习率。"
+    },
+    {
+      "source_label": "modded-nanogpt speedrun (Sparse Attention Gate)",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "被直接采纳进 speedrun 世界纪录配方中以加速收敛",
+      "notes": "证实其收益不仅在 15B/3.5T 生产规模成立，在 124M speedrun 规模同样有效。注：modded-nanogpt PR #317（2026-05-28）后来在改进 XSA 降阶的同时移除了稀疏注意力门控（WR -2.17s）。"
+    }
+  ],
+  "body": "## 核心机制\n\n在标准多头注意力中，即使没有任何历史 Token 相关，softmax 也会强迫注意力权重之和等于 `1.0`——这逼迫模型将多余的概率质量倾倒在 Token 0 上（“注意力汇聚”，attention sinks），并制造巨型离群通道来充当空操作阀门。此外，`W_V` 紧接 `W_O` 在单 Token 视角下会退化为一个线性低秩映射。\n\n在 **SDPA 之后立即**放置一个乘性的、依赖查询的 sigmoid 门控（`Y' = SDPA(Q, K, V) * sigmoid(X W_gate)`），可同时修复这两大缺陷：\n1. 为每个注意力头提供平滑的**零输出逃生通道**（消除注意力汇聚及其引发的巨型激活值）。\n2. 在 `W_V` 与 `W_O` 之间注入**非线性**，提升注意力头的有效表达能力。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass GatedAttention(nn.Module):\n    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, head_dim: int):\n        super().__init__()\n        self.n_heads, self.head_dim = n_heads, head_dim\n        # Fused Q + gate projection avoids an extra matmul launch\n        self.w_qg = nn.Linear(d_model, 2 * n_heads * head_dim, bias=False)\n        self.w_k = nn.Linear(d_model, n_kv_heads * head_dim, bias=False)\n        self.w_v = nn.Linear(d_model, n_kv_heads * head_dim, bias=False)\n        self.w_o = nn.Linear(n_heads * head_dim, d_model, bias=False)\n\n    def forward(self, x):\n        B, S, _ = x.shape\n        q, gate = self.w_qg(x).chunk(2, dim=-1)\n        q = q.view(B, S, self.n_heads, self.head_dim).transpose(1, 2)\n        k = self.w_k(x).view(B, S, -1, self.head_dim).transpose(1, 2)\n        v = self.w_v(x).view(B, S, -1, self.head_dim).transpose(1, 2)\n        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)\n        y = y.transpose(1, 2).contiguous().view(B, S, -1)\n        return self.w_o(y * torch.sigmoid(gate))\n```\n\n## 超参数旋钮与安全默认值\n\n- **放置位置至关重要：** 必须将门控放在 **SDPA 之后、`W_O` 之前**（Qiu 等人论文中的 `G1` 位置）。放在 `W_O` 之后或加在 `K`/`V` 上的收益小得多，且**无法**消除注意力汇聚。\n- **门控粒度：** 逐元素逐头 sigmoid 门控（`d_model -> n_heads * head_dim`）能获得最佳的损失降幅与稀疏性；逐头标量门控（`d_model -> n_heads`）则能以几乎为零的参数开销获取大部分稳定性收益。\n- **激活函数选择：** 在稀疏性与汇聚抑制方面，Sigmoid（`[0, 1]`）表现优于 SiLU/ReLU。\n\n## 100 步冒烟测试\n\n- 记录平均门控激活值 `mean(sigmoid(gate))`（健康训练通常会趋向稀疏，视层而定常落在 `< 0.25–0.45`）以及首 Token 注意力权重占比；确认 BOS/Token-0 上的注意力质量相较于无门控基线大幅下降。\n\n## 权衡、失效模式与尺度表现\n\n- 逐元素门控每层会增加 `d_model * (n_heads * head_dim)` 参数（可通过轻微缩减 FFN 宽度或将其融合进 `W_q` 来实现同参数量平衡）。\n- 抑制巨型激活值还为 **FP8/FP4 量化与低精度训练带来了巨大的下游红利**，因为离群通道正是低比特量化的头号失效诱因。"
+}

@@ -1,0 +1,19 @@
+{
+  "source_sha": "98cdab2736356d4f",
+  "name": "图文/视频联合预训练与渐进式分辨率/时长课程学习（256p → 480p → 720p/1080p）",
+  "summary": "先在海量低分辨率图像与短视频片段（192p–256p，此时 3D 注意力便宜 50 倍）上预训练 Video DiT，再循序渐进地提升分辨率、宽高比分桶、帧数与 Rectified Flow 时间步偏移量 s 直至 720p/1080p——将前沿视频模型训练算力开销削减 5 倍以上。",
+  "ai_guide": {
+    "tldr": "训练高清视频大模型别一上来就死磕 1080p 长片，而是像学画画一样“先看海量静态图识万物 → 画低清小动图学物理 → 逐步升级到高清长视频”，能省下 5 倍以上算力。",
+    "pain_point": "直接从零开始在 720p 长视频上训练 14B 参数模型，每段视频就有 6 万个 Token，注意力计算量是 256p 的 50 多倍，烧钱极慢；而且带高质量字幕的视频数据量比图片少一两个数量级，直接训视频会导致模型“没见过世面”。就像先背单词、画简笔画打底，最后阶段再精雕细琢高清油画，既快又博学。",
+    "when_to_care": "任何从头预训练中大型视频生成模型（DiT / Flow Matching）的团队都必须采用，是 Movie Gen、Wan、HunyuanVideo 等前沿系统的标准工业配方。"
+  },
+  "observations": [
+    {
+      "source_label": "Movie Gen（Polyak 等，Meta，2024）& Wan 2.1（阿里巴巴，2025）& HunyuanVideo（腾讯，2024）",
+      "metric": "training_compute_and_visual_diversity",
+      "delta": "从纯文生图（T=1）起步 → 低清 256p 视频 → 480p → 720p/1080p（全程混入高清图像）使总算力开销降低 >5×，同时将数十亿张静态图像中的海量视觉概念覆盖率迁移至视频中",
+      "notes": "关键配套旋钮：每次跃升分辨率/时长时，必须同步调高 Rectified Flow 时间步偏移量 s（例如 s=1 → 3 → 5 → 8–12），以保持有效信噪比（SNR）匹配！"
+    }
+  ],
+  "body": "## 机制\n\n从随机初始化直接用 5 秒 `720p` 视频片段（每段约 `~60,000` Token）训练一个 `14B` 3D 全注意力 Video DiT 极其缓慢（`O(S^2)` 注意力比 `256p` 昂贵 `>50×`！），并且会让模型缺乏多样化的语义概念（高质量带标注视频数据集比图像数据集小 `10×–100×`）。\n\n**4 阶段前沿视频课程学习（Movie Gen / Wan / HunyuanVideo / Cosmos）：**\n1. **阶段 0 — 文生图预训练（`T = 1`，`256p`）：** 使用同一个 `causal-3d-spatiotemporal-vae`（`T = 1 → 1`），在数十亿张图像上学习广泛的视觉语义、构图、文字排版与提示词对齐。\n2. **阶段 1 — 低清图文+视频联合训练（`192p–256p`，`5s @ 16fps`）：** 引入运动物理规律，同时在每个批次中保留 `20%–30%` 的静态图像（以维持锐利的审美画质与概念广度！）。\n3. **阶段 2 — 中清多宽高比分桶（`480p`，可变时长与宽高比）：** 将具有相同 `(T, H, W)` 的片段归入同一分桶（或用 `flash_attn_varlen_func` 打包序列），确保 GPU 不在填充（padding）上浪费任何 FLOPs！\n4. **阶段 3 — 高清审美冷却（`720p–1080p`，极高标准运动/审美过滤）：** 开启 `context-parallelism-ring-ulysses`，将 `rectified-flow-and-logit-normal-sampling` 时间步偏移量提高至 `s = 5.0–12.0`，并在前 5% 高审美 + 流畅运动 + 丰富字幕的视频子集上退火学习率（`wsd-schedule`）！\n\n## 极简净室伪代码\n\n```python\n# Resolution + duration aware Flow Matching timestep shift scaling rule\nimport math\n\ndef video_flow_timestep_shift(tokens_current: int, tokens_base: int = 1024, base_shift: float = 1.0) -> float:\n    # Scales noise shift s proportional to sqrt(token_count / base_token_count) to hold effective SNR invariant!\n    return max(base_shift, base_shift * math.sqrt(tokens_current / tokens_base))\n```\n\n## 超参数旋钮与安全默认值\n\n- **运动评分与镜头切分过滤（关键视频数据清洗！）：** 在阶段 1 之前，运行自动化的**镜头边界检测（shot-boundary detection）**（在硬切镜头处干净切分片段，避免模型学会随机场景跳变！）和**光流运动过滤（optical-flow motion filtering）**（同时剔除静止幻灯片视频和剧烈抖动模糊的镜头）。\n- **阶段 1–3 保留 `15%–25%` 的图像批次：** 在视频训练阶段完全丢弃静态图像会导致文字渲染与罕见物体保真度迅速退化！\n\n## 100 步冒烟测试\n\n- 从 `256p → 480p` 或 `480p → 720p` 升级后立即验证：(a) 尽管序列长度跃增 `4×`，`qk-norm` 仍将最大注意力 Logits 约束在有界范围内；(b) `video_flow_timestep_shift` 已按比例同步上调；(c) 全局批次的 **Token 总数**（而非片段数量！）保持平衡，防止梯度噪声尺度剧烈跳变。\n\n## 权衡、失效模式与规模表现\n\n- 如果多宽高比分桶未跨数据并行（DP）Rank 同步平衡，某个分到 `720p 10s` 片段的 Rank 会让所有其他处理 `256p` 图像的 Rank 空转等待（`silent-data-corruption-and-straggler-mitigation`）——每一步务必跨 DP Rank 同步分桶采样！"
+}

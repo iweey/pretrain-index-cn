@@ -1,0 +1,25 @@
+{
+  "source_sha": "4fada52ba3961a35",
+  "name": "异步非阻塞检查点保存与内存弹性恢复（Async Checkpointing & In-Memory Elastic Recovery）",
+  "summary": "在毫秒至秒级内将模型与优化器分片快照至主机锁页内存（pinned RAM），随后在后台异步流式写入持久化存储，并从存活的对等 GPU/CPU 副本中恢复故障节点，从而在万卡级集群上将检查点停顿开销从 >15% 压缩至 <1%。",
+  "ai_guide": {
+    "tldr": "存档时先花 1 秒把显存状态“闪电拷贝”到 CPU 内存让 GPU 立刻继续训练，再由后台线程慢慢写盘；哪台机器挂了就直接从隔壁健康机器的内存拷贝权重复活，不用苦等慢吞吞的共享存储。",
+    "pain_point": "在 10,000+ 张 GPU 上训练大模型，平均每 1–3 小时就有硬件故障，不得不高频存档；如果每次存档都让上万张昂贵的 GPU 干等 5 分钟写盘，超过 15% 的算力预算全浪费在等磁盘 I/O 上。两阶段异步存档就像餐厅服务员先把盘子端到备餐台（CPU 内存）让厨师立刻炒下一道菜，洗碗工再在后台慢慢收拾。",
+    "when_to_care": "当你扩展到多机多卡（尤其是数百卡至万卡级 FSDP/HSDP 集群）且同步写检查点开始明显拖低有效吞吐（Goodput/MFU）时，必须切换为 PyTorch DCP 等两阶段异步检查点并同步保存确定性数据加载器状态。"
+  },
+  "observations": [
+    {
+      "source_label": "CheckFreq (Mohan et al., FAST 2021)",
+      "metric": "checkpoint_stall_overhead",
+      "delta": "通过“GPU->CPU 两阶段快照 + 异步落盘”配合系统化的频率调优，将检查点停顿开销降低至 <3.5%",
+      "notes": "确立了后来被 PyTorch DCP 与 Megatron 广泛采纳的“先快照、后持久化”两阶段架构。"
+    },
+    {
+      "source_label": "MegaScale (Jiang et al., ByteDance, NSDI 2024)",
+      "metric": "effective_training_time_ratio",
+      "delta": "两阶段异步检查点（秒级 GPU->主机内存快照，后台刷新至 HDFS）结合自动化故障恢复，将故障恢复时间缩减 >90%，并在 12K+ GPU 规模下维持 >90% 的有效训练时间比（goodput）",
+      "notes": "在 12K GPU 规模下，同步检查点会直接打满共享存储带宽并导致有效吞吐暴跌。"
+    }
+  ],
+  "body": "## 机制原理\n\n在 `10,000+` 张 GPU 规模下，硬件平均无故障时间（MTBF）会骤降至 **1–3 小时**（Meta Llama 3 在 16,384 张 H100 上跑了 54 天就遭遇了 419 次意外中断！）。如果每 30 分钟保存一次检查点就要阻塞训练 5 分钟，仅存储 I/O 一项就会白白损失 >15% 的集群算力。\n\n**两阶段异步检查点（Two-Stage Async Checkpointing）**将状态一致性与磁盘速度彻底解耦：\n1. **阶段 1（短暂阻塞，约 0.2–2 秒）：** 将每个 rank 分片后的模型、优化器与数据加载器状态从 GPU HBM 拷贝至锁页主机 CPU 内存（在专用拷贝流上执行 `non_blocking=True`，只需在下一个优化器步修改权重之前完成同步）。\n2. **阶段 2（后台执行，0% GPU 停顿）：** 由后台线程/进程使用并行分片写入器（`PyTorch Distributed Checkpoint / DCP` 或 `safetensors`）将锁页 CPU 缓冲区序列化写入 Lustre/S3/HDFS。\n3. **对等 / 内存级恢复（前沿规模）：** 当 HSDP/DP 集群中某 1 个节点宕机时，存活的 DP 副本已经在内存中持有完全相同的权重与优化器拷贝——替换节点可直接经由 RDMA 在数秒内完成状态注水，完全无需触碰缓慢的远程对象存储！\n\n## 极简洁净室伪代码\n\n```python\n# PyTorch Distributed Checkpoint (DCP) async save pattern\nimport torch.distributed.checkpoint as dcp\n\npending_future = None\n\ndef maybe_save_async(step: int, state_dict: dict, ckpt_dir: str, save_every: int = 500):\n    global pending_future\n    if step % save_every != 0:\n        return\n    # Wait for any previous background flush before overwriting CPU staging buffers\n    if pending_future is not None:\n        pending_future.result()\n    pending_future = dcp.async_save(state_dict, checkpoint_id=f\"{ckpt_dir}/step_{step}\")\n```\n\n## 超参数旋钮与安全默认值\n\n- **确定性数据加载器状态（极其关键！）：** 务必将**精确的数据加载器样本/文档偏移量与 RNG 种子**随模型权重一并存入检查点；否则每次崩溃重启都会在无声无息中重复训练或跳过数十亿 token！\n- **原子提交标记：** 仅在*所有* rank 都完成阶段 2 之后，才写入一个微小的 `_COMPLETE` / manifest 文件，防止写入中途崩溃留下损坏的半成品检查点被误认为 `latest`。\n\n## 100 步冒烟测试\n\n- 在第 50 步触发检查点保存，在第 60 步强杀任务并从第 50 步恢复，验证恢复后第 51–60 步的训练损失与未中断运行的误差 `<1e-4`（证明优化器状态与数据加载器确定性均完好度过了重启！）。\n\n## 权衡、失效模式与规模行为\n\n- 每个节点必须配备充足的主机 CPU 内存（`>= 1.5×` 本地分片 GPU 状态大小）以容纳暂存快照，避免在后台序列化期间触发 Linux OOM-killer。\n- 如果阶段 2 存储刷盘耗时超过 `save_every` 步的训练时长，`pending_future.result()` 仍会产生阻塞——务必合理设置 `save_every`，确保刷盘耗时 `< 0.5 * interval`。"
+}

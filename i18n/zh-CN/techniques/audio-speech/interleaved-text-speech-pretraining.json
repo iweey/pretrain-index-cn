@@ -1,0 +1,37 @@
+{
+  "source_sha": "d80dc93c257cd498",
+  "name": "文本-语音交错预训练与 Thinker-Talker 解耦（Spirit LM / Qwen2.5-Omni）",
+  "summary": "通过在同一序列中随机交错词级文本 Token 与离散语音 Token（Spirit LM），或将共享的多模态 Thinker 主干与流式 Talker 语音生成器拆分解耦（Qwen2.5-Omni），把 LLM 的世界知识与推理能力无损迁移到原生语音模态。",
+  "ai_guide": {
+    "tldr": "想让语音模型既博学又会聊天，要么在训练时把文字和语音像“中英混读”一样穿插着教（Spirit LM），要么把“管思考的大脑”和“管发声的嘴巴”拆成两个模块各司其职（Thinker-Talker）。",
+    "pain_point": "纯语音的信息密度比文字低约 10 倍，从零只听音频想学出文本大模型那种知识量，需要海量难以凑齐的录音；反过来如果强行让同一个模型既写代码又发声，文字智商又容易掉线。词级交错就像双语对照插图词典，快速把文字概念和声音连上线；而 Thinker-Talker 则像“大脑写发言稿、播音员同步念出来”，既能实时说话又完全不拖累大脑的智商。",
+    "when_to_care": "当你希望基于现有强力文本 LLM 扩展出原生语音理解与生成能力，尤其是面临语音数据远少于文本数据，或明确要求“绝不能牺牲文本推理/代码基准分数”时，应当优先考虑这两种路线。"
+  },
+  "observations": [
+    {
+      "source_label": "Spirit LM：交错口语与书面语语言模型（Nguyen 等，Meta FAIR，TACL 2025）",
+      "metric": "spoken_knowledge_and_cross_modal_transfer",
+      "delta": "词级交错的文本+语音序列大幅超越纯语音续写，弥合了约 100 倍的文本与语音数据量鸿沟，将 LLM 知识直接迁移至语音，同时表现力音高/风格 Token 保留了韵律特征",
+      "notes": "表明纯语音 LM 需要高出数个数量级的音频时长才能学到基本世界知识；基于强制对齐的词级交错能立即解锁跨模态迁移！"
+    },
+    {
+      "source_label": "Qwen2.5-Omni 技术报告（Xu 等，Alibaba Qwen）",
+      "metric": "text_reasoning_preservation_and_speech_quality",
+      "delta": "将多模态 Thinker LLM 与双轨流式 Talker（以 Thinker 隐状态 + 已输出文本 Token 为条件）解耦后，避免了语音生成拉低文本推理基准表现，同时支持实时文本+音频+视频交互",
+      "notes": "引入 TMRoPE（Time-aligned Multimodal RoPE，时间对齐多模态旋转位置编码），在统一的真实时钟时间轴上同步交错的音频帧与视频帧！"
+    },
+    {
+      "source_label": "Qwen3-Omni 技术报告（Alibaba Qwen，2025）",
+      "metric": "audio_av_sota_and_first_packet_latency",
+      "delta": "在不降低单模态文本性能的前提下，在 36 项音频/音视频基准中的 32 项取得开源 SOTA、22 项取得整体 SOTA；采用多码本自回归 Talker + 轻量因果 ConvNet，支持 119 种文本语言、19 种语音理解语言和 10 种语音生成语言",
+      "notes": "在流式合成中用轻量级因果 ConvNet 替代分块扩散（block-wise diffusion），显著降低首包延迟。"
+    },
+    {
+      "source_label": "Step-Audio 2 技术报告（2025）",
+      "metric": "audio_understanding_and_conversational_expressiveness",
+      "delta": "将潜空间音频编码器、以推理为核心的 RL 与离散音频 Token 生成、RAG 及工具调用（网页/音频搜索）相结合，实现了富有副语言表现力的对话语音",
+      "notes": "展示了端到端工具增强语音对话范式。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n从零训练一个纯语音 LM 需要数千万小时的音频，才能勉强追平一个 `1B` 文本 LM 的词汇量与事实知识（语音每个 Token 的信息密度比文本低约 10×！）。以下两种互补的预训练策略解决了这一瓶颈：\n1. **词级文本-语音交错（Word-Level Text-Speech Interleaving，`Spirit LM`）：** 获取经过强制对齐（forced-aligned）的 `(audio, transcript)` 数据对，每隔 `10–30` 个词就在文本片段和离散语音单元片段之间随机来回切换（例如 `[TEXT] The capital of France [SPEECH] <u412><u89>... [TEXT] is known for...`），并与纯文本和纯语音数据混合训练。从强力预训练文本 LLM 初始化再配合交错训练，能够将语义文本概念直接与口语声学特征锚定在一起！\n2. **Thinker-Talker 解耦（Thinker-Talker Decoupling，`Qwen2.5-Omni`）：** 保留一个主多模态 **Thinker** LLM 专注于推理与文本生成（100% 保住文本基准成绩！），同时用一个更小的双轨 **Talker** 实时接收 Thinker 的当前隐层表征与文本 Token，并行流式输出离散音频 Token 并结合 Flow Matching 梅尔谱/波形合成！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\nimport random\n\ndef interleave_aligned_spans(words: list[tuple[str, list[int]]], mean_span: int = 15, rng=random):\n    # words: list of (word_text, aligned_speech_token_ids); randomly alternate modalities per span!\n    stream, use_speech = [], rng.random() < 0.5\n    i = 0\n    while i < len(words):\n        span = max(1, int(rng.expovariate(1.0 / mean_span)))\n        chunk = words[i : i + span]\n        if use_speech:\n            stream.append(\"<|speech_start|>\")\n            for _, uids in chunk:\n                stream.extend(uids)\n        else:\n            stream.append(\"<|text_start|>\")\n            stream.append(\" \".join(w for w, _ in chunk))\n        use_speech = not use_speech\n        i += span\n    return stream\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **对连续相同的 HuBERT/语义单元去重（Spirit LM）：** 将连续重复片段折叠为单个单元（`<u42><u42><u42> -> <u42>`），可在语义建模时把序列长度缩短约 2×（如果需要建模精确时长与韵律，则保留原始帧级 `12.5 Hz` Mimi Token！）。\n- **保留文本回放（`30%–50%` 纯文本）：** 在语音-LLM 持续预训练期间务必混入高质量纯文本，防止文本 MMLU、代码与推理能力发生灾难性遗忘！\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 训练 2,000 步后，在小型验证集上同时评估 **S→T（ASR）**、**T→S（TTS）** 和 **S→S（Spoken QA / sStoryCloze）** 的零样本表现：交错训练应当比单纯使用非交错并行语料对快得多地打通双向语音↔文本对齐。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- 依赖训练音频上的强制词级时间戳（例如 WhisperX / CTC 强制对齐器）——对齐误差（`>200ms` 漂移）会在音节正中间引入嘈杂的切换切点！\n- **交错训练 vs Thinker-Talker：** 单主干交错（`Spirit LM`）架构最简洁统一；而当你绝不接受旗舰文本推理基准出现*任何*退化时，**Thinker-Talker**（`Qwen2.5-Omni`）是更优胜的方案！\n"
+}

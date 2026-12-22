@@ -1,0 +1,25 @@
+{
+  "source_sha": "c23b13f32d75efab",
+  "name": "逐层嵌入与卸载查找表（Per-Layer Embeddings / PLE）",
+  "summary": "用分布在各层的多个更小、按 token 索引的逐层增强嵌入表替代单一超大输入嵌入查找，并将这些表卸载在活跃加速器显存/内存之外，按层从主机内存或闪存动态流式预取，大幅降低运行时加速器内存占用。",
+  "ai_guide": {
+    "tldr": "每一层都配一本薄薄的“按词查表小抄”，而且平时全存在手机硬盘/主机内存里，算到哪一层才提前按已知词号流式搬进芯片，让 8B 大模型塞进 4B 的手机内存里跑。",
+    "pain_point": "传统大模型只在第 0 层查一次词表，后面几十层全靠昂贵的稠密矩阵死记硬背每个词的细微特征，所有参数都必须死占着宝贵的 GPU/NPU 显存。PLE 就像给流水线上每道工序配了一本专属“单词提示卡”，因为输入句子里的词编号从第 0 层开始就完全确定，系统完全可以提前一步从外存异步把本句用到的那几张卡片预取过来，让上 GB 的词表参数根本不占芯片显存。",
+    "when_to_care": "当你开发面向手机、笔记本或端侧 NPU 的小中规模多模态/语言模型（如 Gemma 3n 路线），核心瓶颈是运行时有效显存/内存（VRAM/RAM）而磁盘空间相对宽裕时，这是非常实用的架构手段。"
+  },
+  "observations": [
+    {
+      "source_label": "Gemma 3n 官方模型文档与开发者指南（Google）",
+      "metric": "effective_accelerator_memory_footprint",
+      "delta": "将 PLE 表与活跃加速器 RAM 解耦后，原始约 5B 和 8B 的多模态模型得以在移动/端侧设备上分别以 E2B 和 E4B 的有效内存占用运行",
+      "notes": "配合 MatFormer 嵌套 FFN 切片（E2B 嵌套在 E4B 中）与 Mix'n'Match 提取技术使用。"
+    },
+    {
+      "source_label": "Introducing Gemma 3n（Google Developers Blog）",
+      "metric": "edge_deployment_memory",
+      "delta": "PLE 参数单独缓存在高速本地存储/闪存中，按 token 和层动态提取，而不常驻于 GPU/TPU/NPU 内存",
+      "notes": "以恒定的单 token 稀疏查表开销提供高参数化知识容量。"
+    }
+  ],
+  "body": "## 机制\n\n标准 Transformer 仅在第 0 层读取**一次** token Embedding 表，然后强迫其稠密注意力与 FFN 权重在后续每一层都背负所有与具体 token 相关的细化信息。**逐层嵌入（Per-Layer Embeddings，PLE）**为**每一个** Transformer 层 `l` 配备一张专用且紧凑的按 token 索引的嵌入表 `E_l in R^{V x d_ple}`（通常会与当前残差流状态的学习投影相融合）：\n\n1. 针对输入 token ID `ids`（`[B, T]`），查表获取逐层增强向量 `e_l = E_l[ids]`（`[B, T, d_ple]`）。\n2. 将 `e_l` 与该层的隐藏表示 `h_l` 进行门控或组合（并通过轻量级逐层权重从 `d_ple -> d_model` 投影），作为进入或离开第 `l` 层的残差信号。\n3. **为什么它能解锁卸载（offloading）：**由于 `ids` 在**第 0 层开始之前就已经完全已知**（不同于依赖中间激活值的动态 MoE 路由或条件记忆），每一层的 `E_l[ids]` 查表操作都是 **100% 确定性的**。系统只需在第 `l-1` 层计算的同时，将当前序列/batch 实际命中的极少数几行从 CPU RAM 或高速闪存中异步流式传输进来——从而让数 GB 的 PLE 表彻底离开活跃加速器显存/SRAM。\n\n## 精简伪代码实现\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass PerLayerEmbeddingModule(nn.Module):\n    def __init__(self, num_layers: int, vocab_size: int, d_ple: int, d_model: int):\n        super().__init__()\n        # In deployment/offload mode, store tables on pinned CPU RAM or mmap flash storage\n        self.ple_tables = nn.ModuleList([\n            nn.Embedding(vocab_size, d_ple) for _ in range(num_layers)\n        ])\n        self.input_proj = nn.Linear(d_model, d_ple, bias=False)\n        self.out_projs = nn.ModuleList([\n            nn.Linear(d_ple, d_model, bias=False) for _ in range(num_layers)\n        ])\n        self.norm = nn.RMSNorm(d_ple)\n\n    def prefetch_layer(self, layer_idx: int, token_ids: torch.Tensor, device: torch.device) -> torch.Tensor:\n        # Deterministic lookup: can be executed asynchronously on a side stream before layer_idx\n        return self.ple_tables[layer_idx](token_ids.to(self.ple_tables[layer_idx].weight.device)).to(\n            device, non_blocking=True\n        )\n\n    def inject(self, layer_idx: int, h: torch.Tensor, ple_vec: torch.Tensor) -> torch.Tensor:\n        # h: [B, T, d_model], ple_vec: [B, T, d_ple]\n        gate = torch.nn.functional.gelu(self.input_proj(h))\n        fused = self.norm(gate * ple_vec)\n        return h + self.out_projs[layer_idx](fused)\n```\n\n## 超参数旋钮与安全默认值\n\n- **`d_ple`（逐层嵌入宽度）：**保持远窄于 `d_model`（例如 `d_ple = 128–256`），这样既能让磁盘上的总参数体积保持可控，又能在每个深度提供锐利的 token 专属条件信号。\n- **PLE 表的权重衰减：**遵循标准的稀疏嵌入维护规范——避免对很少命中的词表行施加较重的解耦权重衰减（使用 `0.0` WD 或频率感知更新）。\n- **预取队列深度：**在专用的 DMA/拷贝流上，让 `prefetch_layer(l + 1)` 与第 `l` 层的计算完全重叠；在移动端闪存上，可一次性批量预取整条 prompt 对应的 PLE 行。\n\n## 100 步冒烟测试\n\n- 验证 CPU 到设备异步预取时的 PLE 查表索引与真实的 `token_ids` 严格一致（以 `non_blocking=False` 为基准对比，断言按位相等，排除脏缓冲区或竞态条件）。\n- 确认将 `ple_tables` 置零会按预期改变各层输出，且 `ple_tables[l]` 上的梯度更新严格稀疏于当前 batch 中出现过的 token。\n- 记录 DMA 传输耗时与单层前向+反向计算耗时，确认预取开销能够被计算时间完全掩盖。\n\n## 权衡、失效模式与规模行为\n\n- **大 batch 吞吐瓶颈：**在大 batch 预训练期间，每一步 batch 中的 token 可能几乎覆盖整个词表，此时跨 PCIe/NVMe 搬运 `V` 行查找表会导致严重卡顿——预训练阶段应将表保留在 HBM/SparseCores（TPU）中，仅在低 batch 的端侧/推理阶段启用卸载。\n- **磁盘存储体积 vs 运行内存占用：**PLE 大幅压缩了**活跃加速器 RAM**（原始 `5B`/`8B` 权重在运行时仅占 `E2B`/`E4B` 内存），但并不会缩小磁盘上完整的 checkpoint 体积。\n- **词表耦合风险：**调整或更换分词器（tokenizer）会同时破坏全部 `L` 张逐层嵌入表，若切换分词器需要非常小心地进行嵌入迁移。\n"
+}

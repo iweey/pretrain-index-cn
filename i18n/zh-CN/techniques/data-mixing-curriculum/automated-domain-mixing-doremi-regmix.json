@@ -1,0 +1,25 @@
+{
+  "source_sha": "b383e22f664d57fe",
+  "name": "自动化数据配比优化（DoReMi 与 RegMix）",
+  "summary": "以代理规模优化替代手工拍脑袋调配各领域采样权重——要么采用极小极大 Group-DRO 超额损失动态重加权（DoReMi），要么在数百次微型 1M 参数代理实验上拟合回归代理模型（RegMix）——从而将下游性能收益迁移放大到 1000 倍大的目标模型训练中。",
+  "ai_guide": {
+    "tldr": "网页、代码、数学、书籍到底各占百分之几？别凭直觉瞎猜了：先用几百个超迷你的 1M“试吃小模型”低成本跑出配方与分数的映射表（RegMix），或者动态给学得最吃力的领域加权（DoReMi），算出黄金配比后再上大集群。",
+    "pain_point": "给大模型调数据配比就像调制顶级咖啡拼配豆——不同来源之间存在强烈的非线性化学反应：代码或维基百科放太多会挤占世界常识，放太少又拉垮逻辑推理，而直接在千亿模型上靠试错调配比一次就要烧掉几百万美元。RegMix 相当于用 512 杯极低成本的“浓缩试饮小样”喂给 LightGBM 画出完整风味地图，再直接挑出得分最高的黄金配方去量产。",
+    "when_to_care": "当你手握多个不同领域或质量档位的数据源（如清洗网页、代码、论文、书籍、多语种、合成数据），准备启动正式中大规模预训练前，强烈建议先跑一轮 RegMix 代理配比优化（记得按 Token 数而非文档数加权，且控制小语料的 epoch 上限）。"
+  },
+  "observations": [
+    {
+      "source_label": "DoReMi：优化数据配比（Xie 等，Stanford，NeurIPS 2023）",
+      "metric": "downstream_accuracy_and_speedup",
+      "delta": "仅用 2.6 倍更少的训练步数便追平 8B 基线准确率，并在平均少样本下游任务上相比均匀/默认 Pile 权重提升 +6.5%",
+      "notes": "通过相对参考模型的超额损失自动降低过噪或已饱和领域的权重；对参考模型的质量较为敏感。"
+    },
+    {
+      "source_label": "RegMix：将数据配比建模为回归问题（Liu 等，ICLR 2025）",
+      "metric": "downstream_eval_and_tuning_cost",
+      "delta": "仅消耗 DoReMi 约 10% 的代理算力便追平或超越 DoReMi 与人工精调配比；同时揭示经清洗的网页文本与下游任务之间的边际协同效应远超直觉预期",
+      "notes": "在随机 Dirichlet 采样的领域配比上拟合 LightGBM 回归模型，并在目标验证领域上评估预测的最优配比。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n决定从网页爬虫、代码、数学、书籍、维基百科、论文与问答数据中各自采样多少比例的 Token，是一个高度非线性问题：代码或维基百科占比过高会饿死广博的世界知识，占比过低又会伤害推理能力。\n- **DoReMi（2023）：** 先在初始权重 `α_0` 上训练一个小型参考模型，再用 Group DRO 训练一个代理模型——动态提高当前具有最高**超额损失（excess loss）**（`L_proxy(k) - L_ref(k)`）的领域 `k` 的权重，最后将各步领域权重取平均用于大规模正式训练。\n- **RegMix（2024/2025——更简单且更省钱！）：** 从 Dirichlet 分布中随机采样约 `512` 组配比向量 `w`，分别训练微型 `1M–10M` 参数代理模型各跑约 `1B` Token（并行跑起来极其廉价！），拟合一个将 `w -> target_validation_loss` 映射起来的 **LightGBM 回归模型**，然后在 `100K` 组候选配比上搜索该代理模型以挑出最优 `w*`！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\nimport numpy as np\n\ndef sample_dirichlet_mixtures(num_domains: int, num_runs: int = 256, alpha: float = 1.0, seed: int = 42):\n    # RegMix Stage 1: generate diverse candidate domain weight vectors on the simplex\n    rng = np.random.default_rng(seed)\n    return rng.dirichlet(np.full(num_domains, alpha), size=num_runs)\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **面向高速自动化工作流，优先用 `RegMix` 而非 `DoReMi`：** RegMix 毫无对抗极小极大的不稳定问题，可轻松在微型 1M–30M 代理实验上完全并行化，且能显式优化你选定的目标验证集（例如 Pile-CC + 数学 + 代码 + 推理 BPB）。\n- **秩相关性健全性检查：** 在把 `1M` 代理得出的配比放心用到 `7B+` 正式训练前，先在 5 组候选配比上核验 `1M` 与 `150M` 之间的 Spearman 秩相关性（`rho > 0.85`）！\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 验证数据加载器在前 1,000 步实际吐出的 Token 比例与目标权重向量 `w*` 的误差在 `±1%` 以内（一个极常见的 Bug 是按*文档数*而非 *Token 数*加权，导致极短的推文/FAQ 被大幅过采样，而长书籍与代码被严重饿死！）。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- DoReMi/RegMix 找到的静态配比依然逊于**两阶段 / 动态课程**：应当用 RegMix 确定广谱主预训练阶段的配比，再在 `mid-training-annealing-cooldown` 退火冷却阶段激进地向高信号领域倾斜。\n- **轮次上限约束（Epoch-cap constraint）：** 在 `10T` Token 的大模型训练中，绝不要放任 RegMix 给某个微型领域（如仅 `10B` Token）分配过高权重（如 `20%`），务必配合 `data-constrained-epoch-scaling` 严格限制重复轮数（`<= 4 epochs`）！\n"
+}

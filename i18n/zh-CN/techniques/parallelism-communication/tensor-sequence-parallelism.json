@@ -1,0 +1,25 @@
+{
+  "source_sha": "b82a22e67780e93e",
+  "name": "张量并行（TP）与序列并行（SP）",
+  "summary": "将层内 MLP 与 Attention 权重矩阵切分到多张 GPU 上（Megatron-LM TP），并将剩余的 LayerNorm/RMSNorm 与 dropout 激活沿序列维度分片（SP），以零额外通信开销将激活显存削减 TP×。",
+  "ai_guide": {
+    "tldr": "把单层神经网络的超大矩阵竖着切再横着切分给多张显卡一起算（TP），顺手把原本每张卡重复存着的 LayerNorm 和残差激活也按序列切开（SP），一分钱通信都不多花，显存直接省好几倍。",
+    "pain_point": "当模型单层的权重矩阵太大、单张显卡算不过来或装不下时，必须把同一层拆给多张卡合算（TP）。但老版 Megatron TP 里，只有矩阵乘切开了，中间的 RMSNorm、残差相加和 dropout 每张卡都在重复存完整一份，极其浪费显存。SP 发现了数学上的“免费午餐”：原本的 All-Reduce 本身就等价于一次 Reduce-Scatter 加一次 All-Gather，只要把这两步拆到 RMSNorm 两边，每张卡就只需存和算 1/TP 长度的序列，总通信量丝毫没涨，激活显存白白缩小 TP 倍！",
+    "when_to_care": "当你训练 7B 以上大模型且使用单机多卡高速 NVLink（如 4 卡或 8 卡 H100/A100）时，TP+SP 是最基础、几乎必开的节点内并行组合（通常保持 TP <= 8 不跨机器）。"
+  },
+  "observations": [
+    {
+      "source_label": "Megatron-LM（Shoeybi et al., NVIDIA）",
+      "metric": "扩展效率（scaling_efficiency）",
+      "delta": "在 512 张 V100 GPU 上训练 8.3B 模型，采用配对的列并行 + 行并行切分，每个 Transformer 块仅需 2 次 All-Reduce，达到 76% 的弱扩展效率",
+      "notes": "将 TP 严格保持在高带宽节点内 NVLink 域（TP <= 8）中，以避免 InfiniBand 延迟瓶颈。"
+    },
+    {
+      "source_label": "Reducing Activation Recomputation in Large Transformer Models（Korthikanti et al., NVIDIA）",
+      "metric": "激活显存与吞吐量（activation_memory_and_throughput）",
+      "delta": "用 Reduce-Scatter + All-Gather 替换 TP 的 All-Reduce，在完全相同的通信量下将非 TP 激活（归一化、残差相加、dropout）分片缩小 TP×，在 22B/175B/530B/1T 规模下配合选择性重计算将总激活显存削减高达 5×",
+      "notes": "相比原生 TP 通信开销为零，因为 1 次 All-Reduce 严格等价于 1 次 Reduce-Scatter 加 1 次 All-Gather。"
+    }
+  ],
+  "body": "## 核心机制\n\nMegatron 张量并行利用了 MLP 与 Attention 块的双矩阵结构：\n1. **第一次列并行（Column-Parallel）矩阵乘**（`W_up` / `W_gate` 或 `W_Q, W_K, W_V`）：沿列维度切分到 `TP` 张 GPU 上，每张卡独立计算一部分隐藏单元或注意力头，在进入非线性激活或 SDPA 之前**无需任何通信**。\n2. **第二次行并行（Row-Parallel）矩阵乘**（`W_down` 或 `W_O`）：沿行维度切分到 `TP` 张 GPU 上，每张卡算出一个部分和，再通过单次集合通信合并。\n\n**为什么序列并行（SP）是一项绝对免费的升级：** 在原生 TP 中，`RMSNorm`、残差相加以及 dropout 在所有 `TP` GPU 上都是完全冗余复制的——白白浪费激活 HBM。由于 `All-Reduce = Reduce-Scatter + All-Gather`，SP 只需把这次 All-Reduce 拆开放到残差边界两侧：在 `W_O`/`W_down` 之后立刻沿序列维 `S` 执行 `Reduce-Scatter` → 每张卡仅对 `S / TP` 个 token 运行 `RMSNorm` + 残差相加 → 在下一个列并行矩阵乘之前执行 `All-Gather`。通信字节数在数学上完全相同，而激活显存直接缩小了 `TP×`！\n\n## 极简洁净室伪代码\n\n```python\n# Conceptual TP + SP Transformer block flow (per rank in tp_group of size T)\n# x_sp: [B, S // T, D] (sharded along sequence dim)\nx_norm = rmsnorm(x_sp)                  # Runs on 1/T sequence length!\nx_full = all_gather_seq(x_norm)         # [B, S, D] (overlapped with GEMM chunks in async TP)\n# Column-parallel QKV -> local heads SDPA -> Row-parallel W_O (partial sum)\nattn_partial = row_parallel_o(local_sdpa(col_parallel_qkv(x_full)))\nattn_sp = reduce_scatter_seq(attn_partial)  # [B, S // T, D]\nx_sp = x_sp + attn_sp\n```\n\n## 超参数旋钮与安全默认值\n\n- **TP 并行度：** 保持 `TP <= 8`（严格限制在单个 NVLink 节点内）。仅在 NVL72 机柜级 NVLink 互联（GB200）上才考虑超过 `TP=8`。\n- **Async TP（PyTorch / TransformerEngine）：** 将 `All-Gather` / `Reduce-Scatter` 集合通信与分块 GEMM 微块重叠，可隐藏约 70–90% 的节点内 TP 延迟。\n- **SP 梯度同步细节（隐蔽 Bug！）：** 在 SP 模式下，每张 TP 卡上的 RMSNorm 权重只见过 `S / TP` 个 token，因此在优化器更新前，**必须**在 `TP` 组内对 RMSNorm 权重梯度执行一次 All-Reduce（否则各 TP 卡上的 RMSNorm 权重会发生静默分叉！）。\n\n## 100 步冒烟测试\n\n- 在第 10 步之后验证所有 `TP` rank 上的 RMSNorm 参数校验和保持**按位完全一致**（可立刻抓出遗漏 SP 归一化梯度 All-Reduce 的 bug），并确认 `grouped-query-attention` 满足 `n_kv_heads % TP == 0`。\n\n## 权衡、失效模式与规模表现\n\n- TP 通信直接落在每一层的关键路径上（每层前向+反向共 4 次集合通信）。当隐藏维度较小（`d_model < 2048`）时，GEMM 计算太短无法隐藏 NVLink 延迟，开启 TP 反而会拉低 MFU；在约 3B 参数以下应优先使用纯 FSDP。"
+}

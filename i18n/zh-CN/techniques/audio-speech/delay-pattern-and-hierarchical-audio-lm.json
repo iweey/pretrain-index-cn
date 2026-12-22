@@ -1,0 +1,25 @@
+{
+  "source_sha": "058403532968d65d",
+  "name": "多码本音频自回归（MusicGen 延迟模式与 Moshi RQ 深度 Transformer）",
+  "summary": "通过将各码本沿时间轴呈对角线错开 1 帧（MusicGen Delay Pattern），或在每帧内垂直运行一个极小的深度 Transformer 依次解码各码本（RQ-Transformer / Moshi），彻底解决 RVQ 音频 Token 的 Q 码本序列长度爆炸问题（如 8 码本 × 50Hz = 400 tokens/s）。",
+  "ai_guide": {
+    "tldr": "RVQ 音频编码器每秒吐出好几百个多层次码本 Token，全摊平会让注意力算力暴涨 64 倍；要么把多层码本像楼梯一样错开一帧并行预测（MusicGen），要么给主大模型配一个极小的“纵向小助手”在每一帧内逐层补全细节（Moshi）。",
+    "pain_point": "高音质音频通常由 4 到 8 层残差量化（RVQ）码本共同描述（第 1 层管语义主干，第 2–8 层管音色细节）。如果全摊成一维长序列，序列长 8 倍、注意力计算量暴涨 64 倍；可如果偷懒在同一时刻并行瞎猜所有层，细层看不到粗层的结果，声音就会乱成一团。Delay Pattern 把第 q 层右移 q-1 帧，像多声部轮唱一样让主模型只跑 1 倍长度；Moshi 则让 7B 主模型专管时间脉络，再挂一个 100M 的 Depth Transformer 垂直搞定帧内 8 层码本，零延迟又极其精准。",
+    "when_to_care": "只要你的音频/音乐/语音生成模型建立在多码本 RVQ Codec（如 EnCodec、Mimi）之上，这两种方案就是必选核心架构：离线音乐或 TTS 生成优先选简单高效的 Delay Pattern；追求 160ms 级超低延迟全双工实时语音对话（如 Moshi），则首选 Temporal + Depth Transformer。"
+  },
+  "observations": [
+    {
+      "source_label": "Simple and Controllable Music Generation: MusicGen (Copet et al., Meta, NeurIPS 2023)",
+      "metric": "fad_quality_vs_steps_per_second",
+      "delta": "1 步对角延迟模式（Delay Pattern）在音乐生成质量（FAD/KLD）上追平了完全展平（长 4 倍）的自回归基线，同时将序列长度维持在 1x 帧率（50 steps/s 而非 200 steps/s）！",
+      "notes": "证明朴素并行预测（在第 t 步彼此独立地预测全部 Q 个码本）会严重破坏音频连贯性，因为同一帧的精细码本强依赖于粗糙码本！"
+    },
+    {
+      "source_label": "Moshi (Défossez et al., Kyutai — Temporal + Depth Transformer)",
+      "metric": "exact_intra_frame_modeling_and_latency",
+      "delta": "在每个 80ms 帧内垂直运行一个 6 层小型 Depth Transformer 覆盖 Q=8 个码本（外加文本 Token），以相对 7B 时序主干几乎可忽略的 FLOP 开销，在约 160ms 流式延迟下捕获了精确的帧内码本依赖",
+      "notes": "融合了 Delay Pattern 的 1x 序列长度优势与精确的因果帧内分解（承袭 RQ-Transformer 脉络）。"
+    }
+  ],
+  "body": "## 核心机制\n\nRVQ 编解码器在每一帧 `t` 都会输出 `Q` 个离散 Token `(c_{t,1}, ..., c_{t,Q})`。若直接展平为长度 `Q × T` 的一维序列，`O(S^2)` 注意力计算量会暴涨 `Q^2` 倍（当 `Q = 8` 时高达 `64×`！）；而若采用朴素并行预测，又会忽略声学残差 `c_{t,2..Q}` 对语义码本 `c_{t,1}` 的严格条件依赖。\n\n以下两种干净的预训练方案可将序列长度重新压回 **`1 × T`**：\n1. **延迟模式（Delay Pattern，MusicGen）：** 将第 `q` 个码本向右错移 `q - 1` 帧（形成 `[c_{t,1}, c_{t-1,2}, c_{t-2,3}, ...]`），在每个时间步 `t` 将它们的嵌入求和为单个向量输入模型，并从 Transformer 输出并行预测全部 `Q` 个错位后的 logits——这样在预测 `c_{t,q}` 时，模型在前序步骤中就已经看到了 `c_{t,1..q-1}`！（仅引入极小的 `Q - 1` 帧延迟代价。）\n2. **分层时序 + 深度 Transformer（RQ-Transformer / Moshi）：** 庞大的**时序 Transformer（Temporal Transformer，7B）**每帧 `t` 仅前进一步（将第 `t-1` 帧的全部 `Q` 个嵌入相加作为输入），产出隐藏状态 `h_t`；随后一个极小的**深度 Transformer（Depth Transformer，约 `100M`，`L=6` 层，序列长度仅 `Q + 1`！）**在 `h_t` 的条件下**零延迟**地自回归解码 `c_{t,1} -> c_{t,2} -> ... -> c_{t,Q}`！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef apply_musicgen_delay_pattern(codes: torch.Tensor, pad_id: int) -> torch.Tensor:\n    # codes: [B, Q, T] -> delayed: [B, Q, T + Q - 1]\n    B, Q, T = codes.shape\n    delayed = torch.full((B, Q, T + Q - 1), pad_id, dtype=codes.dtype, device=codes.device)\n    for q in range(Q):\n        delayed[:, q, q : q + T] = codes[:, q, :]\n    return delayed\n```\n\n## 超参数旋钮与安全默认值\n\n- **语义 vs 声学损失加权（Moshi/MusicGen 关键细节！）：** 必须调高**语义码本 `q = 1`** 的损失权重（例如 `weight = 2.0–10.0`，而声学码本 `q = 2..8` 取 `1.0`），确保梯度更新优先保障清晰度与连贯断句，而非纠结高频嘶嘶声！\n- **Delay Pattern vs Depth Transformer 选型：** 对于离线音乐/TTS 生成（`Q <= 4–8`），选用 **Delay Pattern** 即可获得极致简洁性；对于超低延迟流式对话（`full-duplex-streaming-speech-moshi`），则应采用 **Temporal + Depth Transformer**（配合 `1–2` 帧的语义到声学延迟！）。\n\n## 100 步冒烟测试\n\n- 在启动训练前，验证调用 `apply_musicgen_delay_pattern` 后的**精确目标对齐**（`pad_id` 目标位置须用 `ignore_index = -100` 掩蔽），并核实对 `delayed` 执行逆延迟还原后能逐比特无损恢复出原始 `codes`！\n\n## 权衡、失效模式与尺度表现\n\n- 在 Depth Transformer 中，每帧的 `c_{t,1..Q}` 预测需要串行执行（`Q` 个微小步骤），但由于 Depth Transformer 的序列长度极短（`Q <= 16`）且仅作用在隐藏状态 `h_t` 上，其总 FLOPs 不足 7B 时序主干的 `5%`！"
+}

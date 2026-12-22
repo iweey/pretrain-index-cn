@@ -1,0 +1,31 @@
+{
+  "source_sha": "32379590525ab766",
+  "name": "分布匹配与多维度数据选择（DSIR、QuRating、Meta-rater）",
+  "summary": "不再依赖单一标量教育质量过滤器，而是通过目标分布重要性加权或复合多轴打分来筛选预训练子集：DSIR 在 CPU 上基于哈希 n-gram 似然比执行重采样，QuRating 跨 4 个质量维度蒸馏成对 LLM 评判，Meta-rater 则通过验证损失回归学习多信号最优权重。",
+  "ai_guide": {
+    "tldr": "挑训练数据时别只盯着“像不像教科书”这一个死分数硬截断：用多维打分（文风、专业度、事实知识、教育价值）或目标分布匹配，再加上带温度的概率抽样，既保质量又不丢多样性。",
+    "pain_point": "如果只拿“教育价值最高的前 10%”硬切网页，模型就像个只背课本的书呆子——考选择题（MMLU）分数猛涨，但日常闲聊、百科冷知识、新闻文笔全丢了，训练到后期还会撞上多样性天花板。DSIR/QuRating/Meta-rater 就像高考综合素质评价：从多个互不重叠的维度打分，再按概率软抽样（Gumbel top-k），让好文章更容易入选，但中段里的趣味和事实广度也能留下来。",
+    "when_to_care": "当你拥有充足的候选网页池、希望在大规模预训练（100B–1T+ Token）中兼顾推理深度、世界事实广度与语言风格多样性，避免单轴质量分类器带来的“教科书近视症”时，应当采用这类多维概率选择方法。"
+  },
+  "observations": [
+    {
+      "source_label": "DSIR：基于重要性重采样的语言模型数据选择（Xie 等，NeurIPS 2023）",
+      "metric": "target_matched_downstream_accuracy",
+      "delta": "使用超高速 CPU 哈希 n-gram 重要性权重 + 无放回 Gumbel top-k 重采样，追平或超越了启发式与向量嵌入选择器",
+      "notes": "在匹配干净参考分布（如维基百科/书籍/代码）时表现尤为突出。"
+    },
+    {
+      "source_label": "QuRating（Wettig 等，ICML 2024）",
+      "metric": "downstream_avg_and_perplexity",
+      "delta": "将 4 项标准（写作风格、专业知识、事实/冷知识、教育价值）上的成对 LLM 评分蒸馏为标量对数权重，相比单轴过滤同时提升了样本效率与语料多样性",
+      "notes": "在标量 QuRating 分数上采用带温度控制的 Gumbel 采样以保持语料多样性。"
+    },
+    {
+      "source_label": "Meta-rater（Zhuang 等，ACL 2025）",
+      "metric": "composite_data_selection_efficiency",
+      "delta": "通过验证损失回归学习多维 PRRC 与统计信号的最优组合权重，取代了人工挑选单一启发式阈值",
+      "notes": "证明融合互补的质量维度优于任何单一评分器。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n单轴质量过滤器（例如基于合成 LLM 打分训练的教育价值分类器）非常擅长拉高教科书风格的问答基准（`MMLU`、`ARC`），却会在不知不觉中饿死其他能力：世界事实知识/冷知识、自然对话、新闻散文、创意写作与小众代码模式。更糟的是，硬性的 top-`k` 截断会让多样性坍缩成狭窄雷同的维基/教科书腔调。\n\n分布匹配（`DSIR`）与多维度选择（`QuRating`、`Meta-rater`）通过**融合正交质量维度**并**执行概率抽样**（而非对单一标量一刀切）化解了这一困境。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n1. **DSIR（CPU 分布匹配）：** 分别拟合哈希 unigram/bigram 计数分布 `p_target`（来自干净目标池，如维基百科+书籍）与 `p_raw`（来自候选爬虫）。为每篇原始文档计算对数重要性比值 `s_i = sum_g count_i(g) * log(p_target(g) / p_raw(g))`，然后通过 Gumbel top-`k` 无放回采样抽取 `k` 篇文档。\n2. **QuRating（多轴成对蒸馏）：** 向强力教师 LLM 发起 4 个独立维度（`writing_style`、`required_expertise`、`facts_and_trivia`、`educational_value`）上的*成对*比较查询，为每个维度拟合一个 Bradley-Terry 标量评分模型，并以温度 `tau` 通过 `softmax(combined_score / tau)`（Gumbel 技巧）采样。\n3. **Meta-rater（学习信号融合）：** 汇集 `M` 个低成本文档级质量维度（例如专业度 Professionalism、可读性 Readability、推理性 Reasoning、洁净度 Cleanliness，加上已有启发式/分类器分数），在代理训练实验上评估一小批加权子集，并拟合最小化目标验证损失的回归权重 `w`——随后全局规模化应用 `s_i = w^T z_i`。\n\n```python\nimport math\nimport random\n\ndef gumbel_topk_select(scores: list[float], k: int, tau: float = 1.0, seed: int = 0) -> list[int]:\n    # Gumbel-Max trick: exact weighted sampling WITHOUT replacement from softmax(scores / tau)\n    # Higher tau -> more diversity; tau -> 0 recovers hard greedy top-k truncation\n    rng = random.Random(seed)\n    noisy = []\n    for i, s in enumerate(scores):\n        u = max(1e-12, min(1.0 - 1e-12, rng.random()))\n        g = -math.log(-math.log(u))\n        noisy.append((s / max(tau, 1e-6) + g, i))\n    noisy.sort(reverse=True)\n    return [i for _, i in noisy[:k]]\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **硬 top-`k`（`tau = 0`）早期验证占优，但随后迅速触顶：** 在单一教育/教科书轴上做硬截断，往往在 `10B–30B` Token 时显得最好看，但跑到 `100B–1T+` Token 时会损害事实广度、聊天语气与长尾泛化。在 Gumbel 采样中使用适中温度 `tau`，让优质文档*在概率上*占主导，同时不把中段散文清零。\n- **合并前必须归一化异构分数尺度：** 把原始 z-score、分类器 logit 和无界对数比值直接线性相加，会让某个重尾噪声指标霸占整个 `w^T z`。在应用 `Meta-rater` 或 `QuRating` 线性组合前，务必先做标准化（按分片截断 + z-score 或秩归一化）。\n- **重要性比值中的文档长度偏置：** 未归一化的 DSIR 会把 `log(p_t / p_r)` 在每个 Token 上累加，取决于正负号系统性地偏向超长文档或超短文档！在 Gumbel 重采样前必须按长度归一化（或在长度分桶内分别采样）。\n- **成对标注优于逐点 LLM 打分：** 蒸馏 `QuRating` 风格裁判时，教师 LLM 在成对 `A vs B` 提示（配合位置交换去偏！）中给出的相对排序一致性，远高于绝对 `1–5` 分制评分量表。\n- **目标池泄漏 / 过拟合：** 直接用下游基准题目去拟合 DSIR 会导致测试集污染与狭窄文风过拟合；务必始终以宽泛干净的参考语料（维基百科、书籍、教科书、经验证代码）作为目标分布。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 采样温度 `tau` | `0.5 - 2.0`（Gumbel top-`k`） | 高 | 控制尖锐度与多样性权衡；大型基座训练避免 `tau = 0` |\n| DSIR 哈希桶数 | `10^4 - 10^5` 哈希 n-gram（`n = 1, 2`） | 低 | 高速、容忍碰撞的 CPU 直方图匹配 |\n| QuRating 维度 | 风格、专业度、事实/冷知识、教育价值 | 中 | 为事实与风格保留非零权重，防止教科书近视症 |\n| 长度归一化 | 对数比值除以 Token 数（或按长度分层） | 高 | 防止极端文档长度倾斜 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 在收集成对教师评判（用于 QuRating）蒸馏学生评分器前，先验证**位置交换一致性**。\n- 对比 `tau = 0`、`tau = 1.0` 和 `tau = 2.0` 下选中子集的长度分布、域名分布与抽样文档；确保没有长度坍缩或单一网站刷屏。\n- 在小型 `200M–500M` 代理缩放阶梯上，跨*多个*留出领域（散文、事实、推理、代码）验证分数校准效果——切忌只看单一教育基准。\n\n## 何时不要使用（When NOT to Use）\n\n- 当原始语料非常稀缺、每个唯一 Token 本来就要重复多轮训练时（`data-constrained-epoch-scaling`）——激进下采样会白白扔掉珍贵的唯一事实，应优先改用 `softdedup-and-d4-diversification` 或温和重加权。\n- 已经过专用 AST/LaTeX 流水线过滤的代码/数学流，除非评分器专门在代码/数学特征上训练过。\n"
+}

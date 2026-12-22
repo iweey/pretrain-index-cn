@@ -1,0 +1,37 @@
+{
+  "source_sha": "b036761426328384",
+  "name": "动作条件世界模型预训练与无监督潜在动作模型（Genie / Cosmos）",
+  "summary": "通过联合训练带极窄信息瓶颈的潜在动作模型（LAM），从海量无动作标注的互联网视频中无监督反推出离散/连续帧间动作（Genie），从而预训练交互式逐帧世界模拟器，并能以极少标注平滑适配真实键盘或机器人控制（Cosmos-Predict）。",
+  "ai_guide": {
+    "tldr": "互联网上带“手柄按键/机械臂指令”标注的视频极少，Genie 的妙招是先加一个容量极小的“动作瓶颈编码器”，逼着模型从纯视频画面变化里自己总结出“左移、跳跃、转镜头”等抽象动作，再学会按动作推演下一帧世界。",
+    "pain_point": "如果潜在动作瓶颈设得太大（比如 4096 种码本），编码器就会“作弊”——直接把下一帧照片压缩后偷偷塞给预测器，导致测试时根本没法用按键控制世界。只有把瓶颈掐得极窄（如 8 个离散动作），它才被迫学出真正干净可控的动作原语。",
+    "when_to_care": "适合构建可交互游戏世界模型、物理 AI 视频模拟器或从海量无标注人类操作视频预训练具身机器人策略。"
+  },
+  "observations": [
+    {
+      "source_label": "Genie：生成式交互环境（Bruce 等，Google DeepMind，ICML 2024 最佳论文）",
+      "metric": "可控世界模拟能力",
+      "delta": "在 20 万小时无动作标签的互联网游戏视频上训练 11B 时空动力学模型，仅靠 VQ 瓶颈潜在动作模型（|A|=8 个离散动作）便学会了连贯、可控的交互式 2D 环境（零真实动作标注！）",
+      "notes": "生死攸关的架构铁律：潜在动作模型必须具备极窄的信息瓶颈（如 8 个离散 VQ 码或极低维向量）；瓶颈过宽会导致 LAM 直接泄露 t+1 帧像素拷贝而非语义动作！"
+    },
+    {
+      "source_label": "Cosmos 物理 AI 世界基础模型平台（NVIDIA）",
+      "metric": "物理 AI 与动作控制迁移",
+      "delta": "在 2,000 万小时精选物理世界视频上预训练 4B–14B 自回归与扩散世界模型，再干净后训练为相机与机器人动作条件动力学预测器",
+      "notes": "证明严谨的光流/物理语料筛选加上统一 3D 因果分词器可解锁面向自动驾驶与机器人操控的强零样本物理迁移。"
+    },
+    {
+      "source_label": "Genie 4D：语义先验引导的 4D 动态场景重建（2026）",
+      "metric": "跟踪精度 APD 与前馈复杂度",
+      "delta": "在单张消费级 GPU（RTX 5090）上融合视觉惯性高斯泼溅、冻结 DINOv3 语义先验、条件扩散精修与带 JEPA 风格下一嵌入推演的潜在动作头，同时保持 O(T) 时间复杂度",
+      "notes": "详见 long-horizon-memory-world-models。"
+    },
+    {
+      "source_label": "Genie 4 官方发布公告（Google DeepMind，2026）",
+      "metric": "原生多模态世界模拟",
+      "delta": "为实时交互世界模拟加入原生多模态音频（音乐、环境音、交互对话）与基于 Gemini 的连贯性推理能力",
+      "notes": "闭源权重官方博客公告，训练预算与内部架构未公开披露。"
+    }
+  ],
+  "body": "## 机制\n\n带动作标签的数据（遥操作机器人轨迹或记录了手柄按键的游戏录像）比无标注原始视频稀缺好几个数量级。**无监督潜在动作预训练（Genie）**让互联网级无动作视频也能用于交互式世界建模：\n1. **潜在动作模型（LAM — 仅训练期使用）：** 一个逆动力学时空 Transformer 同时看 `(frame_1..frame_t, frame_{t+1})`，把帧间变化压缩进一个**极窄量化潜在动作 `a_t`**（例如 `|A| = 8` 个 VQ 离散码或小维连续瓶颈），纯靠从 `(frame_1..frame_t, a_t)` 重建 `frame_{t+1}` 进行训练。\n2. **动力学世界模型（`p(z_{t+1} | z_{<=t}, a_{<=t})`）：** 大型因果 Transformer（Genie 1 采用 MaskGIT 离散预测，Genie 2/3 与 Cosmos-Predict 采用 `diffusion-forcing-and-causal-world-rollout` 连续推演）以反推出的潜在动作 `a_t` 为条件（通过加性嵌入或 `adaLN` 注入）预测下一帧。\n3. **零样本 / 少样本动作对齐：** 由于窄瓶颈逼出的 `a_t` 已经对应语义一致的运动原语（左移、跳跃、摇镜头、抓取），只需极少量带标注校准集即可把 `a_t` 映射到真实键盘按键或 7 自由度机械臂增量！\n\n## 极简从零实现伪代码\n\n```python\n# Conceptual Genie training loop (LAM infers bottlenecked a_t ONLY during training; discarded at inference!)\ndef latent_action_world_step(lam_encoder, dynamics_model, vae_frames):\n    # vae_frames: [B, T, ...]\n    # 1. Inverse dynamics LAM sees frame t AND frame t+1 -> strict small bottleneck a_t\n    a_t, vq_loss = lam_encoder(vae_frames)              # a_t: [B, T-1, d_action] (stop-grad or joint)\n    # 2. Causal world model predicts frame t+1 from frames <= t and inferred action a_t\n    pred_loss = dynamics_model.compute_loss(vae_frames, actions=a_t)\n    return pred_loss + vq_loss\n```\n\n## 超参数旋钮与安全默认值\n\n- **动作瓶颈尺寸（决定成败的核心旋钮！）：** 务必把 LAM 码本控制得极小（游戏/导航用 `K = 8–32` 个离散动作，机器人用 `d_a = 4–16` 维连续向量）。若设为 `K = 4096`，LAM 会作弊直接编码 `frame_{t+1}` 的压缩缩略图而非可解释动作——导致推理时世界完全不可控！\n- **动作条件随机丢弃（`p = 0.1–0.2`）：** 训练期随机丢弃动作条件（`classifier-free-guidance-and-conditioning-dropout`），使世界模型同时支持**动作 CFG**（大幅增强控制响应度！）和无动作被动视频续播。\n\n## 100 步冒烟测试\n\n- **可控性反事实检验（`ΔPSNR`）：** 固定同一初始帧 `z_0`，分别输入*不同*候选动作 `a_1` 与 `a_2` 推演 `5` 步：真正可控的世界模型必须生成肉眼明显不同且物理连贯的轨迹（跨动作 `ΔPSNR` 显著为高），同时在不同随机种子下重复*同一*动作应呈现一致的运动方向！\n\n## 权衡、失效模式与规模行为\n\n- 在存在非受控背景运动（例如镜头移动同时旁边有汽车驶过）的开放真实视频中，无监督 LAM 容易混淆**自车镜头运动**与**场景中其他智能体运动**——2025–2026 年主流管线通过显式输入估计出的 6 自由度相机位姿（来自视觉 SLAM/DUSt3R）再叠加残差潜在动作来彻底解耦！"
+}

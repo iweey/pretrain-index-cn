@@ -1,0 +1,11 @@
+{
+  "source_sha": "104abdd5646590a6",
+  "name": "MiniMax-01（2025）混合 Lightning Attention + MoE 技术栈",
+  "summary": "首个在前沿规模上验证混合线性注意力与稀疏 MoE 的实践：总参数 456B / 激活 45.9B，32 个专家、80 层网络，以每 7 层 Lightning Attention 交替 1 层 Softmax GQA 的比例排布（训练上下文 1M / 推理外推 4M）。",
+  "ai_guide": {
+    "tldr": "MiniMax-01 把大模型里近九成昂贵的传统注意力层换成了计算开销极低的线性注意力，只保留一成传统层做“精准回查”，从而在 456B 超大规模下原生跑通了百万级超长上下文。",
+    "pain_point": "传统 Transformer 每多读一个词，都要回头和前面所有词两两比对，读到几十万字时显存和算力直接爆炸；但全换成线性注意力，模型又容易变成“脸盲”，记不住精确细节。MiniMax-01 的办法就像整理海量档案：平时 7 层用“流动摘要本”（线性注意力）高速速记，每隔 8 层插 1 层“全库精确检索”（Softmax GQA）核对原文，既跑得飞快又不会漏掉关键针脚。",
+    "when_to_care": "当你计划训练或部署支持 1M–4M 超长上下文的模型、受限于 KV Cache 显存墙与 Prefill 延迟，或者想评估混合线性注意力架构（Hybrid Linear Attention）在超大规模 MoE 上是否会损失推理精度时，这份配方是重要的历史里程碑。"
+  },
+  "body": "## 技术栈概览\n\nMiniMax-01 证明了将大多数二次方复杂度的 Softmax 注意力层替换为硬件感知的线性注意力，可以在不牺牲通用推理基准表现的前提下，在前沿 MoE 规模上解锁原生百万 Token 上下文的训练与服务能力。\n\n- **架构：** 80 层 Transformer，`d_model=6144`，采用 **7:1 混合交替排布**（70 层 `lightning-attention-linear` + 10 层带 RoPE 的标准 Softmax `grouped-query-attention`，即每 8 个 Block 中包含 1 个 Softmax 层）。MoE FFN 包含 **32 个专家（top-2 路由）**，总参数 456B，每个 Token 激活 45.9B 参数。\n- **数据与训练阶段：** MiniMax-Text-01 在 **11.4T Token** 上分三个学习率阶段完成预训练（`7.2T` 恒定、`3.2T` 降档、`1.0T` 快速衰减），随后通过多阶段 `sequence-length-curriculum` 将上下文从 8K 逐步扩展至 **1M Token**（推理时可外推至 **4M Token**）。MiniMax-VL-01 则通过动态分辨率视觉编码额外加入了 **512B 视觉-语言 Token**。\n- **优化与系统：** 采用 `adamw-decoupled` 配合专门的学习率/衰减分阶段策略；在数千张 GPU 上将定制 Triton/CUDA 的 Lightning Attention 算子与**专为 Lightning Attention 设计的张量/序列并行（LASP+）**、专家并行（EP）及专家张量并行（ETP）相结合，使线性状态的通信量相对于序列长度保持恒定。（注：`arxiv:2501.08313` 发布于 2025 年 1 月 14 日，早于 DeepSeek 在 2025 年 2 月底发布的 **DeepEP**；此处 `expert-parallelism-deepep` 仅作为本仓库中最接近的专家并行分类标签——MiniMax-01 实际使用的是 EP + ETP + LASP+，而非 DeepEP 算子。）\n\n## 相比上一代的核心差异\n\n- 首个超过 400B 参数的开源权重基础模型，证明了线性注意力混合架构（`7:1` 比例）在短上下文基准上能够追平纯 Softmax 前沿模型，同时在处理 1M–4M Token 时大幅节省 KV Cache 显存与 Prefill FLOPs。\n- 表明保留周期性的 Softmax GQA 层（约占总深度的 12.5%）就足以维系纯线性注意力历史上容易丢失的精确上下文检索/复制（“大海捞针”）能力。\n- 围绕线性注意力固定大小的循环状态协同设计了分布式序列并行方案（LASP+），消除了超长序列下 Ring Attention 的 KV 传输瓶颈。\n\n## 已知未消融 / 混杂的设计选择\n\n- 7:1 的线性与 Softmax 比例以及 32 专家 top-2 配置主要在较小规模的消融实验中验证；在 456B 规模上，更稀疏的 Softmax 比例或门控 Delta 规则变体（如 `kimi-delta-attention-kda` 和 `gated-deltanet-linear-attention`）是否严格更优仍是开放问题。\n- 在 1M+ 生成长度下，后训练/RL 与 Lightning Attention 状态数值稳定性的相互作用需要后续工作加以解决，体现在 MiniMax-M1（`arxiv:2506.13585`）中。\n"
+}

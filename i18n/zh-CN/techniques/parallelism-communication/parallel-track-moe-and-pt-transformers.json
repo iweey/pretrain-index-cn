@@ -1,0 +1,25 @@
+{
+  "source_sha": "9ce2786c8bd19219",
+  "name": "并行轨道 Transformer 与 PT-MoE（Parallel-Track Transformers & PT-MoE）",
+  "summary": "用多条独立并行的轨道（每条轨道各自运行若干连续的 Transformer 与稀疏 MoE 层）取代单条逐层同步的张量并行 Transformer 栈，仅在轨道块边界周期性同步，相比标准张量并行将同步次数削减高达 16×，并将 GPU 推理服务吞吐量提升最高约 31.9%。",
+  "ai_guide": {
+    "tldr": "既然普通张量并行每算半层就要全卡停下来开一次同步会，不如干脆在模型结构里修几条“平行车道”（Parallel Tracks），让每张卡在自己车道里一口气连跑好几层，隔一段再汇合交流一次。",
+    "pain_point": "传统的 Megatron 张量并行（TP）要求每张显卡在每一层的 Attention 和 FFN 之后都做一次阻塞式 AllReduce，96 层模型前向一次就要停下来同步 192 次，互联延迟成了训练和推理的最大拖油瓶。PT-MoE 就像把单车道频频红绿灯改造成多条并行高架路：几组工程师（显卡）各自独立连续推进 K 层模块，中途完全不打扰对方，直到一个大阶段（Track Block）结束才开一次会汇总进度（同步次数直降高达 16 倍），推理首字延迟（TTFT）和吞吐量都大幅改善。",
+    "when_to_care": "当你要从零预训练一个面向超低延迟、高吞吐多卡推理（如 Apple AFM-server 级别的服务端大模型）且部署硬件并行度（如 4 卡或 8 卡）相对固定时，把架构本身设计成 Parallel-Track / PT-MoE 会同时惠及训练与推理。"
+  },
+  "observations": [
+    {
+      "source_label": "Apple Intelligence Foundation Language Models: Tech Report 2025（AFM-server PT-MoE）",
+      "metric": "TPU v5p 生产级落地（production_adoption_tpu_v5p）",
+      "delta": "在苹果 2025 年旗舰服务端基础模型中量产落地 PT-MoE，基于 8,192 颗 TPU v5p 芯片（4 个 2,048 芯片切片）配合 AXLearn Track Parallelism 与交错全局-局部注意力完成训练",
+      "notes": "将周期性轨道同步与全局-局部注意力交错搭配使用，在不引发逐层 TP all-reduce 停顿的情况下交换跨轨道上下文。"
+    },
+    {
+      "source_label": "Parallel Track Transformers: Enabling Fast GPU Inference with Reduced Synchronization（Wang, Du, Gunter et al., 2026）",
+      "metric": "同步次数、TTFT、TPOT 与吞吐量（sync_ops_ttft_tpot_and_throughput）",
+      "delta": "相比标准 TP 同步操作减少高达 16×；TTFT 降低 15–30%，TPOT 降低 2–12%，推理服务吞吐量提升最高约 31.9%，且精度几乎无损",
+      "notes": "已直接集成至 vLLM 与 TensorRT-LLM；在 prefill 和 decode 阶段均消除了逐层 all-reduce 屏障。"
+    }
+  ],
+  "body": "## 核心机制\n\n在标准的 Megatron 风格张量并行（`tensor-sequence-parallelism`）中，每个解码器层都要在 TP 组内执行**两次阻塞式 `AllReduce` 屏障**（一次在注意力 `W_o` 之后，一次在 FFN/MoE `W_down` 之后）。在 64–96 层的模型中，单次前向传播就会产生 128–192 次串行集合通信屏障。\n\n**并行轨道（Parallel Track，PT）Transformer 与 PT-MoE** 直接重构了模型架构本身，使其天然契合多设备并行：\n\n1. **独立并行轨道：** 将网络宽度划分为 `T` 条并行“轨道”（通常与 `T` 台设备或 TP 子组一一对应）。每条轨道在连续 `K` 层（称为一个**轨道块 / track block**）内维护各自独立自洽的 Transformer/MoE 残差流。\n2. **块内零同步：** 在这 `K` 层内部，每条轨道纯粹在本地分片上计算注意力与稀疏 MoE，**跨轨道通信为零**。\n3. **周期性边界同步：** 仅在每个 `K` 层轨道块的末尾，`T` 条轨道才进行一次同步与信息交换（通过跨轨道归约/投影或交错全局注意力同步），相比标准逐层 TP 将同步操作次数锐减高达 **16×**。\n4. **交错全局-局部注意力：** 在轨道内部的局部注意力与周期性全局同步之间交替排布，既保全了全模型的表征一致性与长上下文检索能力，又无需支付逐层通信延迟。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.distributed as dist\n\nclass ParallelTrackBlock(nn.Module):\n    \"\"\"Conceptual K-layer parallel track block with 1 sync boundary instead of 2*K.\"\"\"\n    def __init__(self, track_layers: nn.ModuleList, sync_proj: nn.Module, tp_group=None):\n        super().__init__()\n        self.layers = track_layers  # K local Transformer / MoE layers on this track\n        self.sync_proj = sync_proj  # Lightweight mixing/residual merge across tracks\n        self.tp_group = tp_group\n\n    def forward(self, x_track: torch.Tensor) -> torch.Tensor:\n        # Step 1: K layers execute purely locally on this device with ZERO collectives\n        h = x_track\n        for layer in self.layers:\n            h = layer(h)\n\n        # Step 2: Single periodic cross-track synchronization at block boundary\n        if self.tp_group is not None and dist.get_world_size(self.tp_group) > 1:\n            h_sync = h.clone()\n            dist.all_reduce(h_sync, op=dist.ReduceOp.AVG, group=self.tp_group)\n        else:\n            h_sync = h\n\n        # Residual fusion keeps each track's specialization while sharing global context\n        return h + self.sync_proj(h_sync)\n```\n\n## 超参数旋钮与安全默认值\n\n- **轨道数（`T`）与硬件并行度：** 让 `T` 匹配目标推理/训练的 TP 域（例如 `T = 2, 4, 8`，对应单机 GPU 数或 TPU 切片宽度），以避免出现负载不均的掉队者。\n- **每次同步间隔层数（`K`）：** 增大 `K` 可大致线性减少集合通信次数（`2*K` → `1`），而减小 `K` 则增强跨轨道混合。在定下 `K` 之前应先在 1B–3B 代理模型上做 IsoFLOP 困惑度扫描（生产报告中 Apple AFM-server 并未公开精确的 `T, K`）。\n- **轨道特化 / MoE 均衡：** 分别监控每条轨道的激活范数与梯度范数；对称的随机初始化即可自然打破各轨道间的对称性，无需额外的轨道多样性辅助惩罚。\n- **推理服务栈：** 可干净地集成进 vLLM 与 TensorRT-LLM，显著减少 NCCL 核函数启动次数并降低 TPOT 抖动。\n\n## 100 步冒烟测试\n\n- 对比单设备显式循环执行 `T` 个轨道模块与 `T` 设备分布式运行（在轨道块边界调用 `all_reduce(..., AVG)`），确认二者数值严格等价（FP32 下 `max_diff < 1e-4`）。\n- 抓取 CUDA/TPU 时间线追踪：验证在 `K` 个本地层内部**不存在**任何块内集合通信，每个轨道块仅出现单次同步事件。\n- 在第 1–100 步检查各轨道之间的余弦相似度：各轨道应从初始化起平滑分化，既不坍缩为完全相同的输出，也不出现单条轨道范数饱和。\n\n## 权衡、失效模式与规模表现\n\n- **必须从零协同训练：** 无法在不经过大量重训的前提下，将现有的标准单轨道 Llama/Qwen checkpoint 事后转换为 PT-MoE。\n- **固定的部署分片偏好：** 仅当推理服务的 TP 并行度等于或整除 `T` 时效率最高；不匹配的部署并行度会重新引入同步或显存不均。\n- **规模与披露缺口：** 尽管 `arXiv:2602.07306` 给出了明确的推理服务加速数据（TTFT 降 15–30%、TPOT 降 2–12%、吞吐最高升 ~31.9%、同步次数减至 1/16），但苹果 AFM-server 的确切轨道数、专家数与 token 预算至今仍未披露。"
+}

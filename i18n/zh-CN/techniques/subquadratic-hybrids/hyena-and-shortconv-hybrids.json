@@ -1,0 +1,31 @@
+{
+  "source_sha": "b0c2078b9eab294d",
+  "name": "门控卷积与 ShortConv 混合架构（Hyena、StripedHyena 与 LFM2）",
+  "summary": "用乘法门控深度可分离因果卷积替代大部分二次复杂度注意力层——从基于 FFT 的隐式长卷积（Hyena / StripedHyena），演进到 Liquid AI 的 LFM2 家族（350M–8.3B）中与 GQA 交替排布、面向端侧高度优化的双门控短卷积（ShortConv / LIV conv）。",
+  "ai_guide": {
+    "tldr": "把大部分只负责看邻近几个词的注意力层，直接换成极轻量的双门控短卷积（解码时只需缓存最近 2 个词！），再穿插少量 GQA 注意力，让模型在 CPU 和手机等端侧设备上跑得飞快。",
+    "pain_point": "研究发现，大模型里其实有大半层根本没在做全篇远距离联想，只是在看相邻几个词的搭配；但普通 Transformer 却逼着每一层都维护庞大的 KV 缓存、甚至连线性注意力的 D×D 状态矩阵在手机/CPU 上也有不小开销。LFM2 的 ShortConv 就像把大部分工位换成了“只需记住前两个字的高速流水线工人”，只留少数 GQA 负责跨全局查资料，端侧推理速度直接翻倍。",
+    "when_to_care": "当你面向手机、笔记本 CPU 或低功耗边缘设备部署 350M–8B 级高吞吐大模型，或者做长序列基因组/音频建模时，ShortConv + GQA（如 LFM2）或 StripedHyena 混合架构具有极高的工程性价比。"
+  },
+  "observations": [
+    {
+      "source_label": "Hyena Hierarchy：迈向更大规模的卷积语言模型（Poli 等，ICML 2023）",
+      "metric": "long_context_speedup_and_lm_quality",
+      "delta": "利用亚二次复杂度 O(N log N) 的隐式长门控卷积持平了 GPT 风格 Transformer 的困惑度，在长序列上带来巨大加速（随后被用于 StripedHyena 及 Evo 等基因组模型）",
+      "notes": ""
+    },
+    {
+      "source_label": "Together AI StripedHyena 代码库",
+      "metric": "hybrid_long_context_deployment",
+      "delta": "将门控长卷积与旋转位置注意力层交替排布，弥合了纯卷积模型的联想回忆短板，同时大幅削减 KV Cache 显存占用",
+      "notes": ""
+    },
+    {
+      "source_label": "LFM2 技术报告（Liquid AI，2025）",
+      "metric": "edge_cpu_prefill_and_decode_speedup",
+      "delta": "将双门控 ShortConv 模块（深度可分离因果卷积，完全无需 FFT！）与 GQA 层交替排布，在 CPU 与端侧设备上实现了比纯 Transformer 快高达 2 倍的 Prefill 与 Decode 速度，同时质量持平或更优",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n在端侧设备、CPU 或长上下文提示词的推理过程中，即便是线性注意力的 `D × D` 矩阵状态更新也会带来可观开销——而标准全自注意力更是主导了 KV Cache 与二次复杂度的 Prefill FLOPs。然而，对已训练 Transformer 的剖析一再表明：**很大比例的网络层实际上只执行局部 n-gram / 短窗口混合**。\n\n**门控卷积混合架构（Gated Convolution Hybrids）**将这些局部混合层替换为**乘法门控因果深度可分离卷积**——既可以是*长程*隐式 FFT 卷积（`Hyena` / `StripedHyena`），也可以是*极小*且硬件友好的核尺寸 3/4 双门控短卷积（**LFM2** 中的 `ShortConv`）——而将全局联想回忆留给精简的少数 GQA 注意力层。\n\n## 机制与洁净室架构\n\n- **Hyena / StripedHyena（长门控卷积）：** 将输入 `x` 投影为 `(v, x_1, ..., x_N)`（通常阶数 `N = 2`，类比 `q, k, v`），施加一个短深度可分离 `conv1d`，再将逐元素乘法门控与由小型坐标 MLP + 指数衰减窗参数化的**长因果卷积** `h_n` 交替叠加（通过 FFT 或 FlashFFTConv 以 `O(L log L)` 执行）。StripedHyena 将这些门控卷积块与旋转位置 GQA 注意力层交替排布。\n- **LFM2 双门控 ShortConv（端侧最优）：** 彻底抛弃 FFT 与隐式 MLP！将输入投影为 `x -> [B, C, x_proj] = W_in x`，先做一次门控（`B * x_proj`），再经过一个极小的**因果深度可分离 `conv1d`**（`kernel_size = 3`），做第二次门控（`C * conv_out`），最后经 `W_out` 投影输出：\n  `y = W_out( C * DepthwiseCausalConv1d(B * x_proj) )`\n  在解码阶段，每一层 `ShortConv` **仅需维护一个长度为 `kernel_size - 1` 的环形缓冲区**（例如仅 2 个 token！）——缓存开销几乎为零，完全是纯粹的 SIMD/SRAM 计算！\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass DoubleGatedShortConv(nn.Module):\n    \"\"\"LFM2-style double-gated causal depthwise ShortConv (zero FFT, O(1) ring-buffer cache).\"\"\"\n    def __init__(self, d_model: int, kernel_size: int = 3):\n        super().__init__()\n        self.kernel_size = kernel_size\n        self.in_proj = nn.Linear(d_model, 3 * d_model, bias=False)\n        self.conv = nn.Conv1d(\n            d_model,\n            d_model,\n            kernel_size=kernel_size,\n            groups=d_model,\n            padding=kernel_size - 1,  # Causal left-pad; slice off trailing kernel_size-1!\n            bias=False,\n        )\n        self.out_proj = nn.Linear(d_model, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        # x: [B, T, D]\n        B, T, D = x.shape\n        gate_b, gate_c, x_proj = self.in_proj(x).chunk(3, dim=-1)\n        bx = (gate_b * x_proj).transpose(1, 2)               # [B, D, T]\n        # Strictly causal slice: retain first T steps after left-padding\n        conv_out = self.conv(bx)[:, :, :T].transpose(1, 2)   # [B, T, D]\n        return self.out_proj(gate_c * conv_out)\n```\n\n## 工程踩坑与论文/代码差异\n\n- **FFT 精度与循环卷绕 Bug（Hyena）：** 标准 `torch.fft.rfft` 必须使用 **FP32**（BF16/FP16 的 cuFFT 在 `L >= 4K` 时会失败或发生灾难性精度损失），并且在频谱相乘前必须**零填充到 `2 * L` 长度**。忘记 `2 * L` 填充会引发循环卷绕，导致**序列末尾的信息逆因果泄漏到第 0 个 token！**\n- **`Conv1d` 中的因果切片 Bug：** `nn.Conv1d(..., padding=k-1)` 会在*左右两侧*对称填充！你必须切片 `[:, :, :T]`（绝不能切 `[:, :, k-1:]`！）才能让时刻 `t` 的输出只看到 `[t - (k-1), ..., t]`。务必通过扰动 token `t + 1` 做双重核验。\n- **文档拼接（Document Packing）边界串扰：** 与 Mamba/GDN 中的短卷积一样，`ShortConv` 或长 `Hyena` 卷积会跨拼接文档边界产生信息模糊，除非你在定制打包卷积核函数中传入文档重置掩码（`cu_seqlens` 或在文档间将填充 token 清零）。\n- **层级配比调优（ShortConv vs GQA）：** 纯 `ShortConv` 的感受野无法超出 `kernel_size * num_layers` 个 token。LFM2 采用硬件在环架构搜索，得出了约 10 层 ShortConv : 6 层 GQA 的配比（例如在深度方向策略性地布置 GQA，绝不让高层缺乏全局注意力！）。\n- **深度可分离卷积核的权重衰减：** 视稳定性而定，可以对极小的深度可分离滤波器权重免除权重衰减（或保持较小 WD）；相比 `in_proj/out_proj`，标准 `conv1d` 权重的参数量微乎其微。\n\n## 关键超参数\n\n| 超参数 | 典型值 | 范围 | 说明 |\n| --- | --- | --- | --- |\n| `kernel_size`（`ShortConv`） | `3` | `3` 至 `7` | 每层的环形缓冲缓存仅需 `k - 1` 个 token！ |\n| 混合比例（LFM2 级别） | `~60-70%` Conv : `30-40%` GQA | `1:1` 至 `3:1` | 权衡端侧加速比与长上下文回忆能力 |\n| FFT 填充（Hyena） | `2 * L`（FP32） | 强制要求 | 防止循环因果泄漏 |\n| 打包隔离 | 在 `<EOS>` 处重置卷积状态 | 必需 | 阻断跨文档的 n-gram 信息串扰 |\n\n## 100 步冒烟测试\n\n1. **严格因果性测试：** 扰动输入中的 token `t + 1`，断言 `out[:, t]` 逐比特完全不变（可瞬间揪出 `padding` 切片错误与 FFT 卷绕泄漏！）。\n2. **解码环形缓冲一致性测试：** 对比并行前向 `forward(x[:, :T])` 与逐 token 环形缓冲解码；最大误差必须保持 `< 1e-4`。\n3. **真实设备吞吐基准测试：** 在你的*实际目标硬件*上对比 Prefill + Decode 延迟与纯 GQA 基线（CPU/端侧设备从 ShortConv 获得的收益比 H100 上还要剧烈得多！）。\n\n## 何时不要使用\n\n- 在 H100/B200 集群上追求每 FLOP 极致 1M 上下文大海捞针回忆的前沿大模型训练：`kimi-delta-attention-kda` 或 `deepseek-sparse-attention-dsa` 每层能榨取出高得多的状态表达容量。\n- `L <= 4K` 的短序列纯 Hyena FFT 模型（FFT 的核函数启动与精度转换开销不敌 FlashAttention 或 `ShortConv`）。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "d2306edae9d55915",
+  "name": "统一自回归 + 扩散预训练与混合 Transformer 架构（Transfusion / BAGEL）",
+  "summary": "在交错的文本与连续视觉潜变量上预训练单一统一 Transformer——将文本上的因果下一词元交叉熵与图像内部的双向流匹配/扩散损失相结合——并解耦模态专属的 FFN/QKV 权重（Mixture-of-Transformers），在无离散 VQ 损失的情况下彻底消除模态竞争。",
+  "ai_guide": {
+    "tldr": "让同一个大模型对文字用“逐字接龙”（自回归）、对图片用“整幅去噪”（扩散），同时给文字和图片分配各自的专属专家参数但共享全局注意力，实现原生图文理解、生成与自由编辑。",
+    "pain_point": "强行把图片离散成文字一样的词元（如 Chameleon）既丢画质又容易引发图文范数打架；而把理解和生成彻底拆开（如 Janus）又做不好精准的图生图编辑。Transfusion 与 BAGEL 就像让同一支交响乐团在共享同一份乐谱（全局自注意力）的前提下，让弦乐组专攻文字逻辑、管乐组专攻连续图像去噪——各自用最擅长的物理方式工作，既不互相干扰又能无缝配合。",
+    "when_to_care": "当你要打造下一代原生统一多模态大模型，要求同时具备顶尖文本推理、高质量图像/视频生成以及自由指令图像编辑、3D 操作等涌现能力，并且算力处于 7B–70B+ 规模时，这是目前最具潜力的主流范式。"
+  },
+  "observations": [
+    {
+      "source_label": "Transfusion: Predict the Next Token and Diffuse Images (Zhou et al., Meta, ICLR 2025)",
+      "metric": "fid_and_text_scaling_vs_chameleon",
+      "delta": "在匹配 Chameleon 文本困惑度的同时，以不到 1/3 的算力实现了大幅领先的 FID 图像生成质量（相比离散 VQ 早期融合获得 2x-3x 扩展倍率）；图像内部的双向注意力至关重要",
+      "notes": "模态专属的轻量级 U-Net 块化/反块化（patchify/unpatchify）层进一步提升了高压缩率下的视觉保真度。"
+    },
+    {
+      "source_label": "BAGEL: Emerging Properties in Unified Multimodal Pretraining (Deng et al., ByteDance Seed)",
+      "metric": "unified_understanding_and_generation",
+      "delta": "采用 Mixture-of-Transformers（共享跨模态自注意力，同时为理解与生成配备独立的模态专属 FFN/QKV 专家）消除了模态干扰，并解锁了自由形式图像编辑、3D 操纵与世界导航等涌现能力",
+      "notes": "核心架构经验：在共享完整全局自注意力的前提下，为理解（ViT/SigLIP 连续特征）和生成（VAE 潜变量 + Rectified Flow）分配专用专家！"
+    }
+  ],
+  "body": "## 核心机制\n\n离散早期融合（`early-fusion-native-multimodal-chameleon`）同时饱受 VQ 量化损失和跨模态范数竞争的困扰。**Transfusion + Mixture-of-Transformers（MoT / BAGEL）** 干净地同时解决了这两个问题：\n1. **单序列内的混合目标：** 离散文本 Token 使用标准的因果下一词元交叉熵（`L_LM`）；由 `<BOI> ... <EOI>` 包裹的连续 VAE 图像块使用 `rectified-flow-and-logit-normal-sampling` / 扩散损失（`L_diff`），总损失为 `L_total = L_LM + lambda * L_diff`。\n2. **混合注意力掩码：** 文本因果地关注所有先前的文本以及干净/加噪图像，而**同一张图像内部的 Token 彼此之间进行双向关注**（至关重要——在图像内部使用因果掩码会摧毁扩散 FID！）。\n3. **Mixture-of-Transformers（MoT，Liang 等 / BAGEL）：** 在所有 Token 之间保留**一个共享的自注意力交互**，使文本与视觉深度融合，同时将文本 Token 和视觉生成 Token 路由至**各自独立的模态专属 QKV、FFN 和 RMSNorm 权重**——在每 Token 零额外激活 FLOPs 的代价下彻底消除模态干扰！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef build_transfusion_mask(is_image_span_id: torch.Tensor) -> torch.Tensor:\n    # is_image_span_id: [S] where 0 = text token, k > 0 = token belongs to image k\n    S = is_image_span_id.numel()\n    idx = torch.arange(S, device=is_image_span_id.device)\n    causal = idx[:, None] >= idx[None, :]\n    same_image = (is_image_span_id[:, None] > 0) & (is_image_span_id[:, None] == is_image_span_id[None, :])\n    return causal | same_image  # Causal globally, bidirectional inside every image block!\n```\n\n## 超参数旋钮与安全默认值\n\n- **损失平衡权重 `lambda`：** Transfusion 中取 `lambda = 5.0`（`MSE` 噪声/速度损失的原始数值量级小于文本交叉熵 nats——务必校验梯度范数比 `||g_diff|| / ||g_lm||` 保持平衡！）。\n- **双视觉编码器（BAGEL 配方）：** 对*理解*输入馈送 **SigLIP/ViT 语义 Token**，对*生成*目标馈送 **VAE 连续潜变量**，使两项任务互不妥协各自的表征空间！\n\n## 100 步冒烟测试\n\n- 验证 `build_transfusion_mask` 严格仅在 `<BOI>...<EOI>` 内部允许双向注意力，且绝不将未来的文本 Token 反向泄漏给更早的文本；同时检查 `||grad_text_expert||` 与 `||grad_vision_expert||` 保持在约 `~3×` 范围内。\n\n## 权衡、失效模式与规模行为\n\n- MoT 会使 HBM 中的非嵌入参数量翻倍（2× FFN/QKV 专家），但保持每个 Token 的激活 FLOPs 完全不变——在 `7B–70B+` 规模下这是一笔压倒性划算的权衡！\n- 使用 `torch.nn.attention.flex_attention` 可以以 FlashAttention 的速度编译自定义的混合因果 + 图像内双向掩码，避免回退到低效的稠密 `O(S^2)` 浮点掩码。"
+}

@@ -1,0 +1,43 @@
+{
+  "source_sha": "a9f7c63baad5776d",
+  "name": "经典图像自监督学习基石（SimCLR、MoCo v1-v3、BYOL & SwAV）",
+  "summary": "通过 InfoNCE 对比学习（SimCLR、MoCo v1-v3）、带非对称预测器的无负样本 EMA 目标回归（BYOL），或在线 Sinkhorn-Knopp 聚类分配交换（SwAV），从经数据增强的正样本视图中学习无标签视觉表征。",
+  "ai_guide": {
+    "tldr": "不用人工贴标签，而是把同一张图片裁剪、变色出两个版本让模型认出它们“本是同根生”，同时用负样本推开、慢速动量老师或均衡聚类防止模型“摆烂”把所有图都输出成同一个数。",
+    "pain_point": "传统图像训练依赖人工标好 1000 类标签，费钱又窄。可如果直接让模型“同一张图的两个视角输出一样”，模型会钻空子——把天下所有图片都映射成全零向量，误差瞬间为 0（表征塌缩）。这四大经典流派各自亮出防摆烂绝招：SimCLR/MoCo 拉来大批不同图片当反例推开；BYOL 请一位更新很慢的“动量老师”配额外预测头打破对称；SwAV 则强迫大家均匀分到不同“兴趣小组”里。",
+    "when_to_care": "学习视觉自监督预训练的核心原理，或在缺乏图文对、需要无标注领域图像预训练（如医疗/遥感/工业质检）且需理解对比学习、EMA 教师、Multi-Crop 和 ViT 冻结 Patch 投影等底层稳定技巧时。"
+  },
+  "observations": [
+    {
+      "source_label": "MoCo（He 等，CVPR 2020）",
+      "metric": "imagenet_linear_eval_and_detection_transfer",
+      "delta": "通过动量更新队列编码器将负样本字典大小与小批次大小解耦，取得了强劲的 ImageNet 线性探测准确率，并在多项 COCO/VOC 目标检测与分割任务上超越有监督预训练",
+      "notes": "后续演进为 MoCo v2（MLP 投影头 + 更强数据增强）与 MoCo v3（面向 ViT 的无队列批内 InfoNCE，冻结随机 Patch 投影层以消除梯度尖峰）。"
+    },
+    {
+      "source_label": "SimCLR（Chen 等，ICML 2020）",
+      "metric": "imagenet_top1_linear_probe",
+      "delta": "证明非线性 MLP 投影头、强色彩抖动 + 随机裁剪缩放组合以及大批量（4096–8192）大幅抬升了 ResNet-50 线性评估表现，4 倍宽度模型追平有监督 ResNet-50 的 Top-1 准确率",
+      "notes": "预训练结束后丢弃投影头输出；下游迁移使用 MLP 头之前的主干表征。"
+    },
+    {
+      "source_label": "BYOL（Grill 等，NeurIPS 2020）",
+      "metric": "imagenet_top1_linear_probe",
+      "delta": "通过将在线预测器输出回归到停止梯度的 EMA 目标投影，彻底消除了显式负样本对与大队列开销，超越 SimCLR 且对较小批量和较弱色彩抖动增强表现出更强鲁棒性",
+      "notes": "早期研究曾争论 BatchNorm 是否提供了隐式负样本；随后基于 GroupNorm + 权重标准化的消融证实，只要归一化得当，stop-gradient + 预测器非对称性本身即足够防塌缩。"
+    },
+    {
+      "source_label": "SwAV（Caron 等，NeurIPS 2020）",
+      "metric": "imagenet_top1_linear_probe",
+      "delta": "用在线 Sinkhorn-Knopp 等分聚类替代成对特征比较，并引入 Multi-Crop（2 个全局视图 + 多个小局部视图），在降低每个语义视图计算量的同时提升了线性与半监督迁移性能",
+      "notes": "Multi-Crop 成为 DINO、DINOv2 及此后几乎所有判别式视觉 SSL 流水线的标配。"
+    },
+    {
+      "source_label": "MoCo v3（Chen 等，ICCV 2021）",
+      "metric": "vit_training_stability_and_linear_eval",
+      "delta": "朴素自监督 ViT 训练会出现 k-NN/线性准确率的骤然暴跌，根源在于第一层 Patch 投影层的梯度尖峰；冻结随机初始化的 Patch 嵌入层彻底消除了该不稳定性并恢复了强劲的 ViT SSL 准确率",
+      "notes": "这是在无标签对比/自蒸馏损失下预训练 ViT 的一项奠基性稳定性发现。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在无标签视觉基础模型扩展到网络规模图文对或稠密自蒸馏之前，视觉预训练高度依赖有监督的 ImageNet-1K 分类。有监督标签仅覆盖狭窄的语义本体（1,000 个粗粒度类别），丢弃了无标注图像中丰富的空间、纹理与组合结构。\n\n经典自监督学习（SSL）通过**实例判别（instance discrimination）**与**多视图一致性（multi-view consistency）**解决这一问题：对同一张图像构造两个不同增强裁剪的视图，训练主干网络使它们的投影嵌入达成一致，同时防止出现平凡的**塌缩解（collapse solution）**（将每张图像都映射为同一个常向量）。四大经典流派的核心差异在于如何防止塌缩：\n- **SimCLR / MoCo v3：** 通过带温度缩放的 InfoNCE 利用大批量批内负样本排斥（需要跨 Rank 全局 All-Gather）。\n- **MoCo v1/v2：** 利用由慢速 EMA 动量编码器产出的历史键 FIFO 队列排斥（将负样本数量与批次大小解耦）。\n- **BYOL：** 完全不需要负样本；利用额外的在线**预测器 MLP** 加停止梯度 EMA 目标网络打破对称性。\n- **SwAV：** 通过 **Sinkhorn-Knopp** 最优传输执行在线原型聚类，在批次上强制均衡的聚类分配，并配合 **multi-crop** 视图。\n\n## 机制与净室架构\n\n四大流派共享相同的宏观流水线：施加随机数据增强 `(x_1, x_2)`，通过 `backbone -> projector`（在 BYOL 中再加可选 `predictor`）编码，计算视图不变性损失，并在下游评测或微调前**丢弃 projector/predictor**。\n\n```python\nimport copy\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\ndef infonce_loss(q: torch.Tensor, k: torch.Tensor, temp: float = 0.2) -> torch.Tensor:\n    \"\"\"Symmetric in-batch InfoNCE (SimCLR / MoCo v3 style, single-rank view).\"\"\"\n    q = F.normalize(q.float(), dim=-1)\n    k = F.normalize(k.float(), dim=-1)\n    logits = (q @ k.T) / temp\n    labels = torch.arange(q.size(0), device=q.device)\n    return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))\n\nclass BYOLWrapper(nn.Module):\n    def __init__(self, encoder: nn.Module, proj_dim: int = 256, hid_dim: int = 4096):\n        super().__init__()\n        self.online = encoder  # backbone + MLP projector\n        self.predictor = nn.Sequential(\n            nn.Linear(proj_dim, hid_dim, bias=False),\n            nn.BatchNorm1d(hid_dim),\n            nn.GELU(),\n            nn.Linear(hid_dim, proj_dim),\n        )\n        self.target = copy.deepcopy(encoder)\n        for p in self.target.parameters():\n            p.requires_grad_(False)\n\n    @torch.no_grad()\n    def update_target(self, momentum: float = 0.996):\n        for p_o, p_t in zip(self.online.parameters(), self.target.parameters()):\n            p_t.data.mul_(momentum).add_(p_o.data, alpha=1.0 - momentum)\n\n    def forward(self, v1: torch.Tensor, v2: torch.Tensor) -> torch.Tensor:\n        p1, p2 = self.predictor(self.online(v1)), self.predictor(self.online(v2))\n        with torch.no_grad():\n            t1, t2 = self.target(v1), self.target(v2)\n        def reg(p, t):\n            p, t = F.normalize(p.float(), dim=-1), F.normalize(t.float(), dim=-1)\n            return 2.0 - 2.0 * (p * t).sum(dim=-1).mean()\n        return 0.5 * (reg(p1, t2) + reg(p2, t1))\n\n@torch.no_grad()\ndef sinkhorn_knopp(scores: torch.Tensor, eps: float = 0.05, iters: int = 3) -> torch.Tensor:\n    \"\"\"SwAV balanced soft-assignment solver over [B, K] prototype logits.\"\"\"\n    scaled = scores.float() / eps\n    Q = torch.exp(scaled - scaled.max()).T  # [K, B], max-shifted for overflow safety\n    Q /= torch.sum(Q)\n    K, B = Q.shape\n    for _ in range(iters):\n        Q /= torch.sum(Q, dim=1, keepdim=True).clamp_min(1e-12)\n        Q /= K\n        Q /= torch.sum(Q, dim=0, keepdim=True).clamp_min(1e-12)\n        Q /= B\n    return (Q * B).T\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **BatchNorm 捷径泄露（MoCo / BYOL）：** 标准的单 GPU BatchNorm 会在相关的正样本/局部样本上计算统计量；在 MoCo 中，除非跨 GPU 使用 **ShufflingBN**（或切换至 SyncBN / LayerNorm），否则编码器会靠匹配批次统计量来作弊。\n- **随机 Patch 投影冻结（MoCo v3）：** 在 ViT 中，自监督训练会在线性 patch-embed 层触发突发梯度尖峰，永久拉低准确率。冻结随机初始化的 Patch 嵌入（`patch_embed.proj.weight.requires_grad_(False)`）能以可忽略的容量代价彻底稳定训练。\n- **数据增强捷径塌缩：** 较弱的色彩抖动会让网络仅凭 RGB 颜色直方图就能匹配两个裁剪视图。强色彩抖动 + 随机灰度化 + 曝光反转（solarization，非对称地施加在两个视图上）是学出语义表征的必选项。\n- **误留投影头的 Bug：** 使用**投影头输出**而非主干特征进行评测或微调会让下游准确率暴跌，因为投影头为了满足不变性损失会刻意剥离姿态、颜色和定位细节。\n- **温度与动量耦合：** 在 InfoNCE 中，`tau` 充当隐式难负样本挖掘旋钮（余弦归一化特征取 `tau = 0.07–0.2`；MoCo v3 取 `tau = 0.2` 并配合 `2*tau` 损失缩放）。在 BYOL 中，目标 EMA 设太低（`< 0.99`）有塌缩风险；早期设太高（`> 0.999`）会停滞收敛——应采用余弦爬坡 `0.996 -> 1.0`。\n- **精度暗坑：** InfoNCE 矩阵乘法、Sinkhorn-Knopp 的 `exp(scores / eps)` 以及 L2 归一化务必全部在 **FP32** 中计算；BF16/FP16 上溢或下溢会破坏等分聚类和温度梯度。\n\n## 旋钮与超参数\n\n| 旋钮 | 安全默认值 | 效果 / 适用区间说明 |\n|---|---|---|\n| 全局批次大小 | `4096`（SimCLR/MoCo v3）/ `1024–4096`（BYOL/SwAV） | 没有 MoCo 队列时，InfoNCE 在低于 `512` 后急剧退化 |\n| InfoNCE 温度 `tau` | `0.1`（SimCLR）/ `0.2`（MoCo v2/v3） | 更低的 `tau` 更聚焦最近负样本；`< 0.05` 有梯度尖峰风险 |\n| EMA 动量 `m` | 余弦 `0.996 -> 1.0`（BYOL）/ `0.99 -> 1.0`（MoCo v3） | 必须足够高，使目标相对预测器缓慢变化 |\n| 投影器 / 预测器 MLP | 2–3 层（`2048–4096` 隐藏维 -> `256` 输出） | 在隐藏层加入 BN（SimCLR/BYOL）可大幅提升线性探测表现 |\n| Multi-crop 视图（SwAV） | `2` 全局（`224px`）+ `6` 局部（`96px`） | 局部裁剪绝不作为目标分配，仅作为被预测输入 |\n| Sinkhorn `eps` / `iters` | `eps = 0.05`，`iters = 3` | 更小的 `eps` 使分配趋向硬聚类；注意防范 `NaN` |\n| ViT Patch 嵌入学习率 | 冻结随机初始化（MoCo v3） | 消除前 100 个 Epoch 内的突发 Loss/准确率崩溃 |\n\n## 100 步冒烟测试\n\n- **塌缩检测器：** 每 25 步记录归一化主干输出（投影头之前）的逐维标准差均值 `emb.std(dim=0).mean()`。在单位球 `R^d` 的 L2 归一化下，健康特征保持 `std ≈ 1 / sqrt(d)`（例如 `d=512–1024` 时约 `~0.03–0.05`）；跌破 `0.1 / sqrt(d)` 预示即将塌缩。\n- **Stop-gradient 健全性：** 断言 BYOL/MoCo 中 `target` 参数的梯度范数严格为零，并验证 `online` 预测器梯度从第 1 步起有限且非零。\n- **有效秩与均匀性：** 在固定的 256 张图像验证批上追踪协方差特征值熵；热身后有效秩应单调攀升，而非塌缩到秩 1–5。\n- **SwAV 均衡检查：** 验证 `Q.mean(dim=0)` 中的最大聚类占比在各批次间保持在 `[0.5/K, 2.0/K]` 范围内。\n\n## 何时不要使用\n\n- **需要稠密 OCR、目标检测或细粒度空间对齐时：** 纯全局实例判别会丢弃局部纹理与文字细节；优先选择稠密块自蒸馏（`dinov2-self-distillation-vision`）、掩码建模（`masked-autoencoders-mae`）或多教师蒸馏（`am-radio-agglomerative-vision-distillation`）。\n- **拥有网络规模的配对 Alt-text/字幕数据时：** 对比图文预训练（`clip-and-siglip-contrastive-pretraining`）在单位 GPU 小时下能产出显著更强的零样本语义与 VLM 对齐能力。\n- **仅有单卡小批量且只用 InfoNCE 时：** 缺少大批量（`>= 2048`）或 MoCo 队列的 SimCLR 会把容量浪费在弱负样本上——请改用 BYOL、SwAV 或 DINO 风格自蒸馏。"
+}

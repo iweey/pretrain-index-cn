@@ -1,0 +1,25 @@
+{
+  "source_sha": "2542253505b4eb1c",
+  "name": "原生非对称双流音视频基础模型（LTX-2 & Seedance 2.0）",
+  "summary": "使用非对称双流 Transformer（开源 LTX-2 中为 14B 视频流 + 5B 音频流），通过双向交叉注意力、跨模态 AdaLN 与 modality-CFG 耦合，在单个基础模型中联合生成同步的视频、语音、拟音（Foley）与环境音频——并在 Seedance 2.0 等前沿系统中扩展至支持 4 种输入模态。",
+  "ai_guide": {
+    "tldr": "用一个“视频大脑更大、音频大脑稍小”的双流模型同时生成画面和声音，让口型、脚步声、节拍在生成过程中实时互相影响，而不再是先拍默片再后期配音。",
+    "pain_point": "传统做法要么是先生成无声视频再事后配音（声音没法反过来驱动画面节奏和口型），要么给音频分配和视频一样庞大的神经网络（但音频是一维信号，信息量远小于三维视频，平分参数等于严重浪费算力）。就像电影剧组里摄影灯光组配 14 个人、录音拟音组配 5 个人，两组通过实时对讲机同步沟通，既不浪费人手，声画又能严丝合缝。",
+    "when_to_care": "构建原生带声音（说话、音效、配乐）的端到端视频生成模型，或需要综合参考文本、图片、音频、视频多种素材进行精准音画同步生成时。"
+  },
+  "observations": [
+    {
+      "source_label": "LTX-2: Efficient Joint Audio-Visual Foundation Model（HaCohen 等，Lightricks，2026）",
+      "metric": "joint_audiovisual_generation_efficiency",
+      "delta": "开源非对称双流 Transformer 通过带时间位置编码的双向音视频交叉注意力、跨模态 AdaLN、多语言文本编码器与 modality-CFG 耦合，在生成视频的同时生成同步的语音、拟音与环境音",
+      "notes": "按非对称比例分配模型容量，以匹配视频相比 1D 音频更高的时空信息熵。"
+    },
+    {
+      "source_label": "Seedance 2.0: Advancing Video Generation for World Complexity（字节跳动 Seedance 团队，2026）",
+      "metric": "multimodal_reference_av_generation",
+      "delta": "支持 4 种输入模态（文本、图像、音频、视频）以实现原生 4–15 秒 480p/720p 音视频联合生成，最多可同时接受 3 段参考视频、9 张参考图像和 3 段参考音频",
+      "notes": "展示统一多参考原生音视频生成的闭源前沿基准。"
+    }
+  ],
+  "body": "## 机制\n\n事后视频配音流水线（`joint-audiovisual-and-music-diffusion-pretraining`）是在像素固定*之后*才合成声音，这导致音频线索（语速节奏、画外音事件、音乐节拍）无法反过来塑造视觉运动。**非对称双流音视频 Transformer（`LTX-2`）** 联合预训练视频与音频，同时让计算量与各模态的维度成比例：\n\n1. **非对称双流结构：** 给视频分配远宽于音频的主干网络（开源 `LTX-2` 中为 `14B` 视频 + `5B` 音频），避免在对称音频块上浪费大量 FLOPs。\n2. **双向交叉注意力 + 时间位置嵌入：** 在每个 Block（或周期性耦合层）中通过墙钟时间位置嵌入（wall-clock temporal positional embeddings）耦合两条流，使口型同步、脚步声和房间声学特征在双向交互中对齐。\n3. **跨模态 AdaLN 与 `modality-CFG`：** 通过跨模态 AdaLN 共享时间步条件，并在训练期间分别独立丢弃文本与跨模态流，以便在推理时分别调节提示词引导强度与音视频耦合强度。\n\n前沿统一模型（`Seedance 2.0`）进一步泛化了这一范式，同时接受 **4 种输入模态**（`text`、`image`、`audio`、`video`）与多段参考素材，实现高度可控的原生音视频生成。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass AsymmetricAVCrossAttn(nn.Module):\n    \"\"\"LTX-2 style bidirectional coupling between wide video stream and narrower audio stream.\"\"\"\n    def __init__(self, d_video: int, d_audio: int, d_shared: int, n_heads: int = 4):\n        super().__init__()\n        self.v2a_q = nn.Linear(d_audio, d_shared)\n        self.v2a_kv = nn.Linear(d_video, d_shared)\n        self.a2v_q = nn.Linear(d_video, d_shared)\n        self.a2v_kv = nn.Linear(d_audio, d_shared)\n        self.attn = nn.MultiheadAttention(d_shared, n_heads, batch_first=True)\n        self.out_a = nn.Linear(d_shared, d_audio)\n        self.out_v = nn.Linear(d_shared, d_video)\n        nn.init.zeros_(self.out_a.weight)\n        nn.init.zeros_(self.out_a.bias)\n        nn.init.zeros_(self.out_v.weight)\n        nn.init.zeros_(self.out_v.bias)\n\n    def forward(self, v: torch.Tensor, a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:\n        a_ctx, _ = self.attn(self.v2a_q(a), self.v2a_kv(v), self.v2a_kv(v), need_weights=False)\n        v_ctx, _ = self.attn(self.a2v_q(v), self.a2v_kv(a), self.a2v_kv(a), need_weights=False)\n        return v + self.out_v(v_ctx), a + self.out_a(a_ctx)\n\ndef modality_cfg(\n    cond_pred: torch.Tensor,\n    uncond_txt: torch.Tensor,\n    uncond_other: torch.Tensor,\n    s_txt: float = 4.0,\n    s_mod: float = 2.0,\n) -> torch.Tensor:\n    return uncond_txt + s_txt * (cond_pred - uncond_txt) + s_mod * (cond_pred - uncond_other)\n```\n\n## 超参数旋钮与安全默认值\n\n- **视频与音频容量比：** 大约 `~2.5×–3×` 的参数分配倾向视频流（`LTX-2` 中为 `14B:5B`），既保障视觉保真度，又不会饿死语音/拟音建模。\n- **零初始化耦合投影：** 将双向交叉注意力的输出投影初始化为零，使预训练好的单模态视频/音频权重在第 0 步不受干扰。\n- **独立 CFG 丢弃（`s_txt`、`s_mod`）：** 将提示词遵循度与跨模态同步强度解耦平衡；过大的 `s_mod` 可能会过度锐化音频瞬态或冻结细微视觉运动。\n\n## 100 步冒烟测试\n\n- 验证第 0 步恒等映射行为：当 `out_v`/`out_a` 零初始化时，确认 `AsymmetricAVCrossAttn(v, a)` 精确返回 `(v, a)`。\n- 在大规模预训练前，用带有清脆打击事件（拍手/撞击）的片段检查视频潜在帧与音频潜在帧之间的墙钟时间戳对齐情况。\n\n## 权衡、失效模式与规模表现\n\n- **脏数据导致的同步漂移：** 网络语料中的无声片段、后期配音轨或帧率错配会让交叉注意力层学会忽略时间耦合——必须执行激进的音视频同步过滤。\n- **`modality-CFG` 的推理开销：** 评估额外的无条件分支会增加每步的 NFE（函数评估次数）成本，除非将其折叠进少步蒸馏中。"
+}

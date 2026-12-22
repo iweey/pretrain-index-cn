@@ -1,3 +1,16 @@
+import {
+  applyLabDocOverlay,
+  applyLabOverlay,
+  applyOpenProblemOverlay,
+  applyPlaybookOverlay,
+  applyRecipeOverlay,
+  applyTechniqueOverlay,
+  type ContentOverlay,
+  type Lang,
+  normalizeLang,
+  tokenizeSearchQuery,
+  type ZhOverlayBundle,
+} from "./i18n.ts";
 import type {
   LabDocFrontmatter,
   LabFrontmatter,
@@ -30,12 +43,14 @@ export interface WorkerBundle {
     recipe_ids: string[];
     lab_ids: string[];
   }>;
+  zhOverlay?: ZhOverlayBundle;
   staticAssets: {
     agentsMd: string;
     llmsTxt: string;
     manifestJson: string;
     indexJsonl: string;
     graphJson: string;
+    glossaryJson?: string;
     web: Record<string, { content: string; contentType: string }>;
   };
 }
@@ -45,34 +60,35 @@ const TIER_RANK: Record<string, number> = {
   T2_single_ablation: 2,
   T3_production_adopted: 3,
   T4_practitioner_lore: 4,
+  ELSE: 5,
   T5_hypothesis_untested: 5,
 };
 
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9_+.-]+/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length > 0);
+  return tokenizeSearchQuery(text);
 }
 
-function toCard(meta: TechniqueFrontmatter): TechniqueCard {
+function toCard(meta: TechniqueFrontmatter, overlay?: ContentOverlay | null): TechniqueCard {
+  const localized = overlay ? applyTechniqueOverlay(meta, "", overlay) : null;
+  const eff = localized ? localized.meta : meta;
   return {
-    id: meta.id,
-    name: meta.name,
-    category: meta.category,
-    era: meta.era,
-    summary: meta.summary,
-    evidence_tier: meta.evidence_tier,
-    scaling_verdict: meta.scaling_verdict,
-    blast_radius: meta.blast_radius ?? "unspecified",
-    modalities: meta.modalities,
-    optimizes: meta.optimizes,
-    trades_off: meta.trades_off,
-    scale_regimes: meta.scale_regimes,
-    symptoms_addressed: meta.symptoms_addressed,
-    observation_count: meta.observations.length,
-    edges: meta.edges,
+    id: eff.id,
+    name: eff.name,
+    ...(localized?.name_en && localized.name_en !== eff.name ? { name_en: localized.name_en } : {}),
+    category: eff.category,
+    era: eff.era,
+    summary: eff.summary,
+    ...(localized?.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+    evidence_tier: eff.evidence_tier,
+    scaling_verdict: eff.scaling_verdict,
+    blast_radius: eff.blast_radius ?? "unspecified",
+    modalities: eff.modalities,
+    optimizes: eff.optimizes,
+    trades_off: eff.trades_off,
+    scale_regimes: eff.scale_regimes,
+    symptoms_addressed: eff.symptoms_addressed,
+    observation_count: eff.observations.length,
+    edges: eff.edges,
   };
 }
 
@@ -81,6 +97,7 @@ interface IndexedTechnique {
   meta: TechniqueFrontmatter;
   body: string;
   card: TechniqueCard;
+  zhCard: TechniqueCard;
   nameLower: string;
   summaryLower: string;
   tagsLower: string;
@@ -107,13 +124,28 @@ export class MemoryCatalogStore implements CatalogStore {
   private labMap: Map<string, { rel_path: string; meta: LabFrontmatter; body: string }>;
   private labDocsByLab: Map<string, Array<{ rel_path: string; meta: LabDocFrontmatter; body: string }>>;
   private sources: WorkerBundle["sources"];
+  private zhOverlay: ZhOverlayBundle;
 
   constructor(bundle: WorkerBundle) {
+    this.zhOverlay = bundle.zhOverlay ?? {
+      taxonomy: {},
+      glossary: [],
+      techniques: {},
+      recipes: {},
+      playbooks: {},
+      openProblems: {},
+      labs: {},
+      labDocs: {},
+    };
     this.techniques = bundle.techniques.map((t) => {
       const m = t.meta;
+      const zh = this.zhOverlay.techniques[m.id];
+      const zhCat = this.zhOverlay.taxonomy.categories?.[m.category]?.name ?? "";
+      const zhGuide = zh?.ai_guide ? `${zh.ai_guide.tldr} ${zh.ai_guide.pain_point} ${zh.ai_guide.when_to_care}` : "";
       const tags = [
         m.id,
         m.category,
+        zhCat,
         ...m.secondary_categories,
         ...m.aliases,
         ...m.modalities,
@@ -128,10 +160,11 @@ export class MemoryCatalogStore implements CatalogStore {
         meta: m,
         body: t.body,
         card: toCard(m),
-        nameLower: m.name.toLowerCase(),
-        summaryLower: m.summary.toLowerCase(),
+        zhCard: toCard(m, zh),
+        nameLower: `${m.id} ${m.name} ${zh?.name ?? ""}`.toLowerCase(),
+        summaryLower: `${m.summary} ${zh?.summary ?? ""} ${zhGuide}`.toLowerCase(),
         tagsLower: tags.toLowerCase(),
-        bodyLower: t.body.toLowerCase(),
+        bodyLower: `${t.body} ${zh?.body ?? ""}`.toLowerCase(),
         categorySet: new Set([m.category, ...m.secondary_categories]),
         modalitySet: new Set(m.modalities),
         scaleSet: new Set(m.scale_regimes),
@@ -253,16 +286,19 @@ export class MemoryCatalogStore implements CatalogStore {
 
     const limit = Math.min(Math.max(params.limit ?? 50, 1), 1000);
     const offset = Math.max(params.offset ?? 0, 0);
+    const wantZh = normalizeLang(params.lang) === "zh";
 
     return {
       total: scored.length,
-      items: scored.slice(offset, offset + limit).map((s) => s.item.card),
+      items: scored.slice(offset, offset + limit).map((s) => (wantZh ? s.item.zhCard : s.item.card)),
     };
   }
 
-  getTechnique(id: string) {
+  getTechnique(id: string, lang?: Lang) {
     const t = this.techMap.get(id);
     if (!t) return null;
+    const wantZh = normalizeLang(lang) === "zh";
+    const localized = wantZh ? applyTechniqueOverlay(t.meta, t.body, this.zhOverlay.techniques[id]) : { meta: t.meta, body: t.body };
 
     const outgoing = (this.edgesBySrc.get(id) ?? [])
       .map((e) => {
@@ -271,7 +307,7 @@ export class MemoryCatalogStore implements CatalogStore {
         return {
           rel: e.rel,
           id: dst.meta.id,
-          name: dst.meta.name,
+          name: wantZh ? this.zhOverlay.techniques[dst.meta.id]?.name || dst.meta.name : dst.meta.name,
           category: dst.meta.category,
           era: dst.meta.era,
           evidence_tier: dst.meta.evidence_tier,
@@ -286,7 +322,7 @@ export class MemoryCatalogStore implements CatalogStore {
         return {
           rel: e.rel,
           id: src.meta.id,
-          name: src.meta.name,
+          name: wantZh ? this.zhOverlay.techniques[src.meta.id]?.name || src.meta.name : src.meta.name,
           category: src.meta.category,
           era: src.meta.era,
           evidence_tier: src.meta.evidence_tier,
@@ -294,20 +330,28 @@ export class MemoryCatalogStore implements CatalogStore {
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
 
+    const usedInRecipes = (this.recipesByTech.get(id) ?? []).map((r) => ({
+      ...r,
+      name: wantZh ? this.zhOverlay.recipes[r.id]?.name || r.name : r.name,
+    }));
+
     return {
-      ...t.meta,
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
       rel_path: t.rel_path,
-      body: t.body,
+      body: localized.body,
       neighborhood: { outgoing, incoming },
-      used_in_recipes: this.recipesByTech.get(id) ?? [],
+      used_in_recipes: usedInRecipes,
     };
   }
 
-  checkStack(ids: string[]) {
+  checkStack(ids: string[], lang?: Lang) {
     const cleanIds = [...new Set(ids.map((s) => s.trim()).filter(Boolean))];
     const unknownIds = cleanIds.filter((id) => !this.techMap.has(id));
     const validIds = cleanIds.filter((id) => this.techMap.has(id));
     const validSet = new Set(validIds);
+    const wantZh = normalizeLang(lang) === "zh";
 
     const conflicts: Array<{ a: string; b: string; direction: string }> = [];
     const missingPrerequisites: Array<{ technique: string; requires: string; requires_name: string }> = [];
@@ -327,7 +371,11 @@ export class MemoryCatalogStore implements CatalogStore {
             conflicts.push({ a, b, direction: `${a} conflicts_with ${b}` });
           }
         } else if (e.rel === "requires" && !validSet.has(e.dst)) {
-          missingPrerequisites.push({ technique: srcId, requires: e.dst, requires_name: dst.meta.name });
+          missingPrerequisites.push({
+            technique: srcId,
+            requires: e.dst,
+            requires_name: wantZh ? this.zhOverlay.techniques[dst.meta.id]?.name || dst.meta.name : dst.meta.name,
+          });
         } else if (e.rel === "synergizes_with" && validSet.has(e.dst)) {
           const [a, b] = [srcId, e.dst].sort();
           const key = `${a}|${b}`;
@@ -423,9 +471,12 @@ export class MemoryCatalogStore implements CatalogStore {
     };
   }
 
-  diagnoseSymptom(symptom: string, scale?: string) {
-    const interventions = this.searchTechniques({ symptom, scale, sort: "tier", limit: 50 }).items;
-    const playbooks = this.playbooks.filter((p) => p.meta.symptoms.includes(symptom)).map((p) => p.meta);
+  diagnoseSymptom(symptom: string, scale?: string, lang?: Lang) {
+    const wantZh = normalizeLang(lang) === "zh";
+    const interventions = this.searchTechniques({ symptom, scale, sort: "tier", limit: 50, lang }).items;
+    const playbooks = this.playbooks
+      .filter((p) => p.meta.symptoms.includes(symptom))
+      .map((p) => (wantZh ? applyPlaybookOverlay(p.meta, "", this.zhOverlay.playbooks[p.meta.id]).meta : p.meta));
     return {
       symptom,
       scale: scale ?? "all",
@@ -434,23 +485,36 @@ export class MemoryCatalogStore implements CatalogStore {
     };
   }
 
-  listRecipes(): RecipeFrontmatter[] {
-    return this.recipes.map((r) => r.meta);
+  listRecipes(lang?: Lang) {
+    const wantZh = normalizeLang(lang) === "zh";
+    return this.recipes.map((r) => {
+      if (!wantZh) return r.meta;
+      const localized = applyRecipeOverlay(r.meta, "", this.zhOverlay.recipes[r.meta.id]);
+      return {
+        ...localized.meta,
+        ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+        ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+      };
+    });
   }
 
-  getRecipe(id: string) {
+  getRecipe(id: string, lang?: Lang) {
     const r = this.recipeMap.get(id);
     if (!r) return null;
+    const wantZh = normalizeLang(lang) === "zh";
+    const localized = wantZh ? applyRecipeOverlay(r.meta, r.body, this.zhOverlay.recipes[id]) : { meta: r.meta, body: r.body };
     return {
-      ...r.meta,
-      body: r.body,
-      stack_check: this.checkStack(r.meta.techniques),
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+      body: localized.body,
+      stack_check: this.checkStack(localized.meta.techniques, lang),
     };
   }
 
-  diffRecipes(aId: string, bId: string) {
-    const a = this.recipeMap.get(aId)?.meta;
-    const b = this.recipeMap.get(bId)?.meta;
+  diffRecipes(aId: string, bId: string, lang?: Lang) {
+    const a = this.getRecipe(aId, lang);
+    const b = this.getRecipe(bId, lang);
     if (!a || !b) return null;
 
     const setA = new Set(a.techniques);
@@ -478,28 +542,58 @@ export class MemoryCatalogStore implements CatalogStore {
     };
   }
 
-  listPlaybooks() {
-    return this.playbooks.map((p) => ({ ...p.meta, body: p.body }));
+  listPlaybooks(lang?: Lang) {
+    const wantZh = normalizeLang(lang) === "zh";
+    return this.playbooks.map((p) => {
+      if (!wantZh) return { ...p.meta, body: p.body };
+      const localized = applyPlaybookOverlay(p.meta, p.body, this.zhOverlay.playbooks[p.meta.id]);
+      return {
+        ...localized.meta,
+        ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+        ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+        body: localized.body,
+      };
+    });
   }
 
-  getPlaybook(id: string) {
+  getPlaybook(id: string, lang?: Lang) {
     const p = this.playbookMap.get(id);
     if (!p) return null;
-    return { ...p.meta, body: p.body };
+    const wantZh = normalizeLang(lang) === "zh";
+    if (!wantZh) return { ...p.meta, body: p.body };
+    const localized = applyPlaybookOverlay(p.meta, p.body, this.zhOverlay.playbooks[id]);
+    return {
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+      body: localized.body,
+    };
   }
 
-  listOpenProblems() {
-    return this.openProblems.map((op) => ({ ...op.meta, body: op.body }));
+  listOpenProblems(lang?: Lang) {
+    const wantZh = normalizeLang(lang) === "zh";
+    return this.openProblems.map((op) => {
+      if (!wantZh) return { ...op.meta, body: op.body };
+      const localized = applyOpenProblemOverlay(op.meta, op.body, this.zhOverlay.openProblems[op.meta.id]);
+      return {
+        ...localized.meta,
+        ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+        ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+        body: localized.body,
+      };
+    });
   }
 
-  listLabs(params?: { q?: string; accelerator?: string; openness?: string }) {
+  listLabs(params?: { q?: string; accelerator?: string; openness?: string; lang?: Lang }) {
     const q = params?.q?.trim().toLowerCase();
     const acc = params?.accelerator?.trim().toLowerCase();
     const open = params?.openness?.trim().toLowerCase();
+    const wantZh = normalizeLang(params?.lang) === "zh";
     return this.labs
       .filter((entry) => {
         const l = entry.meta;
         const docs = this.labDocsByLab.get(l.id) ?? [];
+        const zhOv = this.zhOverlay.labs[l.id];
         if (open && l.openness.toLowerCase() !== open) return false;
         if (acc) {
           const hwText = [
@@ -515,8 +609,10 @@ export class MemoryCatalogStore implements CatalogStore {
           const hay = [
             l.id,
             l.name,
+            zhOv?.name ?? "",
             l.region,
             l.summary,
+            zhOv?.summary ?? "",
             ...l.primary_accelerators,
             ...l.interconnects,
             ...l.flagship_models,
@@ -524,6 +620,7 @@ export class MemoryCatalogStore implements CatalogStore {
             ...l.recipes,
             ...l.hardware_fleet.flatMap((h) => [h.cluster_or_fleet, h.accelerators, h.scale, h.interconnect, ...h.frameworks, ...h.models]),
             entry.body,
+            zhOv?.body ?? "",
             ...docs.flatMap((d) => [d.meta.title, d.meta.summary, d.body]),
           ]
             .join(" ")
@@ -532,22 +629,40 @@ export class MemoryCatalogStore implements CatalogStore {
         }
         return true;
       })
-      .map((entry) => ({
-        ...entry.meta,
-        rel_path: entry.rel_path,
-        doc_count: (this.labDocsByLab.get(entry.meta.id) ?? []).length,
-      }));
+      .map((entry) => {
+        const localized = wantZh ? applyLabOverlay(entry.meta, entry.body, this.zhOverlay.labs[entry.meta.id]) : { meta: entry.meta, body: entry.body };
+        return {
+          ...localized.meta,
+          ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+          ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
+          rel_path: entry.rel_path,
+          doc_count: (this.labDocsByLab.get(entry.meta.id) ?? []).length,
+        };
+      });
   }
 
-  getLab(id: string) {
+  getLab(id: string, lang?: Lang) {
     const l = this.labMap.get(id);
     if (!l) return null;
     const docs = this.labDocsByLab.get(id) ?? [];
+    const wantZh = normalizeLang(lang) === "zh";
+    const localized = wantZh ? applyLabOverlay(l.meta, l.body, this.zhOverlay.labs[id]) : { meta: l.meta, body: l.body };
     return {
-      ...l.meta,
+      ...localized.meta,
+      ...(localized.name_en && localized.name_en !== localized.meta.name ? { name_en: localized.name_en } : {}),
+      ...(localized.ai_guide ? { ai_guide: localized.ai_guide } : {}),
       rel_path: l.rel_path,
-      body: l.body,
-      documents: docs.map((d) => ({ ...d.meta, rel_path: d.rel_path, body: d.body })),
+      body: localized.body,
+      documents: docs.map((d) => {
+        const dLoc = wantZh ? applyLabDocOverlay(d.meta, d.body, this.zhOverlay.labDocs[`${id}/${d.meta.id}`]) : { meta: d.meta, body: d.body };
+        return {
+          ...dLoc.meta,
+          ...(dLoc.title_en && dLoc.title_en !== dLoc.meta.title ? { title_en: dLoc.title_en } : {}),
+          ...(dLoc.ai_guide ? { ai_guide: dLoc.ai_guide } : {}),
+          rel_path: d.rel_path,
+          body: dLoc.body,
+        };
+      }),
     };
   }
 
@@ -577,6 +692,7 @@ export function createBundleAssetProvider(bundle: WorkerBundle): StaticAssetProv
     getManifestJson: () => bundle.staticAssets.manifestJson,
     getIndexJsonl: () => bundle.staticAssets.indexJsonl,
     getGraphJson: () => bundle.staticAssets.graphJson,
+    getGlossaryJson: () => bundle.staticAssets.glossaryJson ?? null,
     getWebAsset: (filename: string) => bundle.staticAssets.web[filename] ?? null,
   };
 }

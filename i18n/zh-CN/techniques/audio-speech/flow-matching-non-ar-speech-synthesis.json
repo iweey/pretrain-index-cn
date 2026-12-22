@@ -1,0 +1,37 @@
+{
+  "source_sha": "06dc9d93afa5f0ff",
+  "name": "免对齐流匹配与掩码语义非自回归语音合成（Voicebox / E2-TTS / F5-TTS / MaskGCT / CosyVoice）",
+  "summary": "通过将零样本 TTS 转化为在填充补齐文本序列上用条件流匹配 / DiT 训练的掩码语音补全任务（Voicebox、E2-TTS、F5-TTS），或将免对齐语义 Token 预测与流匹配声学解码解耦（MaskGCT、CosyVoice），彻底消除脆弱的音素级时长预测器与单调对齐搜索。",
+  "ai_guide": {
+    "tldr": "扔掉繁琐的音素转换和逐字时长对齐工具：把文字用空白占位符拉到和目标音频一样长，直接交给流匹配 DiT 像“填色补全”一样并行画出整段语音（F5-TTS），或先预测语义 Token 再用流匹配还原音色（CosyVoice）。",
+    "pain_point": "传统快速非自回归 TTS（如 FastSpeech）必须先做拼音/音素转换，再用强制对齐器标出每个字念几毫秒，一遇到中英混读或夸张情感就崩；而自回归语音模型又太慢，还容易复读鬼畜或漏词。F5-TTS 等免对齐流匹配方案直接把文字和参考音频拼在一起，让 DiT 靠自注意力自己悟出文字和声音怎么对齐，配合偏向早期的 Sway Sampling，短短 16 步 ODE 就能并行吐出自然流畅的零样本克隆语音。",
+    "when_to_care": "如果你想用极简架构快速搭建高质量、高吞吐的零样本语音克隆 TTS，F5-TTS 是当下最强的开源非自回归基线；但如果业务对复杂标点停顿、自然语速变化或超低延迟流式合成要求极高，推荐采用两阶段架构（语义 LM + 流匹配声学解码器，如 CosyVoice 2）。"
+  },
+  "observations": [
+    {
+      "source_label": "Voicebox (Le et al., Meta AI, NeurIPS 2023)",
+      "metric": "zero_shot_tts_wer_and_speed",
+      "delta": "展示了快速的非自回归条件流匹配语音补全，推理速度显著高于自回归音频语言模型",
+      "notes": "当时仍依赖帧对齐的音素时长，这一限制随后被 E2-TTS 与 F5-TTS 彻底消除。"
+    },
+    {
+      "source_label": "E2 TTS (Eskimez et al., Microsoft, 2024)",
+      "metric": "alignment_free_zero_shot_tts",
+      "delta": "通过用填充 Token 将原始字符序列补齐至梅尔频谱长度，彻底移除了音素级时长预测器与字素转音素（G2P）流水线",
+      "notes": "纯文本填充极大简化了训练栈，但在困难的文本-音频对齐上收敛速度慢于 F5-TTS。"
+    },
+    {
+      "source_label": "F5-TTS (Chen et al., SJTU, 2024)",
+      "metric": "wer_similarity_and_convergence",
+      "delta": "在填充拼接前加入 ConvNeXt V2 文本精炼模块，并在推理期引入 Sway Sampling，相比 E2 TTS 大幅加快了对齐收敛，同时改善了零样本清晰度与实时率（RTF）",
+      "notes": "确立了“ConvNeXt 精炼 + 填充补齐 + DiT 流匹配”作为主流开源非自回归 TTS 基线的地位。"
+    },
+    {
+      "source_label": "MaskGCT (Wang et al., 2024) & CosyVoice / CosyVoice 2 (Du et al., Alibaba, 2024)",
+      "metric": "zero_shot_wer_and_robustness",
+      "delta": "将免对齐语义 Token 预测与声学流匹配解码解耦，降低了字错率（WER）并消除了复杂标点与长句上的时长估计误差",
+      "notes": "CosyVoice 采用有监督语义 Token；MaskGCT 采用掩码生成式语义预测后再接声学重构。"
+    }
+  ],
+  "body": "## 问题与动机\n\n零样本 TTS 历史上一直分裂为两个各自脆弱的阵营：\n- **经典非自回归 TTS（FastSpeech/Voicebox）：** 并行解码飞快，但依赖强制对齐器（MFA）、字素转音素（G2P）前端以及显式的**音素级时长预测器**——在多语种文本、中英混读（code-switching）以及富有表现力的韵律面前极易失效。\n- **自回归离散音频语言模型（VALL-E 风格）：** 无需对齐，但逐 Token 解码缓慢，且容易产生灾难性误差累积（幻觉死循环、漏读短语或过早 EOS 截断）。\n\n**免对齐流匹配（Alignment-free flow matching）**通过将 TTS 建模为采用直线条件流匹配（CFM）向量场的**掩码语音补全（masked speech infilling）**，一举化解了这一矛盾：\n- **E2-TTS 与 F5-TTS：** 将原始字符 Token 用填充符 `[FILL]` 补齐到目标梅尔长度，直接与掩码音频序列拼接，让 DiT 经由自注意力隐式学会文本与语音的对齐。\n- **MaskGCT 与 CosyVoice 1/2：** 将问题拆为两阶段——先用免对齐语义 Token 模型（掩码生成式 Transformer 或采用 ASR 有监督语义 Token 的 LLM）预测语义序列，再用条件流匹配解码器渲染出带说话人音色条件的梅尔频谱图。\n\n## 核心机制与净室架构\n\n在经典的 **F5-TTS** 掩码补全 CFM 配方中：\n1. **序列准备：** 给定梅尔帧 `x_1 ∈ R^{T × F}` 与字符/拼音序列 `c`（`L ≤ T`），用填充 Token 将 `c` 补齐至长度 `T`。可选（且推荐在 F5-TTS 中）让补齐后的文本嵌入先经过轻量级 **ConvNeXt V2 堆叠模块**，使局部字符 n-gram 在进入 DiT 之前就能平滑对齐梅尔帧。\n2. **补全掩码：** 采样一段连续区间掩码 `m ∈ {0, 1}^T`（例如训练时掩盖 70–100% 的帧；推理时参考提示音频置 `m=0`，待生成的目标语音置 `m=1`）。\n3. **最优传输流插值：** 采样 `t ∈ [0, 1]` 与高斯噪声 `x_0 ~ N(0, I)`，构造 `x_t = (1 - t) x_0 + t x_1` 及目标速度 `u_t = x_1 - x_0`。\n4. **条件输入与 CFG Dropout：** 将 `[x_t, (1 - m) * x_1, z_text]` 沿通道维拼接后送入带 RoPE 的 DiT。对文本条件与掩码音频上下文分别独立施加随机 dropout，以支持无分类器引导（Classifier-Free Guidance, CFG）。\n5. **掩码速度损失：** 严格仅在被掩码帧 `m = 1` 上回归 `|| v_θ(x_t, x_ctx, z_text, t) - (x_1 - x_0) ||_2^2`。\n6. **摇摆采样（Sway Sampling，推理期）：** 使用 `t_sway = t + s * (cos(π t / 2) - 1 + t)` 及负系数 `s`（例如 `s = -1.0`），将 ODE 积分时间步非均匀地向 `t → 0`（早期粗粒度结构与对齐阶段）倾斜，从而在低 NFE（16–32 步）下大幅提升对齐忠实度。\n\n```python\nimport math\nimport torch\nimport torch.nn.functional as F\n\ndef sway_schedule(n_steps: int, s: float = -1.0, device=\"cuda\") -> torch.Tensor:\n    \"\"\"F5-TTS Sway Sampling: concentrates ODE steps near t=0 for cleaner text alignment.\"\"\"\n    t = torch.linspace(0.0, 1.0, n_steps + 1, device=device)\n    if s != 0.0:\n        t = t + s * (torch.cos(math.pi * 0.5 * t) - 1.0 + t)\n    return t.clamp(0.0, 1.0)\n\ndef f5_cfm_infill_loss(dit, text_refiner, x1: torch.Tensor, text_ids: torch.Tensor,\n                       mask: torch.Tensor, cfg_drop_prob: float = 0.2):\n    # x1: [B, T, F] target mel, text_ids: [B, T] filler-padded to T, mask: [B, T] bool (True=predict)\n    B, T, _ = x1.shape\n    t = torch.rand(B, device=x1.device)\n    x0 = torch.randn_like(x1)\n    t_view = t.view(B, 1, 1)\n    xt = (1.0 - t_view) * x0 + t_view * x1\n    target_v = x1 - x0\n\n    x_ctx = torch.where(mask.unsqueeze(-1), torch.zeros_like(x1), x1)\n    # Apply CFG dropout independently to prompt context & text\n    drop_all = torch.rand(B, 1, 1, device=x1.device) < cfg_drop_prob\n    drop_ctx = (torch.rand(B, 1, 1, device=x1.device) < 0.3) | drop_all\n    x_ctx = torch.where(drop_ctx, torch.zeros_like(x_ctx), x_ctx)\n    text_emb = text_refiner(text_ids, drop_mask=drop_all.squeeze(-1).squeeze(-1))\n\n    pred_v = dit(torch.cat([xt, x_ctx, text_emb], dim=-1), t)\n    err = (pred_v.float() - target_v.float()).pow(2).mean(dim=-1)      # [B, T]\n    return (err * mask.float()).sum() / mask.float().sum().clamp(min=1.0)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **填充补齐长度失配会导致漏词或重复：** 在单阶段 E2/F5-TTS 中，模型*必须*把整段文本硬塞进用户指定的目标时长 `T_target` 内。如果遇到包含数字、URL 或夸张停顿的文本，仅按字符比例估算 `T_target`，模型就会不自然地抢拍加速，或者直接吞音/重复音节。务必先做数字/缩写文本正则化，并基于*参考提示音频的实际语速*来推算时长比例。\n- **未经精炼的原始文本填充收敛缓慢：** E2-TTS 的纯字符填充迫使 DiT 层在早期同时耗费容量去学习局部字符到帧的平滑以及全局对齐。加入浅层 ConvNeXt V2 文本精炼模块（F5-TTS）可在进入 DiT 注意力之前大幅稳定对齐过程。\n- **有监督语义 Token 以自发表现力换取更低 WER：** CosyVoice 的 ASR 有监督语义 Token 相比无约束声学 Token 带来了明显更低的零样本 WER 和更干净的流式体验，代价是轻微削平了非语言自发表现力（如笑声、叹气、极端音高起伏）。\n- **对上下文与文本分别独立做 CFG Drop：** 如果只联合丢弃 `(context + text)`，说话人风格条件就很难与文本忠实度解耦；略微提高音频提示上下文的独立丢弃概率，有助于获得更好的零样本音色保真度与未见说话人泛化能力。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `mask_ratio`（训练） | `0.7 – 1.0` 连续区间 | 在大多数批次中保留一定比例的未掩码提示上下文，确保 DiT 学会上下文音色克隆。 |\n| `cfg_strength`（推理） | `2.0` | 更高值可锐化清晰度/压低 WER，但容易引入金属感声码器伪影。 |\n| `sway_coeff` (`s`) | `-1.0` | 负值 `s` 将 ODE 步数向早期（`t≈0`）偏移；需结合 NFE 预算（`16–32` 步）调优。 |\n| `nfe_steps` | `16 – 32` | Euler/midpoint ODE 求解器；配合 Sway Sampling 时 `16` 步即可满足实时要求。 |\n| `cfg_drop_prob` | `0.2`（联合）/ `0.3`（音频） | 保证推理期干净的 CFG 引导缩放所必需。 |\n| `text_len_limit` | `L_text ≤ T_mel` | 短文本用 `[FILL]` 补齐；超长提示词超过最大分块长度时需切分或截断。 |\n\n## 100 步冒烟测试\n\n1. **单条语音过拟合（提示音频 + 文本对齐）：** 取 1 条说话人片段并遮盖后 70% 的帧，训练 100–200 步。检查预测梅尔频谱图的注意力/重构质量：验证能量起始点与文本位置呈单调对齐（而非镜像翻转或塌成平坦色带）。\n2. **验证损失掩码：** 将掩码损失与全序列 MSE 对比，断言未掩码提示帧（`m = 0`）的梯度贡献严格为零。\n3. **检查 `sway_schedule` 边界：** 确认 `t[0] == 0.0`、`t[-1] == 1.0`，且在 `s = -1.0` 时 `t` 严格单调递增。\n\n## 何时不要使用\n\n- **当自然语速、停顿节奏与自发情感比单阶段简洁性更重要时：** 纯填充补齐的非自回归模型强迫调用方在外部猜测总时长。建议优先选用两阶段自回归语义 LM + 流匹配解码器（CosyVoice 2）或连续 AR-扩散模型（`continuous-speech-lm-ar-diffusion`）。\n- **当需要严格的超低延迟全双工流式交互（<200 ms）时：** 非自回归整句补全需要提前拿到目标文本块；应改用分块流式语义模型（`full-duplex-streaming-speech-moshi`）。"
+}

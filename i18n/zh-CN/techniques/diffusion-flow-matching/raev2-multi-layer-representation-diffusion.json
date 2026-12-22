@@ -1,0 +1,19 @@
+{
+  "source_sha": "02af3010f07f20aa",
+  "name": "RAEv2：多层表征自编码器、RAE+REPA 联合训练与免引导 x-Prediction",
+  "summary": "通过三项关键改进升级表征自编码器（RAE）：将冻结编码器最后 k 层的特征求和以锐化细节重建；将 RAE 与中间层 REPA 蒸馏结合（证明二者互补而非冗余）；并将 DiT 输出重新参数化为 RAE 潜空间中的 x-prediction，从而无需额外训练独立的 AutoGuidance 模型即可“免费”获得引导效果。",
+  "ai_guide": {
+    "tldr": "把视觉大模型最后几层的“语义+细节”融合当作扩散模型的潜空间，同时在网络中间层再做一次表征对齐并直接预测干净特征，让生成模型训练提速十倍以上且省去额外引导模型。",
+    "pain_point": "初代 RAE 只取视觉编码器的最后一层作为潜空间，就像只听电影的一句话剧透而丢掉了画面里的文字和人脸细节；而且它误以为有了语义潜空间就不需要 REPA 对齐，还得额外训一个小模型来做 AutoGuidance 引导，既费算力又拖慢收敛。",
+    "when_to_care": "当你正在构建或升级基于视觉基础模型（VFM）语义潜空间的图像、视频或世界模型扩散系统（尤其是需要高保真文字、人脸重建且希望大幅缩短收敛周期）时，应当重点采用这套方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Improved Baselines with Representation Autoencoders / RAEv2 (Singh et al., 2026)",
+      "metric": "gFID_FDr6_and_EPFID2",
+      "delta": "相较初代 RAE 收敛速度提升 >10 倍；在 ImageNet-256 上仅训练 80 个 epoch 即达到 gFID 1.06；80 个 epoch 时 FDr6 达到 2.17（此前最优方法需 800 个 epoch 才达到 3.26）；EPFID@2 为 35 个 epoch，而初代 RAE 需要 177 个 epoch",
+      "notes": "提出了 EPFID@k（达到无引导 gFID < k 所需的 epoch 数）作为训练效率指标，并彻底省去了独立的 AutoGuidance 模型。"
+    }
+  ],
+  "body": "## 机制原理\n\n`RAEv2` 解决了初代表示自编码器（Representation Autoencoders，`rae-and-va-vae-semantic-diffusion-latents`）中的三个核心瓶颈：\n\n1. **多层表征目标（最后 $k$ 层求和）：** 初代 RAE 仅使用冻结编码器的最后一层输出（会丢失文本和人脸所需的精细局部结构），而 `RAEv2` 将潜空间目标定义为编码器最后 $k$ 层特征之和——无需微调编码器或引入专门的文本/人脸数据集，即可大幅提升重建质量。\n2. **RAE + REPA 的互补性：** 与“将冻结视觉编码器作为扩散潜空间即可替代 `repa-representation-alignment-diffusion`”的传统假设相反，大规模消融实验表明二者高度互补：同一个预训练表征既可以作为**自编码器潜空间**，又可以同时充当**中间层对齐目标**。\n3. **免引导（Guidance-free）`x`-prediction：** 观察到 REPA 在 RAE 潜空间中的行为类似于 `x`-prediction，将 DiT 的输出头重新参数化为直接预测干净的 RAE 潜变量 `x_pred`，即可“免费”获得引导行为，彻底省去了为 AutoGuidance 单独训练第二个较弱模型的开销。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\n\ndef pool_last_k_layers(hidden_states: list[torch.Tensor], k: int = 4) -> torch.Tensor:\n    \"\"\"RAEv2 encoder target: sum the last k frozen VFM layers for richer texture + semantics.\"\"\"\n    assert 1 <= k <= len(hidden_states)\n    stacked = torch.stack([h.float() for h in hidden_states[-k:]], dim=0)\n    return stacked.sum(dim=0)\n\ndef raev2_x_to_v(\n    x_pred: torch.Tensor,\n    z_t: torch.Tensor,\n    t: torch.Tensor,\n    t_clip: float = 0.05,\n) -> torch.Tensor:\n    \"\"\"Re-parameterize x-prediction in RAE latent space to velocity (t=1 clean, t=0 noise).\"\"\"\n    t_v = t.view(-1, *([1] * (z_t.ndim - 1))).float()\n    return (x_pred.float() - z_t.float()) / (1.0 - t_v).clamp_min(t_clip)\n```\n\n## 超参数旋钮与安全默认值\n\n- **汇聚层数（`k`）：** 在启动完整 DiT 训练之前，先围绕重建锐度（特别是渲染文本和小尺寸人脸）对 `k`（通常是最后几个 Transformer block）进行消融实验。\n- **在 RAE 之外保持 REPA 启用：** 将 DiT 的某一中间层对齐到与构建潜空间相同的冻结表征主干网络。\n- **跟踪 `EPFID@k`：** 记录跨越无引导 `gFID < k` 阈值所需的 epoch 数（例如 `EPFID@2`），从而独立于引导调参来衡量真实的收敛效率。\n- **端点截断（`t_clip`）：** 在将 `x_pred` 转换回速度场时，务必在 `float32` 精度下将 `(1 - t)` 截断到远离零的位置（遵循与你所用流调度一致的符号约定）。\n\n## 100 步冒烟测试\n\n- 验证所有被提取的 `k` 个编码器层具有一致的 token 形状 `(B, N, D)`，并在从单层末层切换为最后 $k$ 层求和潜变量后，重新计算经验性的逐通道 `(mean, std)` 归一化统计量。\n- 将 `t = torch.tensor([0.999])` 传入 `raev2_x_to_v`，断言输出中零 `Inf`/`NaN`。\n\n## 权衡、失效模式与规模行为\n\n- **陈旧的潜变量归一化统计量：** 如果直接复用为单层 RAE 潜变量计算的 `(mean, std)`，会在无声无息中破坏多层求和潜变量的信噪比缩放。\n- **与传统 VAE 的兼容性：** 与初代 RAE 类似，`RAEv2` 工作在高通道的 VFM 特征空间中，而不是 4ch/16ch 的 SD/Flux 像素 VAE 潜空间，因此现有的潜空间 ControlNet/LoRA 无法未经修改直接无缝接入。"
+}

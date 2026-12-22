@@ -1,0 +1,11 @@
+{
+  "source_sha": "972d73f2421f45fe",
+  "name": "Chinchilla 计算最优稠密技术栈（70B）",
+  "summary": "计算最优的 70B 稠密 Transformer，在 1.4T Token（每参数 20 Token）上采用匹配训练周期的余弦学习率衰减、AdamW（beta2=0.95）以及带 FP32 主权重的 BF16 计算进行训练，证明此前的前沿大模型严重欠训练。",
+  "ai_guide": {
+    "tldr": "用 70B 参数喂满 1.4T 数据，在相同算力下暴打了参数大 4 倍却没吃饱数据的 Gopher 280B，一举改写了大模型界“只管堆参数”的旧观念，确立了“参数与数据要同步放大（约 1:20）”的经典法则。",
+    "pain_point": "在 Chinchilla 之前，大家以为模型越大就越强，结果造出了几百亿上千亿参数的“大胃王”，却只喂了区区 300B 数据，导致算力性价比极低。Chinchilla 就像精准的营养配比公式，发现同等算力预算下，把模型缩小一点但喂足 4 倍多的数据，效果好得多；同时它还踩出了一个关键工程大坑——纯 BF16 舍入不配 FP32 主权重会悄悄毁掉验证集 Loss。",
+    "when_to_care": "当你手头有固定预训练算力预算、要决定模型参数量和训练 Token 数怎么分配时，Chinchilla 是计算最优的理论基线；不过如果你还关心模型上线后的长期推理成本，现代主流会在此基础上进一步“过度训练”（如 100N–2000N Token）以换取更小更快的部署模型。"
+  },
+  "body": "## 技术栈概览\n\nChinchilla 通过证明一个在 `1.4T` Token 上训练的 `70B` 模型（`D ≈ 20 N`）在同等训练 FLOPs 下全面超越了参数量大 `4×` 的 `Gopher 280B`（`300B` Token），彻底重塑了预训练算力分配方式——这一成果离不开匹配训练总步数的 `cosine-lr-schedule` 以及配备 **FP32 主权重**的 BF16 计算（`bf16-master-weights-stochastic-rounding`；Chinchilla 的一项关键负向实验表明，没有 FP32 主权重或随机舍入的纯就近舍入 BF16 会显著恶化验证损失！）。\n\n## 相比 2024–2026 技术栈的核心差异\n\n- 在生产环境中已被 `overtraining-inference-optimal-scaling`（`100N–2000N` Token）、`wsd-schedule` + `mid-training-annealing-cooldown`、`grouped-query-attention`/`multi-head-latent-attention` 以及 `moe-granularity-scaling-laws` 所取代。"
+}

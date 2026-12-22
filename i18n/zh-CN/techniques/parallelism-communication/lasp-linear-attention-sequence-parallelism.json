@@ -1,0 +1,31 @@
+{
+  "source_sha": "549b21ddb3339fcf",
+  "name": "LASP / LASP+ / LASP-2：线性注意力序列并行（Linear Attention Sequence Parallelism）",
+  "summary": "利用线性注意力的右乘结合律（Q(K^T V)），使上下文并行各卡仅需通信固定大小的循环状态矩阵（O(d_k * d_v)，与序列长度 L 无关），而非传递 K/V 激活块。该系列从点对点环形传递（LASP）演进到 varlen-ring 混合重叠（MiniMax-01 中的 LASP+）以及单次 AllGather 集合通信（LASP-2 / LASP-2H）。",
+  "ai_guide": {
+    "tldr": "专门为“线性注意力”长文本模型设计的并行绝招：显卡之间不再来回倒腾随文本变长而膨胀的 KV 缓存，只传一个大小固定、极轻巧的“摘要状态矩阵”，就算文本拉长到 100 万字，通信量也纹丝不动。",
+    "pain_point": "传统 Softmax 注意力做长序列并行（Ring Attention）时，每张卡都得把整段 K、V 激活发给别的卡，序列越长传得越多。而线性注意力（如 Lightning Attention）可以把前面看过的任意长内容压缩成一块固定大小的记忆矩阵。就像接力读超长小说：传统做法是把前面所有章节的原文复印件传给下一个人；LASP 则是每人把负责章节浓缩成一张固定大小的一页摘要卡传给后面，LASP-2 更是大家同时写出摘要卡，一次全员共享（AllGather）直接拼出完整前情提要。",
+    "when_to_care": "当你训练采用线性注意力或线性+Softmax 混合架构（例如 Lightning Attention、Gated DeltaNet、MiniMax-01 风格的 7:1 混合模型）的超长上下文模型（如 64K–1M tokens）时，LASP-2 / LASP-2H 能极大压缩上下文并行通信开销。"
+  },
+  "observations": [
+    {
+      "source_label": "LASP: Linear Attention Sequence Parallelism（Sun et al., 2024）",
+      "metric": "通信复杂度（communication_complexity）",
+      "delta": "通过 P2P 环形传递结合融合的块内/块间核函数与状态缓存，仅通信固定大小的循环 KV 状态矩阵（与序列长度 L 无关）",
+      "notes": "首个专门面向右乘线性注意力而非 Softmax K/V 块传递的序列并行范式。"
+    },
+    {
+      "source_label": "MiniMax-01 技术报告（LASP+ 生产部署）",
+      "metric": "最大训练与推理上下文（max_train_and_inference_context）",
+      "delta": "通过将 LASP+ 与 Varlen Ring Attention 及专家张量并行（ETP）重叠，在 7:1 混合 Lightning Attention + GQA 的 456B MoE（45.9B 激活参数，11.4T tokens）上实现了 1M-token 训练（以及 4M-token 推理）",
+      "notes": "Varlen Ring Attention 在 10 层 Softmax GQA 锚点层上避免了打包变长因果文档的 padding 浪费，同时 LASP+ 负责其余 70 层线性注意力层。"
+    },
+    {
+      "source_label": "LASP-2 & LASP-2H（Sun et al., 2025）",
+      "metric": "集合通信依赖与混合架构支持（collective_dependency_and_hybrid_support）",
+      "delta": "用对序列长度无关中间状态的单次 AllGather 集合通信取代了串行的点对点环形依赖；LASP-2H 将该设计扩展到了线性+Softmax 混合架构",
+      "notes": "当 CP 并行度增大时，消除了跨 GPU 的串行因果前缀逐跳等待延迟。"
+    }
+  ],
+  "body": "## 核心机制\n\n在标准 Softmax 注意力中，上下文并行（`context-parallelism-ring-ulysses`）必须在 GPU 间搬运大小为 `O(L_chunk * d)` 的 `K` 和 `V` 张量。而带有可结合衰减系数 `gamma` 的线性注意力层，可将 rank `r` 持有的序列块 `c` 分解为两项：\n\n1. **块内项（Intra-chunk，本地）：** 块内因果二次矩阵乘 `(Q_c K_c^T ⊙ M_decay) V_c`，完全在本地计算，零通信。\n2. **块间项（Inter-chunk，跨卡）：** 用查询右乘衰减后的前缀状态 `S_{<c} = Σ_{j<c} decay(c-j) * (K_j^T V_j)`，得到 `Q_c S_{<c}`。\n\n由于无论分块长度 `L_chunk` 有多大，`S_c` 的形状始终固定为 `[H, d_k, d_v]`，序列并行的通信开销因此变得**与序列长度 `L` 无关**：\n\n- **LASP（2024）：** 沿 P2P 环（`rank r → r+1`）依次传递 `S_c`，更新并缓存状态以供反向传播使用（`dS` 沿反方向 `r+1 → r` 流动）。\n- **LASP+（MiniMax-01，2025）：** 生产级协同设计，将线性层的状态传输与**Varlen Ring Attention**（用于稀疏的 Softmax 锚点层，避免打包文档产生 padding 浪费）以及**专家张量并行（ETP）**的 All-to-All 集合通信进行重叠。\n- **LASP-2 / LASP-2H（2025）：** 彻底消除串行环形等待步骤——让每个 rank 并行算出各自的本地衰减块摘要 `KV_r`，随后在 `[CP, H, d_k, d_v]` 上执行**单次 `AllGather`**，并在本地按衰减因子前缀求和得到 `S_{<r}`。`LASP-2H` 将其与混合 Softmax 锚点层无缝组合。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\nimport torch.distributed as dist\n\ndef lasp2_linear_attn_chunk(\n    q: torch.Tensor,      # [B, H, Lc, D]  local chunk queries (bf16)\n    k: torch.Tensor,      # [B, H, Lc, D]  local chunk keys (bf16)\n    v: torch.Tensor,      # [B, H, Lc, Dv] local chunk values (bf16)\n    slope: torch.Tensor,  # [H] per-head decay rate lambda > 0 (fp32)\n    cp_group: dist.ProcessGroup,\n):\n    \"\"\"Conceptual LASP-2 forward: O(D * Dv) AllGather independent of chunk length Lc.\"\"\"\n    B, H, Lc, D = q.shape\n    Dv = v.shape[-1]\n    rank = dist.get_rank(cp_group)\n    world = dist.get_world_size(cp_group)\n\n    pos = torch.arange(Lc, device=q.device, dtype=torch.float32)  # [Lc]\n    # Accumulate state in FP32 to prevent decay/sum underflow across 1M+ tokens\n    k_dec = (k.float() * torch.exp(-slope[None, :, None, None] * (Lc - 1 - pos)[None, None, :, None]))\n    local_kv = torch.matmul(k_dec.transpose(-1, -2), v.float())   # [B, H, D, Dv]\n\n    # Single AllGather of sequence-length-independent state matrices\n    gathered = [torch.empty_like(local_kv) for _ in range(world)]\n    dist.all_gather(gathered, local_kv, group=cp_group)\n\n    # Prefix-sum decayed states strictly before current rank\n    chunk_decay = torch.exp(-slope * Lc).view(1, H, 1, 1)\n    prefix_state = torch.zeros_like(local_kv)\n    for j in range(rank):\n        prefix_state = prefix_state * chunk_decay + gathered[j]\n\n    # Inter-chunk contribution: Q_c @ prefix_state (decayed by position inside chunk)\n    q_dec = q.float() * torch.exp(-slope[None, :, None, None] * (pos + 1)[None, None, :, None])\n    out_inter = torch.matmul(q_dec, prefix_state)\n\n    # Intra-chunk causal contribution (computed with fused Lightning kernel in production)\n    diff = pos[:, None] - pos[None, :]\n    mask = torch.where(diff >= 0, torch.exp(-slope[None, :, None, None] * diff.clamp(min=0)[None, None]), 0.0)\n    out_intra = torch.matmul(torch.matmul(q.float(), k.float().transpose(-1, -2)) * mask, v.float())\n\n    return (out_intra + out_inter).to(q.dtype)\n```\n\n## 超参数旋钮与安全默认值\n\n- **状态精度：** 务必始终以 **FP32**（绝不能用 BF16）累加 `local_kv` 与 `prefix_state`，以确保在 `256K–1M+` tokens 的数百个分块中维持指数衰减精度。\n- **分块对齐：** 线性层必须使用连续分块（contiguous chunking，而非 Zig-Zag！），使 rank 顺序与因果时间顺序一致；仅对 Softmax 锚点层保留 Zig-Zag 或 Varlen Ring Attention。\n- **CP 并行度与头维度：** 当 `Lc >> D`（例如 `Lc >= 4K–16K` 且 `D = 128`）时，LASP-2 优势最为耀眼，此时 `D * Dv` 比 `Lc * D` 小数个数量级。\n- **混合层调度（`LASP-2H` / `LASP+`）：** 在 7:1 线性与 Softmax 混合架构中，将线性层的状态 `AllGather` 与本地块内计算重叠，并仅在 1/8 的 Softmax 模块上运行 `Varlen Ring Attention`。\n\n## 100 步冒烟测试\n\n- 在确定性 `L = 8192` 输入（带随机逐头衰减斜率 `slope > 0`）上用 FP32 对比 `CP = 4` 与 `CP = 1`：前向输出以及对 `Q, K, V` 的梯度相对误差必须小于 `< 1e-4`。\n- 验证显存与通信扩展性：在固定每卡分块长度 `Lc` 的情况下，加倍 `L`（并相应增加 GPU）时，NCCL 报告的单步集合通信字节数必须保持**平稳**（波动在 5% 以内）。\n- 验证文档边界下的反向 `AllGather` / `ReduceScatter` 对称性（在 `cu_seqlens` 边界将 `prefix_state` 置零，防止循环状态跨打包文档泄漏）。\n\n## 权衡、失效模式与规模表现\n\n- **短序列（`L <= 8K`）：** 状态物化与 `AllGather` 启动的固定开销会超过通信节省；此时应关闭 CP 或直接依赖本地融合核函数。\n- **打包文档重置：** 朴素的 LASP/LASP-2 会让循环状态跨越打包文档边界泄漏，必须借助逐块边界标志在文档于某 rank 内部结束时清零传入的前缀贡献。\n- **衰减因子的精度漂移：** 极小的 `slope` 或极大的 `slope * Lc` 会在长分块下导致 BF16/FP16 中的 `exp(-slope * Lc)` 下溢；应在 FP32 下计算衰减掩码与前缀归约（极端衰减下必要时转入对数空间）。\n- **规模与架构耦合：** MiniMax-01 在 `456B / 1M` 上下文验证了 LASP+ 的威力，不过 MiniMax-M2（`arXiv:2605.26494`）后来为了智能体回忆能力（agentic recall）和推理服务栈兼容性回退到了纯 GQA——因此 LASP 只有在底层模型采用可结合线性/衰减层时才能兑现收益。"
+}

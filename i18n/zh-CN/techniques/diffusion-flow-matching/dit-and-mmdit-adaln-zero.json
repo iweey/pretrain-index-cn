@@ -1,0 +1,25 @@
+{
+  "source_sha": "a74d6156e967422f",
+  "name": "扩散 Transformer（DiT adaLN-Zero）与多模态 DiT（MMDiT 双流联合注意力）",
+  "summary": "用通过零初始化自适应层归一化（DiT adaLN-Zero）注入条件的可扩展各向同性 Transformer 取代卷积 U-Net，并在 SD3/Flux 中进一步扩展为 MMDiT——为文本和图像流分别配备独立模态权重，并在带 QK-Norm 的共享联合自注意力中完成融合。",
+  "ai_guide": {
+    "tldr": "把扩散模型的主干从老式卷积 U-Net 换成和大语言模型一样的 Transformer（DiT），并用“零初始化门控”让深层网络起步稳如泰山；升级版 MMDiT 还让文字和图片各用一套专属参数，在注意力层双向对话，大幅提升听懂提示词和画文字的能力。",
+    "pain_point": "过去画图扩散模型都用卷积 U-Net，但 U-Net 放大参数后收益递减，也吃不到大语言模型生态的 FlashAttention、FSDP 等红利。而且传统单向交叉注意力就像画家只听文本“单方面念稿”，很难精准控制复杂排版和图片里的文字拼写。",
+    "when_to_care": "只要你在构建现代图像、视频或音频生成大模型，DiT（类别/简单条件）与 MMDiT（强文本对齐、复杂排版、多模态生成，如 SD3/Flux/Wan）就是当下毋庸置疑的工业界标准架构。"
+  },
+  "observations": [
+    {
+      "source_label": "Scalable Diffusion Models with Transformers: DiT（Peebles & Xie，UC Berkeley/NYU，ICCV 2023）",
+      "metric": "fid_vs_gflops_scaling",
+      "delta": "确立了随 Transformer GFLOPs 增长而平滑遵循幂律的 FID 改善规律（在 ImageNet-256 上达到 FID 2.27）；零初始化 adaLN 残差门控（adaLN-Zero）决定性地优于交叉注意力与标准 adaLN",
+      "notes": "让所有 Transformer 优化技术（FlashAttention、FSDP、QK-Norm、RoPE）都能即刻无缝迁移到图像与视频生成。"
+    },
+    {
+      "source_label": "Scaling Rectified Flow Transformers / SD3 MMDiT（Esser 等人，Stability AI，ICML 2024）",
+      "metric": "prompt_adherence_and_typography",
+      "delta": "用基于独立文本流与图像流权重的双向联合自注意力（MMDiT）取代单向文本→图像交叉注意力，大幅提升了提示遵循度、空间构图与清晰文字渲染能力",
+      "notes": "揭示了当 MMDiT 扩展到高分辨率（1024px）和数十亿参数时，QK-Norm 是**强制必需**的，否则混合文本/图像流会发生注意力熵崩塌！"
+    }
+  ],
+  "body": "## 机制原理\n\n1. **DiT `adaLN-Zero`：** 接收时间步嵌入 `t`（加上类别或池化文本嵌入 `c`），回归出每层 6 个调制向量 `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp)`，其中生成 `gate_msa` 和 `gate_mlp` 的线性层**严格初始化为零**！在第 0 步时，每一个 DiT 块都是精确的恒等映射（`x + 0 * F(...)`），赋予深层网络毫不费力的收敛能力（与 `xavier-kaiming-gpt2-residual-init` 一脉相承！）。\n2. **MMDiT（双流联合注意力 — SD3 / Flux / Wan）：** 不再把文本条件冻结在单向交叉注意力中，MMDiT 维护**两套独立参数流**（文本 token 与图像/视频潜空间 patch 各自拥有独立的 `QKV`、`W_O`、`FFN` 和 `adaLN` 权重），将 `[Q_txt; Q_img]`、`[K_txt; K_img]`、`[V_txt; V_img]` 拼接起来执行**一次共享的双向 FlashAttention**（双流上均加 `qk-norm`！），然后再将注意力输出拆分回各自模态的 FFN。**Flux** 进一步精炼了该设计：前 `1/3` 层使用双流 MMDiT，后 `2/3` 层使用参数更高效的单流并行块！\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass AdaLNZeroModulation(nn.Module):\n    def __init__(self, d_model: int):\n        super().__init__()\n        self.proj = nn.Sequential(nn.SiLU(), nn.Linear(d_model, 6 * d_model))\n        # MANDATORY DiT adaLN-Zero init: guarantees identity residual block at step 0!\n        nn.init.zeros_(self.proj[1].weight)\n        nn.init.zeros_(self.proj[1].bias)\n\n    def forward(self, c: torch.Tensor):\n        return self.proj(c).chunk(6, dim=-1)  # (shift1, scale1, gate1, shift2, scale2, gate2)\n```\n\n## 超参数旋钮与安全默认值\n\n- **务必在 MMDiT（以及高分辨率 DiT）内部开启 `qk-norm`：** Esser 等人（2024）记录了不加 `qk-norm` 的 MMDiT 在高分辨率（`512 -> 1024px`）下发生的灾难性注意力 logit 发散——给 `Q` 和 `K` 加上逐头 `RMSNorm` 彻底根治了该问题（甚至在训练中途热插补救都有效！）。\n- **在 `f = 8` 潜空间上取 patch 大小 `p = 2`：** 可将一张 `1024px` 图像（`128 × 128` 潜变量）转化为 `64 × 64 = 4,096` 个 token（等效 16px patch 步幅）。\n- **2D 轴向 RoPE（`vit-and-navit-native-resolution`）：** 优先使用 2D RoPE 替代固定正弦网格（Flux/SD3.5 做法），以实现任意宽高比泛化。\n\n## 100 步冒烟测试\n\n- 验证第 0 步时 `gate_msa == 0` 且 `gate_mlp == 0`（最终 unpatchify 线性投影层同样应零初始化！），确认 `adaLN` 缩放公式写的是 `(1 + scale) * norm(x) + shift`（绝不是 `scale * norm(x)`，否则第 0 步会把激活直接清零！），并验证从 `256px → 1024px` 切换分辨率时 `max(|Q K^T|/sqrt(d))` 始终保持有界。\n\n## 权衡、失效模式与规模表现\n\n- 相比等宽的单流 DiT，双流 MMDiT 使参数量翻倍（但有效 FLOPs 几乎完全相同，因为约 `256` 的文本长度远小于 `4096` 个视觉 token）——这一设计理念与 `transfusion-and-bagel-unified-ar-diffusion` 中的 MoT 如出一辙！"
+}

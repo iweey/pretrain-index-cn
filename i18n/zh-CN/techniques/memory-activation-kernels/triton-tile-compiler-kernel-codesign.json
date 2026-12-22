@@ -1,0 +1,25 @@
+{
+  "source_sha": "7af525ecf2bc7fb3",
+  "name": "瓦片级内核协同设计编译器（OpenAI Triton 与 AWS Trainium NKI）",
+  "summary": "用嵌入在 Python 中的块/瓦片（block/tile）抽象（GPU 上的 Triton；AWS Trainium NeuronCore 上的 Neuron Kernel Interface / NKI）取代线程/warp 级 CUDA 或底层硬件 ISA 编程。编译器将静态形状的瓦片运算直接降级为融合的共享内存 / SBUF / PSUM DMA 流水线，在异构加速器上解锁自定义 FlashAttention、融合 RMSNorm/RoPE/SwiGLU 以及 MoE 内核。",
+  "ai_guide": {
+    "tldr": "以前写高速 GPU/芯片算子得像绣花一样手动调度成千上万个线程（CUDA 汇编），门槛极高；Triton 和 NKI 这类“瓦片级编译器”让你像写 NumPy 一样用 Python 操作一整块数据瓦片，剩下的线程同步和内存防冲突全交给编译器自动搞定。",
+    "pain_point": "PyTorch 里一个个单独写的小算子会不停读写慢速显存（HBM），浪费 2–4 倍速度；可要手写 CUDA C++ 或专用 AI 芯片汇编去把它们融合成一个内核，换一代硬件就得重新调优好几周。Triton（面向 GPU）和 NKI（面向 AWS Trainium）就像“高阶建筑预制件工厂”：工程师只需用 Python 说明每块预制板（Tile）怎么加工拼接，编译器自动把它翻译成贴合芯片缓存与脉动阵列的极致机器码。",
+    "when_to_care": "当你要为新架构算子（如自定义注意力、融合归一化/激活、细粒度量化或 MoE 路由）突破 HBM 带宽瓶颈，或者需要把前沿大模型高效移植到非 NVIDIA 芯片（如 AWS Trainium / Google TPU Pallas）上时。"
+  },
+  "observations": [
+    {
+      "source_label": "Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations (Tillet, Kung & Cox, MAPL 2019)",
+      "metric": "内核开发效率与吞吐（kernel_productivity_and_throughput）",
+      "delta": "在分块 GEMM 与块算子上追平甚至超越手调厂商库（cuBLAS/cuDNN），同时彻底屏蔽了显式的 warp/线程同步与共享内存存储体冲突（bank conflicts）",
+      "notes": "引入了基于 LLVM 的瓦片中间表示（IR），被 PyTorch Inductor、Liger、FlashAttention 原型及 modded-nanogpt 竞速项目广泛采纳。"
+    },
+    {
+      "source_label": "AWS Neuron Kernel Interface (NKI) 示例库与 Trainium2 硬件栈",
+      "metric": "非 NVIDIA 内核可编程性（non_nvidia_kernel_programmability）",
+      "delta": "将 Triton/NumPy 风格的 Python 瓦片语义直接映射至 NeuronCore 裸机指令，支持显式的 SBUF/PSUM 片上内存层级与异步 DMA 控制",
+      "notes": "无需降级到原始汇编即可在非 NVIDIA 的 Trainium 芯片上开发融合 FlashAttention、MoE 以及自定义归一化/激活内核。"
+    }
+  ],
+  "body": "## 机制\n\n现代加速器（GPU、TPU、AWS Trainium）在逐元素运算、归约、归一化以及注意力掩码算子上绝大多数都处于**HBM 带宽受限（HBM-bandwidth-bound）**状态。将 `RMSNorm → RoPE → Residual` 或 `SiLU(x) * y` 作为独立的 PyTorch/JAX 算子运行，会把完整激活张量一遍遍地写入并读出 HBM。\n\n**瓦片级内核编译器（Tile-level kernel compilers）**（`Triton`、`AWS NKI` 以及 TPU 的 `Pallas`）在高层张量图与底层 SIMT/ASIC 汇编之间提供了一层**中间抽象**：\n\n1. **块/瓦片编程模型（Block/Tile Programming Model）**：每个程序实例操作一个静态形状的 2D/1D **瓦片（tile）**（例如 `[BLOCK_M, BLOCK_K]`），而不是单个标量线程。程序员只需指明*执行哪些*瓦片数学计算以及*融合哪些*瓦片；编译器会自动合成 warp/线程映射、合并访存（coalesced loads）、共享内存布局、消除存储体冲突的重排（bank-conflict swizzling）以及软件流水线。\n2. **GPU 路径（OpenAI Triton）**：将 `@triton.jit` Python 函数经由 Triton-IR → Triton-GPU-IR → LLVM → PTX/cubin（及 AMD ROCm HSACO）编译落地，支撑起 `torch.compile`、`fused-transformer-block-kernels-liger` 和 `fused-chunked-cross-entropy`。\n3. **定制 ASIC 路径（AWS Trainium NKI）**：在 `@nki.jit` 内部沿用 Triton/NumPy 瓦片语法，同时显式暴露 **NeuronCore 的存储层级**：**`HBM`**（片外显存）、**`SBUF`**（状态缓冲区 / 片上 SRAM 暂存器）和 **`PSUM`**（部分和脉动累加缓冲区），并搭配异步 **DMA** 引擎及专用的张量/向量/标量计算引擎。\n\n## 极简净室伪代码\n\n```python\n# Conceptual Triton tile-level fused RMSNorm kernel (eliminates HBM round-trips)\nimport triton\nimport triton.language as tl\n\n@triton.jit\ndef fused_rmsnorm_fwd(X_ptr, W_ptr, Y_ptr, stride_x, N, eps, BLOCK_N: tl.constexpr):\n    row = tl.program_id(0)\n    cols = tl.arange(0, BLOCK_N)\n    mask = cols < N\n\n    # Load entire row tile once from HBM into on-chip registers/SRAM\n    x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)\n    w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)\n\n    # Reduce variance strictly in FP32 inside SRAM (zero HBM intermediates)\n    var = tl.sum(x * x, axis=0) / N\n    rstd = tl.rsqrt(var + eps)\n    y = (x * rstd) * w\n\n    tl.store(Y_ptr + row * stride_x + cols, y, mask=mask)\n```\n\n*（在 AWS Trainium NKI 上，同样的瓦片结构跨 NeuronCore 的分区/自由轴采用 `nl.load(x_hbm)` → 显式 `SBUF` 瓦片运算 / 累加至 `PSUM` 的 `nl.matmul` → `nl.store(y_hbm)`。）*\n\n## 超参数旋钮与安全默认值\n\n- **瓦片形状（`BLOCK_M, BLOCK_N, BLOCK_K`）**：选择与目标芯片原生脉动阵列/Tensor Core 几何尺寸匹配的 2 的幂次（例如 H100/B200 选 `64/128`；Trainium 分区轴选 `128`；TPU v5p→v6e/v7 选 `128→256`）。\n- **`num_warps` 与 `num_stages`（Triton）**：矩阵乘/注意力流水线建议从 `num_warps=4` 或 `8`、`num_stages=2..4` 起步，并通过 `@triton.autotune` 在 `(BLOCK_*, num_warps, num_stages)` 空间内自动调优。\n- **累加精度**：在写回 BF16/FP8 之前，始终在寄存器/PSUM 内部将归约运算（`sum`、`rsqrt`、`softmax` LSE、GEMM 累加器）提升到 **FP32**。\n- **边界瓦片掩码**：只要隐藏维度 `N` 或序列长度 `L` 不是 `BLOCK_N` 的整数倍，就必须显式传入 `mask=..., other=0.0`（softmax 则传 `-inf`）。\n\n## 100 步冒烟测试\n\n- 在对齐形状（`N = 4096`）与非对齐尾部形状（`N = 4099`）上，针对前向输出以及反向输入/权重梯度，与急切模式 FP32 PyTorch/JAX 参考实现验证**严格数值一致性**（BF16 下 `max_abs_diff < 1e-3`，FP32 下 `< 1e-5`）。\n- 检查**寄存器溢出（register spilling）**与**占用率（occupancy）**（`ptxas` 溢出字节数 == 0；对于显存带宽受限的归一化/激活内核，实测 GB/s 应达到峰值 HBM 带宽的 >= 75–85%）。\n- 在开启 `torch.compile` 后重新跑基准测试，避免 Python 封装与内核启动开销掩盖真实的内核加速。\n\n## 权衡、失效模式与规模表现\n\n- **首步编译延迟**：自动调优并 JIT 编译数十种瓦片形状会在启动阶段消耗数分钟，除非在启动大型多节点作业之前对内核进行预热或持久化缓存。\n- **共享内存 / SBUF 溢出**：选取过大的 `BLOCK_N` 或 `num_stages` 会在 GPU 上静默将寄存器溢出到慢速局部内存（或在 Trainium NKI 上抛出硬性 SBUF 容量错误）——使吞吐暴跌 2–5×。\n- **微小内核启动开销与融合权衡**：对于 `< 500M` 的极小模型或小 batch size，跨*多层*融合（或用 CUDA Graphs / `flex-attention-and-regional-compile` 封装）比微调单个瓦片更重要。\n- **跨代硬件漂移**：最优瓦片尺寸**无法**原封不动地跨代迁移（例如 A100 → H100 → Blackwell WGMMA/tcgen05，或 TPU v5p `128×128` → v6e/v7 `256×256` MXU）。"
+}

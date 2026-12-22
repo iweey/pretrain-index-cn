@@ -1,0 +1,31 @@
+{
+  "source_sha": "ecf5b3bb3d37d968",
+  "name": "输出 Softmax z-Loss 正则化（Output Softmax z-Loss Regularization）",
+  "summary": "在交叉熵损失上增加一个针对 log(Z) = logsumexp(logits) 的微小二次惩罚项，使输出 logits 保持在零附近居中，从而避免大规模 BF16 训练下的 Softmax 漂移与发散。",
+  "ai_guide": {
+    "tldr": "给模型输出层加一根极轻的“定位弹簧”，防止所有预测分数的整体基准值在长时间训练中越飘越远，从而避免低精度数值溢出崩盘。",
+    "pain_point": "Softmax 有一个特性：把所有词的打分同时加上 1000，算出来的概率完全不变。但在 BF16 这种精度有限的格式下训练几十万步时，如果这些打分整体悄悄飘到几百甚至几千，指数运算就会丢失小数精度甚至炸掉（就像电子秤如果不归零，秤盘上放了一块 1000 斤的石头，你就再也称不出 1 克盐的差别）。z-Loss 就是在交叉熵旁边轻轻把 `log(Z)` 拉回 0 附近，几乎不改变相对概率，却能稳住数值精度。",
+    "when_to_care": "在 7B 及以上规模、数万亿 Token、BF16/FP8 混合精度的长期预训练（以及多模态或 MoE 模型）中几乎是必备的“低成本保险丝”；在几亿参数的小型短程实验里通常感知不明显。"
+  },
+  "observations": [
+    {
+      "source_label": "ST-MoE（Zoph et al.）",
+      "metric": "training_stability",
+      "delta": "在零质量损失的前提下稳定了 BF16 路由器与输出 Softmax",
+      "notes": "提出了路由器 z-loss，并在 PaLM 及后续 LLM 中普及了输出 z-loss。"
+    },
+    {
+      "source_label": "2 OLMo 2 Furious（AllenAI）",
+      "metric": "logit_drift",
+      "delta": "使用系数 1e-5 在数万亿 Token 训练中阻止了最终 logit 基准漂移",
+      "notes": "在极小规模下呈中性，但在数万亿 Token 长程训练中持续起到保护作用；比 PaLM 的 1e-4 输出 z-loss 小 10 倍。"
+    },
+    {
+      "source_label": "Chameleon: Mixed-Modal Early-Fusion Foundation Models（Meta）",
+      "metric": "logit_drift_and_stability",
+      "delta": "应用系数为 1e-5 的输出 Softmax z-loss（34B 上单独使用，7B 上配合 dropout 使用），成功防止混合模态 logit 发散",
+      "notes": "与 OLMo 2 的 1e-5 输出 z-loss 系数一致。"
+    }
+  ],
+  "body": "## 机制\n\n交叉熵损失对给词表所有 logit 同时加上一个常数 `c` 具有平移不变性（`softmax(z + c) == softmax(z)`）。在数十万步的 BF16 训练过程中，未经正则化的 logits 可能会漂移到很大的正偏移或负偏移，从而降低 Softmax 归一化项 `Z = sum_i exp(z_i)` 的尾数精度。添加 `alpha * (log Z)^2` 可以将 `log Z` 锚定在 `0` 附近，同时不扭曲各类别的相对概率。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef cross_entropy_with_z_loss(logits: torch.Tensor, targets: torch.Tensor, z_coeff: float = 1e-4):\n    # logits: [N, V] in fp32 for reduction stability\n    logits_f32 = logits.float()\n    ce = F.cross_entropy(logits_f32, targets)\n    log_z = torch.logsumexp(logits_f32, dim=-1)\n    z_loss = z_coeff * log_z.pow(2).mean()\n    return ce + z_loss\n```\n\n## 超参数旋钮与安全默认值\n\n- 输出词表 `z_coeff`：`1e-5`（OLMo 2、Chameleon）到 `1e-4`（PaLM）。\n- MoE 路由器 z-loss（不同于输出词表 z-loss，作用于门控 logits）：`1e-3` 到 `1e-2`。\n\n## 100 步冒烟测试\n\n- 将 `mean(logsumexp(logits, dim=-1)^2)` 与 CE 一起记录；确认 `z_loss` 保持在总损失的 `< 1%` 以内，同时阻止 `log_z` 单调漂移。\n\n## 权衡、失效模式与规模表现\n\n- 在 `<500M` 的短程实验中通常呈中性（`~0.000` 差异），因此速通实验（speedrun）往往省略它。\n- 将输出词表 logits 的 `z_coeff` 设得过高（`>= 1e-2`）会人为压平预测分布并损害困惑度（perplexity）。"
+}

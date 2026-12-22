@@ -1,0 +1,11 @@
+{
+  "source_sha": "aa3554a2c6b2b0d5",
+  "name": "HunyuanVideo（2024–2025）双流/单流 DiT 与 SSTA 技术栈",
+  "summary": "与 Wan 2.1 形成鲜明对照的开源视频 DiT 家族：v1.0 将 13B 双流转单流 Transformer 与预训练 MLLM 文本编码器及 3D 因果 VAE 结合；v1.5 精简至 8.3B，引入选择性滑动瓦片注意力（SSTA）与级联超分。",
+  "ai_guide": {
+    "tldr": "腾讯开源的旗舰视频生成模型架构：v1.0 用多模态大模型（MLLM）取代传统 T5 当文本理解大脑，让视频更听懂复杂提示词；v1.5 靠稀疏瓦片注意力把体积减到 8.3B 反而画质更强、出片更快。",
+    "pain_point": "视频生成模型面临两个大坑：一是传统 T5/CLIP 文本编码器对复杂动作、物理关系和长句理解吃力；二是三维时空全注意力计算量随分辨率和帧率暴涨，生成一条 1080p 视频极慢。HunyuanVideo 用 MLLM 文本编码 + 双流转单流 DiT 提升语义遵循，并在 v1.5 用 SSTA 稀疏注意力 + 级联超分把推理成本压下来。",
+    "when_to_care": "如果你想对比开源视频生成两大主流路线（双流转单流 + MLLM 的 HunyuanVideo 对比交叉注意力 + T5 的 Wan 2.1），或者研究视频 DiT 的稀疏注意力加速，这是必看的技术栈。"
+  },
+  "body": "## 技术栈概览\n\nHunyuanVideo 提供了系统性的开源视频基础模型蓝图，在多模态融合拓扑、文本条件编码以及（v1.5 的）稀疏视频注意力方面与 `wan-2-1-video-stack` 形成直接对照。\n\n- **主干网络（v1.0 — 13B）：** **双流转单流 DiT**（受 Flux/SD3 启发的 `dit-and-mmdit-adaln-zero` 谱系）：前段模块在各自独立的模态流中分别处理视频与文本 Token，随后拼接进入统一的单流 Transformer 模块开展深度跨模态交互，并采用 `3d-full-attention-and-mrope-video` 与 `qk-norm`。\n- **文本条件编码：** 用**预训练多模态大语言模型（MLLM）**文本编码器取代独立的 CLIP/T5 编码器，利用仅解码器因果特征（并在 DiT 内部进行双向 Token 细化），搭配辅助池化文本嵌入用于调制——显著提升复杂提示词遵循度与组合推理能力。\n- **因果 3D VAE：** `causal-3d-spatiotemporal-vae`，实现 `4×` 时间压缩、`8×` 空间压缩与 `16` 通道潜空间表示，采用重建损失联合感知/对抗损失训练。\n- **生成目标与课程：** 采用 `rectified-flow-and-logit-normal-sampling` 配合 `classifier-free-guidance-and-conditioning-dropout`（以及用于推理加速的引导蒸馏），经由 `progressive-resolution-fps-video-curriculum` 从图像/短视频逐步扩展至 720p/128 帧视频。\n- **v1.5 升级增量（8.3B，2025 年 11 月）：** 将旗舰主干压缩至 8.3B 参数，同时引入**选择性与滑动瓦片注意力（`sparse-video-dit-attention-sta-svg-radial`，`era: 2025`）**、双语字形感知文本编码，以及高效通达 1080p 的级联视频超分辨率流水线。（注：`year: 2024` 对应 v1.0 发布年份；v1.0 使用稠密 `3d-full-attention-and-mrope-video`，而 `sparse-video-dit-attention-sta-svg-radial` 仅适用于 v1.5，`arxiv:2511.18870`。）\n\n## 相比前代的核心差异\n\n- 证明在开源视频 DiT 中，用**预训练 MLLM 编码器**替代标准 T5/CLIP 文本编码能够带来显著更强的指令遵循、物理/属性绑定与语义连贯性。\n- 在 13B 规模上将 Flux 风格的**双流转单流融合**与完整 3D 因果潜空间结合，验证了图像 MMDiT 的架构经验可以成功迁移到时空视频合成。\n- 在 v1.5 中证实，稀疏瓦片注意力（SSTA）+ 级联超分可让 8.3B 模型以大幅降低的推理延迟超越更大体积的稠密注意力视频生成器。\n\n## 已知未消融 / 混淆因素\n\n- v1.0 同步打包了 MLLM 条件编码、双流转单流模块、引导蒸馏与分层数据过滤，未在全规模上给出与 T5 交叉注意力 DiT 基线（如 `wan-2-1-video-stack`）的孤立消融对比。\n- v1.0 与 v1.5 之间的确切数据集构成、人类偏好对齐过滤阈值以及 Muon/AdamW 步级调度均存在差异。"
+}

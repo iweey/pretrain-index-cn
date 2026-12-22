@@ -1,0 +1,11 @@
+{
+  "source_sha": "02141d530d7c3e0e",
+  "name": "MoE 路由坍缩、负载偏斜与专家并行排障手册",
+  "summary": "当稀疏专家混合（MoE）训练出现“死专家”、专家并行（EP）Rank 显存偏斜爆炸或路由诱发 Loss Spike 时的诊断与修复序列。",
+  "ai_guide": {
+    "tldr": "MoE 模型最怕“旱的旱死、涝的涝死”——所有 Token 蜂拥挤向一两个热门专家，其余专家彻底躺平，既浪费参数又把某张显卡撑爆 OOM；这份 5 步清单能把路由迅速拉回均衡。",
+    "pain_point": "在 MoE 里，路由器就像商场里的电梯调度员：如果用低精度（BF16）算打分，分数一漂移就会死锁成“全员只坐 1 号电梯”，不仅 1 号电梯所在 GPU 直接显存溢出、拖慢全局，其他几十个专家也因为没活干变成了“死参数”。修复的关键是：先把调度员切回 FP32 算准账，换用 DeepSeek 推广的无辅助损失动态偏置均衡（别再让传统 aux loss 跟主任务打架），再把极易偏斜的头 3 层改成稠密层，最后用不丢 Token 的 Dropless 分组矩阵乘兜底。",
+    "when_to_care": "当你首次训练稀疏 MoE 模型、监控到最大/平均专家负载比突破 2.0、出现大量“死专家”，或开启专家并行（EP）后频繁遭遇单卡 OOM 与 All-to-All 通信暴慢时，按这 5 步依次修复即可。"
+  },
+  "body": "## 需立即核查的遥测指标\n\n1. **逐层 `max_expert_load / mean_expert_load`：** 健康均衡的训练位于 `1.05–1.20` 之间。比值 `> 2.0` 表明正发生严重的路由坍缩，并会引发剧烈的 `expert-parallelism-deepep` All-to-All 拖尾或 OOM！\n2. **死专家比例（`load < 0.05 * mean`）：** 重点检查第 `0–2` 层（浅层受 Token 词频分布影响，偏斜程度远高于深层！）。\n3. **路由器 Logit 最大绝对值与熵：** 在 BF16 下爆炸的路由器 Logit 会让 Softmax/Sigmoid 饱和为独热（one-hot）死路由。\n\n## 有序修复阶梯\n\n1. **强制路由器与偏置计算使用 FP32（`fp32-precision-islands-and-wd-masks`）：** 路由器线性投影、Softmax/Sigmoid 以及动态偏置更新**必须**在 FP32 中执行，且偏置项设置 `wd = 0`。\n2. **切换至 `aux-loss-free-moe-balancing`（并移除相互冲突的 `moe-aux-load-balance-loss`！）：** 加入不可微的逐专家偏置微调（`gamma = 1e-3`，并在最后 5% 冷却期冻结为 `0.0`），*仅*在 `topk` 选择阶段生效（切勿作用于专家输出权重！），外加一个极小的 `1e-4` 序列级均衡保护项。\n3. **添加路由器 `z-loss`（`1e-3`）：** 若路由器 Logit 本身持续上漂突破 `±20`，增加轻量级的路由器 z-loss 惩罚。\n4. **将第 `0–2` 层设为稠密层（`moe-granularity-scaling-laws`）：** 如果坍缩仅发生在最前面的几层，请直接将第 `0–2` 层改为稠密 FFN（DeepSeek-V3 的标准做法！）。\n5. **切换至无丢弃分组 GEMM（Dropless Grouped GEMM，`expert-parallelism-deepep`）：** 取消固定 `capacity_factor` 的 Token 丢弃机制，防止瞬态负载波动污染梯度。\n"
+}

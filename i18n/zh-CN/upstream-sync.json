@@ -1,0 +1,8 @@
+{
+  "upstream_repo": "Sudhendra/pretrain-index",
+  "upstream_branch": "main",
+  "synced_commit": "eba0034d774ee3c9dbd188e24c0a42f762975a8e",
+  "synced_at": "2026-12-20",
+  "language": "zh-CN",
+  "notes": "Overlay localization synced against upstream main. Upstream English Markdown files remain untouched to minimize future merge conflicts."
+}

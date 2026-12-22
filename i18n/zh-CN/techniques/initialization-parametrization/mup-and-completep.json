@@ -1,0 +1,31 @@
+{
+  "source_sha": "1486afa3359018a0",
+  "name": "最大更新参数化（μP / μTransfer）与 CompleteP",
+  "summary": "随模型宽度（μP）和深度（CompleteP）按数学规律缩放初始化方差、学习率与残差乘子，使在极小代理模型上调出的最优超参数可以零样本直接迁移到数十亿参数大模型——但实战中必须避开 AdamW 权重衰减耦合的关键陷阱。",
+  "ai_guide": {
+    "tldr": "一套按模型宽度和深度自动换算初始化与学习率的公式，让你在几千万参数的小模型上花零头算力调好超参，就能直接套到几十亿、几百亿大模型上而不跑偏。",
+    "pain_point": "大模型训练一次动辄几百万美元，根本烧不起钱去做网格搜超参；但按传统标准参数化（SP），你在 40M 小模型上搜出的最佳学习率直接搬到 7B 大模型上十有八九会爆炸或欠拟合，因为模型一变宽、变深，每层激活值和更新幅度的尺度全都乱了。μP 和 CompleteP 就像造桥时的“相似比例尺力学公式”：先在风洞里用 1:100 的微缩模型把参数调到最优，再严格按比例换算每根钢梁的粗细和承重，直接盖真桥也能一次成功。但要切记 PyTorch 默认 AdamW 的 weight decay 是乘在 lr 上的，调小了隐藏层 lr 却忘了反手把 wd 乘回去，比例尺就会彻底失效！",
+    "when_to_care": "几乎适用于所有需要从几千万/几亿参数小代理实验平滑扩展到 1B–100B+ 目标模型的预训练项目；尤其在你预算有限、只能用小模型做架构与超参消融时，μP + CompleteP（搭配独立 weight decay）是最稳妥的工程放大器。"
+  },
+  "observations": [
+    {
+      "source_label": "Tensor Programs V: μTransfer（Yang 等，Microsoft）",
+      "metric": "零样本超参迁移（zero_shot_hp_transfer）",
+      "delta": "将在 40M 代理模型上调出的最优学习率、初始化尺度与调度策略直接迁移至 6.7B GPT-3（仅耗费 7% 调参算力），表现超越标准参数化基线",
+      "notes": "要求注意力缩放改为 1/d_head（而非 1/sqrt(d_head)）、隐藏层学习率按 1/width_mult 缩放，以及输出头按 1/width_mult 缩放。"
+    },
+    {
+      "source_label": "Don't be lazy: CompleteP（Dey 等，Cerebras）",
+      "metric": "等 FLOP 计算效率与深度迁移（isoflop_compute_efficiency_and_depth_transfer）",
+      "delta": "实现了宽度与深度的同步超参迁移且避免深层进入惰性学习，在深长宽比架构上取得 12%–34% 的计算效率提升",
+      "notes": "按 1/L^alpha（alpha=1 并搭配 CompleteP 的 LR/WD 规则）重缩放残差分支，而非可能把深层推入惰性特征学习的朴素 Depth-μP（1/sqrt(L)）。"
+    },
+    {
+      "source_label": "Weight Decay May Matter More Than μP in Practice（ICLR 2026）",
+      "metric": "学习率迁移机制（lr_transfer_mechanism）",
+      "delta": "表明 μP 的几何对齐假设主要在训练早期成立；在长周期训练中，独立的 AdamW 权重衰减平衡态主导了跨宽度的学习率迁移",
+      "notes": "极其关键的实战坑点：使用标准耦合（非独立）的 AdamW 权重衰减会破坏干净的 μP 学习率迁移！"
+    }
+  ],
+  "body": "## 机制\n\n在标准参数化（Standard Parametrization，SP）下，随着隐藏层宽度 `d` 增大，最优学习率会不可预测地偏移（从 `O(1/sqrt(d))` 到 `O(1/d)`），且隐藏层激活值会漂移至爆炸区或核/惰性（lazy）区。**μP** 相对于基准宽度 `d_base`（定义宽度倍率 `m_d = d / d_base`）来缩放初始化方差、学习率以及输出/注意力乘子，从而使每层每步的特征更新量 `Δh` 在所有宽度下始终保持 `Θ(1)`：\n- **Embedding / 输入层：** 初始化 `σ_base`，学习率 `η_base`（不做 `1/m_d` 缩放）。\n- **隐藏层 2D 矩阵：** 初始化 `σ_base / sqrt(m_d)`，AdamW 学习率 `η_base / m_d`。\n- **Unembedding / `lm_head`：** 初始化为 `0`（或 `σ_base / m_d`），输出乘以 `1 / m_d`，AdamW 学习率 `η_base / m_d`。\n- **注意力点积：** 在扩展 `d_head` 时改按 `1 / d_head` 缩放（而非 `1 / sqrt(d_head)`）。\n\n**CompleteP** 将 μP 进一步推广至**深度 `L`**（`m_L = L / L_base`），按 `m_L^(-alpha)` 缩放残差相加项，同时配套感知深度的 AdamW 学习率、`eps` 与独立权重衰减规则，使深层网络始终停留在非惰性的特征学习状态。\n\n## 极简净室伪代码\n\n```python\n# Core μP AdamW parameter-group LR & independent weight decay setup\ndef build_mup_param_groups(model, base_lr: float, base_wd: float, width_mult: float):\n    # Independent WD: scale wd_effective = base_wd (so actual decay per step is lr * wd / lr_scale)\n    # In standard PyTorch AdamW, update applies (1 - lr * wd), so to keep decay rate constant across\n    # hidden layers whose lr is base_lr / width_mult, multiply wd by width_mult!\n    hidden_2d, embed_and_1d = [], []\n    for name, p in model.named_parameters():\n        if not p.requires_grad:\n            continue\n        if p.ndim == 2 and \"embed\" not in name and \"lm_head\" not in name:\n            hidden_2d.append(p)\n        else:\n            embed_and_1d.append(p)\n    return [\n        {\"params\": embed_and_1d, \"lr\": base_lr, \"weight_decay\": 0.0},\n        {\"params\": hidden_2d, \"lr\": base_lr / width_mult, \"weight_decay\": base_wd * width_mult},\n    ]\n```\n\n## 超参数旋钮与安全默认值\n\n- **独立权重衰减陷阱（最常见的 μP Bug！）：** 标准 PyTorch `AdamW` 会把 `weight_decay` 乘以 `lr`。如果你把隐藏层学习率除以 `m_d`，却没有把 `weight_decay` 同步乘以 `m_d`，那么模型放大后实际衰减率就会缩小 `1/m_d`，从而**彻底破坏学习率迁移**！\n- **Adam `eps` 缩放：** 保持 `eps` 足够小（`<= 1e-8`，或按 `1/m_d` 同步缩小 `eps`），避免宽模型下较小的梯度 RMS 被 `eps` 淹没。\n\n## 100 步冒烟测试（坐标检查 Coordinate Check！）\n\n- 在相同的数据 batch 上跨 3 个宽度（`d = 256, 512, 1024`）运行 10 步，绘制每一层（`embed`、`attn`、`mlp`、`logits`）的**平均绝对激活值 `mean(|h_l|)`** 与**平均绝对更新量 `mean(|Δh_l|)`**。在正确的 μP 实现下，3 条不同宽度的曲线应当**紧密重合**；只要有任何一条曲线随宽度发散，就说明某个缩放因子或权重衰减规则写错了！\n\n## 权衡、失效模式与规模行为\n\n- μP 本身能很好地迁移**宽度**，但无法单独迁移 Token 训练周期（`D`）扩展——当 Token 预算从 `10B` 扩展到 `10T` 时，最优峰值学习率仍会随周期 `D` 温和衰减，需要单独建模或配合 WSD / Step Law。\n- 使用 `muon-optimizer` 时，其天然的谱范数缩放（`sqrt(fan_out / fan_in)`）会自动为 2D 矩阵实现近似于 μP 的宽度缩放效果！\n"
+}

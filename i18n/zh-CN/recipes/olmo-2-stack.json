@@ -1,0 +1,11 @@
+{
+  "source_sha": "d7ddb527600ad6c4",
+  "name": "OLMo 2 开源稳定性与模型融合（Souping）技术栈（7B / 13B / 32B）",
+  "summary": "完全开源科学的稠密模型配方，详实记录了多万亿 Token 规模的受控稳定性消融实验：子层后 RMSNorm 重排、QK-Norm、输出 z-loss、AdamW（beta2=0.95）、线性退火以及多分支冷却模型融合（Souping）。",
+  "ai_guide": {
+    "tldr": "OLMo 2 是大模型训练界最坦诚的“防炸炉指南”：AllenAI 把自己踩过的 Loss Spike 坑和修复方案全盘公开，总结出了一套稳如泰山的稠密模型训练组合拳。",
+    "pain_point": "训练 10B 以上的大模型跑着跑着突然 Loss 飙升（炸炉），是很多团队的噩梦，但商业公司通常只报喜不报忧。OLMo 2 就像一份公开的飞行黑匣子复盘报告：通过把 RMSNorm 移到残差分支的子层后面、加上 QK-Norm 和 z-loss、把 AdamW 的 beta2 调到 0.95，彻底按住了梯度毛刺；最后还把 3 条不同退火分支的模型权重直接取平均（Model Souping），就像请三位侧重点不同的名师合写一份终极笔记，免费白嫖了一波全基准涨分。",
+    "when_to_care": "当你自己从零训练 7B–32B 稠密模型、反复被中后期 Loss Spike 和梯度爆炸折磨，或者想用最低成本通过退火 + 权重平均压榨模型最终上限时，直接照抄 OLMo 2 的稳定性默认值最稳妥。"
+  },
+  "body": "## 技术栈概览\n\nOLMo 2 是信息密度最高的公开预训练参考之一，因为 AllenAI 在发布最终优胜配方的同时，也如实公开了失败的实验与 Loss Spike 排查过程：引入 `qk-norm`、`z-loss`、重排后的 RMSNorm（位于残差分支内的注意力/MLP 子层之后）、严格的 FP32 归一化/损失数值卫生管理，以及 `checkpoint-averaging-wsm`（对 3 条独立退火分支进行均匀模型融合 / souping）。\n\n## 相比上一代的核心差异\n\n- 通过叠加 `qk-norm` + `z-loss` + `adam-beta2-095-eps-tuning` + 归一化重排，彻底消除了困扰 OLMo 1 的中后期反复梯度尖峰（gradient spikes）。\n- 推广了多分支中训练退火（`wsd-schedule` 冷却）后接均匀 FP32 模型融合（`checkpoint-averaging-wsm`）的做法，带来了稳定且零额外推理成本的基准得分提升。\n"
+}

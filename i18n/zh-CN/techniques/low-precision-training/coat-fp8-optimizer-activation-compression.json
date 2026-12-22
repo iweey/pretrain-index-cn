@@ -1,0 +1,25 @@
+{
+  "source_sha": "a856d2c1c13a0594",
+  "name": "COAT：FP8 优化器状态与混合粒度激活压缩",
+  "summary": "利用面向窄分布优化器动量的动态范围扩展（Dynamic Range Expansion）以及混合粒度激活量化（线性 GEMM 采用逐张量、非线性算子采用逐组），将 Adam 优化器状态与保存的激活值一并压缩至 FP8。相比 BF16 将端到端训练显存降低约 1.54 倍、训练速度提升约 1.43 倍。",
+  "ai_guide": {
+    "tldr": "不只把矩阵乘法压成 FP8，还通过“先非线性拉伸再量化”和“线性粗切、非线性细切”的组合拳，把吃显存大户 Adam 优化器状态和中间激活值也全部塞进 FP8，省出近 35% 显存并提速超 40%。",
+    "pain_point": "普通 FP8 训练只加速了矩阵乘法，但真正撑爆显存的两大巨头——Adam 优化器里的动量状态 `m_t`/`v_t` 和留给反向传播的非线性层激活——依然躺在高占用的 FP32/BF16 里。之所以不敢直接把 `m_t`/`v_t` 塞进 FP8，是因为它们的数值挤在极窄的区间里，直接量化会浪费掉 FP8 大部分刻度；COAT 先用一个幂次函数 `|s|^k` 把挤成一团的数值均匀“拉展”铺满 FP8 的全部刻度再量化（动态范围扩展 DRE），取出时再反向还原。就像寄快递前先用真空袋把蓬松大衣和零碎物件分门别类压缩，塞进小一号箱子，既省运费（显存）又加快装卸（带宽）。",
+    "when_to_care": "适合在 Hopper（H100/H200）等 FP8 显卡上受限于显存容量（尤其是中小集群、较长上下文或大 batch）且使用 Adam/AdamW 优化器的团队；但如果是卡数充裕、FSDP 显存富余的万亿 Token 前沿任务，需警惕 FP8 压缩二阶矩 `v_t` 带来的后期稳定性风险。"
+  },
+  "observations": [
+    {
+      "source_label": "COAT（ICLR 2025）",
+      "metric": "相较 BF16 的端到端显存与速度（end_to_end_memory_and_speed_vs_bf16）",
+      "delta": "相比 BF16 实现约 1.54 倍端到端显存缩减与约 1.43 倍训练加速，且精度几乎无损",
+      "notes": "结合了动态范围扩展（在将 Adam 的 m_t 与 v_t 矩量化到 FP8 前施加幂律变换）以及混合粒度激活量化（线性层逐张量、非线性层细粒度逐组）。"
+    },
+    {
+      "source_label": "NVlabs/COAT 官方代码库",
+      "metric": "开源实现（open_source_implementation）",
+      "delta": "提供支持动态范围扩展的 FP8 AdamW 以及混合粒度激活保存的 Triton/CUDA 算子",
+      "notes": "专为补齐 FP8 Tensor Core GEMM 引擎短板而打造，直击标准 FP8 线性层未触及的非 GEMM 显存瓶颈。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准 FP8 训练配方（如 Transformer Engine 的 `DelayedScaling` 或 `Float8CurrentScaling`）仅量化矩阵乘法的操作数，留下了两个庞大的 HBM 显存消耗大户未加压缩：\n1. **优化器状态**：FP32 的 AdamW `m_t` 与 `v_t` 缓冲区占用 8 字节/参数（加上主权重常达 12–16 字节/参数）。\n2. **非线性激活值**：LayerNorm/RMSNorm、SwiGLU 和残差操作留待反向传播使用的输出往往被迫留在 BF16，因为粗粒度逐张量 FP8 会摧毁它们高度偏斜的分布。\n\n直接把 Adam 动量朴素量化到 FP8 会惨败，因为 `m_t`、尤其是 `v_t` 横跨多个数量级且数值紧密聚簇，严重浪费了 FP8 非均匀的指数/尾数网格。**COAT** 通过让量化数学精确匹配每类张量的分布特征，释放了全栈 FP8 显存效率。\n\n## 机制与净室架构\n\nCOAT 引入了两种互补机制：\n1. **面向优化器状态的动态范围扩展（Dynamic Range Expansion，DRE）**：在按组将优化器状态 `s`（Adam `m_t` 或 `v_t`）量化进 FP8 之前，先施加带符号幂律扩展 `f(s) = sign(s) * |s|^k`（超参数 `k` 按一阶/二阶矩分别标定，将聚簇的幅值均匀摊开到 FP8 的各个指数区间），再做逐组缩放量化。在 `adamw.step()` 读取状态时，于融合 Triton/CUDA 优化器算子内部直接施加精确逆变换 `f^{-1}(q) = sign(q) * |q|^{1/k}`，确保额外的 FP32 中间结果永不落盘 HBM。\n2. **混合粒度激活量化（Mixed-Granularity Activation Quantization）**：将线性层输入以**逐张量 FP8**保存（直接对齐 FP8 Tensor Core GEMM，避免额外重量化），同时将非线性层激活（LayerNorm、激活函数、门控乘积）以**细粒度逐组 FP8**（`1×G` 分组缩放）保存，在不损害梯度的前提下保留重尾通道。\n\n```python\nimport torch\n\ndef dre_quantize_fp8(\n    state: torch.Tensor,\n    k: float = 0.5,\n    group_size: int = 128,\n    fp8_max: float = 448.0,\n    dtype=torch.float8_e4m3fn,\n):\n    \"\"\"Clean-room Dynamic Range Expansion (DRE) for Adam moments.\"\"\"\n    orig_shape = state.shape\n    flat = state.float().reshape(-1, group_size)\n    # Expand clustered magnitudes across FP8 exponent grid\n    expanded = flat.sign() * flat.abs().clamp(min=1e-30).pow(k)\n    amax = expanded.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)\n    scale = amax / fp8_max\n    q = (expanded / scale).clamp(-fp8_max, fp8_max).to(dtype)\n    return q.reshape(orig_shape), scale.squeeze(-1), orig_shape\n\ndef dre_dequantize_fp8(\n    q: torch.Tensor, scale: torch.Tensor, k: float = 0.5, group_size: int = 128\n) -> torch.Tensor:\n    expanded = q.float().reshape(-1, group_size) * scale.unsqueeze(-1)\n    return (expanded.sign() * expanded.abs().pow(1.0 / k)).reshape(q.shape)\n```\n\n## 实战踩坑与代码/论文差异\n\n- **Adam 的 `v_t` 比 `m_t` 脆弱得多**：`v_t` 中微小的舍入或下溢误差位于分母 `1 / (sqrt(v_t) + eps)` 之中，会直接引爆罕见/低梯度参数的有效更新步长（在 `smooth-swiglu-fp8-outlier-mitigation` 中也得到了独立印证）。一旦观察到后期尖峰，在放弃 FP8 `m_t` 之前，应先将 `v_t` 回退到 BF16/FP32（或调低 `k` / 改用更小组大小的 `E5M2`）。\n- **`pow(k)` 内部的零值截断**：由于 `0 < k < 1` 时 `x^k` 的导数在 `0` 处发散，务必在融合算子内显式处理 `state == 0`（`sign(0) = 0`），并用 `clamp(min=eps)` 防范 NaN/Inf。\n- **Python 中 `pow(k)` 的开销**：上述伪代码仅供原理示意；如果不把 DRE 与量化融合进 AdamW 的 Triton/CUDA 算子，`expanded` 的 HBM 读写流量会同时抵消显存和速度收益。\n- **重量化边界错位**：确保直接喂给 FP8 GEMM 的非线性算子输出不会发生无意义的二次量化——为线性输入保留逐张量视图，而将逐组视图严格用于仅服务于反向传播的激活依赖。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 说明 |\n|---|---|---|\n| `optimizer_state_dtype` | `E4M3`（配合 DRE） | 若长周期出现尖峰，对 `v_t` 改用 `E5M2` 或回退 BF16 |\n| `dre_exponent_k` | 按矩（`m_t`、`v_t`）分别调优 | 通常 `0 < k < 1` 以压平动态范围（如 `0.25–0.75`） |\n| `opt_group_size` | `128` | 更小的组（`32–64`）精度更高，但缩放元数据开销增大 |\n| `act_linear_granularity` | `per-tensor` | 匹配 Hopper FP8 Tensor Core 数据布局 |\n| `act_nonlinear_granularity` | `per-group` | 保留归一化层与门控 FFN 中的异常值 |\n\n## 100 步冒烟测试\n\n- 验证 GPU 峰值 HBM 相对 BF16 有显著下降（视 batch/上下文长度而定，优化器 + 激活部分约降 30–40%）。\n- 相对 FP32-AdamW + BF16 激活跑一次 200 步 A/B 对比：同时检查 Loss 差值（相对差 `< 0.3%`）以及逐层比率 `||m_t / (sqrt(v_t) + eps)||`，确保小梯度参数（偏置、归一化层、罕见 Embedding）没有因 `v_t` 下溢而出现更新膨胀。\n\n## 何时不要使用\n\n- 在拥有数百张 GPU、FSDP 分片后 HBM 已十分充裕的多万亿 Token 前沿训练中——为了相对 BF16 优化器状态多省下 2–4 字节/参数去承担 FP8 `v_t` 的稳定性风险往往得不偿失。\n- 使用非 Adam 优化器（`Muon`、`Lion`、`Adafactor`）时，其状态统计分布与 `m_t`/`v_t` 截然不同。\n- 当你的环境无法运行自定义融合 Triton/CUDA 优化器算子时（纯 PyTorch 会退化为缓慢的 FP32 临时张量）。\n"
+}

@@ -1,0 +1,11 @@
+{
+  "source_sha": "48cef8209e234cc0",
+  "name": "GPT-3（2020）175B 稠密自回归技术栈",
+  "summary": "首个前沿规模的稠密仅解码器 Transformer（96 层、d_model=12288、Pre-LN、交替稠密与局部带状稀疏注意力、3.2M Token 批次、余弦学习率），首次展示了涌现式少样本上下文学习能力。",
+  "ai_guide": {
+    "tldr": "把 GPT-2 暴力放大 100 倍参数到 175B，意外敲开了“不用微调、光靠给几个例子提示词就能干活（In-Context Learning）”的新时代大门，并定下了沿用多年的 AdamW 超参数配方。",
+    "pain_point": "在 GPT-3 之前，AI 每做一个新任务都要收集标注数据重新微调模型。GPT-3 证明只要把自回归语言模型做到足够大、喂入经过去重与高质量重加权的 300B 语料，并配合大批次预热（32K→3.2M）和 `beta2=0.95`，模型就能在推理时靠几句示例“即学即用”。",
+    "when_to_care": "理解现代大模型历史必看的一站：今天许多训练脚本里默认写死的 `beta2=0.95`、`wd=0.1`、批次大小线性预热以及数据去重/基准防污染流程，几乎都直接源自 GPT-3。"
+  },
+  "body": "## 技术栈概览\n\nGPT-3 将 GPT-2 仅解码器蓝图（`gpt-2-stack`）在参数量上放大逾 100 倍、在 Token 量上放大约 30 倍，旨在检验单纯的规模扩展能否在不更新梯度的情况下催生零样本与少样本任务泛化能力。\n\n- **架构：** 96 层、`d_model=12288`、96 个注意力头（`d_head=128`）、`d_ff=49152` 搭配 `gelu-and-silu-smooth-activations`、`context=2048`、可学习 `absolute-sinusoidal-and-learned-pe`、标准 **Pre-LN LayerNorm**（非 RMSNorm；因仓库无独立 Pre-LN LayerNorm 节点故未列于 `techniques:`），以及交替排布的稠密注意力与局部带状稀疏注意力层（Sparse Transformer 模式）。\n- **分词与数据：** 50,257 字节级 BPE 词表（`bpe-and-vocab-scaling`）；300B 训练 Token 经分类器质量过滤和模糊 Spark MinHashLSH 去重（比 2021 年的 `minhash-and-exact-deduplication` 参考节点早一年）后，按非均匀权重采样自过滤后 Common Crawl（60%）、WebText2（22%）、Books1（8%）、Books2（8%）和 Wikipedia（3%）（取自 Brown et al. 2020 表 2.2 的四舍五入百分比，总和为 101%）。\n- **优化：** `adamw-decoupled`（`beta1=0.9`，`beta2=0.95`，`eps=1e-8`，`wd=0.1`，梯度裁剪 `1.0`），峰值 `lr=6e-5`（在 125M 至 175B 的 8 档模型阶梯中单调递减），`cosine-lr-schedule` 在前 260B Token 衰减至峰值的 10%，最后 40B Token 保持 10% 恒定学习率；搭配 `critical-batch-size-and-batch-warmup`，在 4B–12B Token 内将批次大小从 32K 线性爬坡至 3.2M Token。\n- **系统：** 在微软 Azure V100 集群上采用模型/张量并行与零 Dropout 训练（大部分网页 Token 仅单轮遍历）。\n\n## 相比前代的核心差异\n\n- 证明将稠密自回归语言模型扩展至 175B 可解锁强大的零样本、单样本与少样本上下文学习能力，推动整个领域从“任务专属微调”转向“提示词工程”。\n- 确立了 `beta2=0.95` + `wd=0.1` + 批次大小预热（`32K -> 3.2M` Token）的经典优化配方，被此后数年的几乎所有稠密大模型原封不动沿用。\n- 凸显了精选数据集重加权（相比原始 Common Crawl 大幅上采样 WebText2、书籍与维基百科）的重要性，并引入了显式的 n-gram 基准测试防污染审计。\n\n## 已知未消融 / 混淆因素\n\n- 参照后来的 `chinchilla-stack` 与 `llama-3-stack` 缩放规律来看属于严重欠训练（仅 1.7 Token/参数，而后续标准为 20–1000+ Token/参数）。\n- 交替 Sparse Transformer 注意力层在未与纯稠密注意力做 175B 受控消融的情况下便直接上线，此后直到 2025 年前，主流前沿模型几乎全部回退到纯稠密（或 GQA/MLA/混合）注意力。\n- 原始 13-gram 防污染脚本存在一处 Bug 导致残留了部分基准重叠，这也催生了后来技术报告中更加严格的 `benchmark-decontamination-and-canary-probes` 审计协议。"
+}

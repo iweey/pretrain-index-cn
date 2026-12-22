@@ -1,0 +1,11 @@
+{
+  "source_sha": "a172a2443714f0c5",
+  "name": "Gemma 3（2025）局部/全局多模态 + QAT 技术栈",
+  "summary": "轻量级开源多模态模型家族（1B–27B，4B 及以上支持 ≥128K 上下文），融合 5:1 局部-全局交替注意力、QK-Norm、冻结 SigLIP 视觉编码器（Pan & Scan 动态裁剪）、Logit 蒸馏以及 5K 步量化感知训练（QAT）。",
+  "ai_guide": {
+    "tldr": "专门为“单张消费级显卡也能跑 128K 长文本 + 看图”打造的轻量级多模态家族：把 6 层注意力里的 5 层改成局部滑窗省显存，再配上官方 QAT 量化，让 INT4 精度几乎不掉点。",
+    "pain_point": "普通大模型一旦支持 128K 长上下文，KV Cache 显存瞬间撑爆单张家用显卡；此外，端侧部署常用的 4-bit 量化往往会明显损伤小模型智商。Gemma 3 用 5:1 的局部滑窗（仅看 1024 字）加 1 层全局注意力大幅瘦身 KV 缓存，并在训练收尾用 5000 步 QAT 提前适应量化噪声，一举兼顾长文本、图文理解与轻量化部署。",
+    "when_to_care": "当你的目标是在单卡工作站、笔记本或端侧设备部署 1B–27B 的长上下文多模态模型，或者想参考如何把冻结视觉编码器与官方 QAT 流程做成生产级开源交付物时，Gemma 3 是极佳范本。"
+  },
+  "body": "## 技术栈概览\n\nGemma 3 以消费级/单 GPU 部署与 128K 上下文为首要目标，在四种尺寸（1B 纯文本，以及 4B、12B、27B 多模态）上提供原生图像理解能力。\n\n- **架构：** 稠密 Transformer，采用 `grouped-query-attention`、**5:1 交替局部-全局注意力**（`sliding-window-and-hybrid-local-global-attention`：每 5 层 1,024-Token 滑动窗口局部注意力搭配 1 层全局注意力）、以 `qk-norm` 取代注意力 Logit 软截断（soft-capping）、沿用 Gemma 2 的 `zero-centered-rmsnorm`（注意力/FFN 前后三明治归一化排布），以及解耦的 RoPE 基频（局部层 `10K`，全局层 `1M`）。\n- **多模态视觉前端：** 定制 **SigLIP** 视觉编码器（`clip-and-siglip-contrastive-pretraining`，约 400M 参数，在语言模型训练期间保持冻结），搭配 *Pan & Scan* 动态裁剪算法，将高分辨率或非正方形图像压缩为每个裁剪块固定 256 个软视觉 Token。\n- **数据与训练目标：** 支持 140+ 种语言的 262K SentencePiece 词表；分别在 2T（1B）、4T（4B）、12T（12B）和 14T（27B）多模态/多语言 Token 上，通过源自更大教师模型的 `pretraining-logit-distillation`（按教师概率加权每 Token 采样 256 个 Logit）进行预训练，先在 32K 长度预训练，再对 4B/12B/27B 通过 RoPE 扩展至 128K。\n- **量化感知训练（QAT）：** 官方在预训练后执行约 5,000 步 `late-stage-qat-paretoq-cooldown`，对齐未量化模型的输出概率分布，直接发布高竞争力的逐通道 `int4`、逐块 `int4` 与切换式 `FP8` 权重。\n\n## 相比前代的核心差异\n\n- 相比全全局注意力的稠密模型（`llama-3-stack`），通过 5:1 局部（1024）/全局交替注意力与双 RoPE 基频大幅削减长上下文 KV 缓存显存开销，将边缘端与工作站推理的显存占用牢牢控制在可控范围内。\n- 将 Gemma 2 的注意力 `logit-softcapping` 替换为 `qk-norm`，在不牺牲稳定性的前提下解锁了对 FlashAttention 算子的完全兼容。\n- 将教师蒸馏的官方 QAT 权重（`int4`/`FP8`）作为一级正式交付物发布，显著缩小了端侧量化推理与 BF16 参考权重之间的质量差距。\n\n## 已知未消融 / 混淆因素\n\n- Gemma 3 同步更改了局部/全局层比例（Gemma 2 的 1:1 → Gemma 3 的 5:1）、滑动窗口跨度（4096 → 1024）、注意力稳定机制（软截断 → QK-Norm）、多模态数据配比及 Token 总量；官方未公开每一对变量在大规模下的孤立消融。\n- 用于 `pretraining-logit-distillation` 的确切教师架构与训练预算仍属闭源机密，增加了外部从零干净复现的难度。"
+}

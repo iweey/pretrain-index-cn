@@ -1,0 +1,31 @@
+{
+  "source_sha": "68d015e5ba32f1a3",
+  "name": "欠训练“故障词元（Glitch Token）”检测与预分词正则漂移防护",
+  "summary": "检测那些混入分词器合并表（例如罕见用户名或 HTML 残留）或变得不可达、但在预训练语料中几乎从未出现过的词表行——它们会在权重衰减下坍缩并在推理时引发离奇输出；同时防范因分词库版本差异导致的隐蔽预分词正则漂移，避免预训练与线上推理出现切分失配。",
+  "ai_guide": {
+    "tldr": "专门排查大模型词表里的“幽灵死词”（字典里有但训练时几乎没见过，一碰到就胡言乱语）以及“切词规则悄悄变卦”（训练和上线用了不同版本的正则切词导致牛头不对马嘴）。",
+    "pain_point": "最经典的例子就是 GPT 时代的 `SolidGoldMagikarp`：分词器是在未清洗语料上训出来的，把某个 Reddit 用户的奇葩 ID 录进了词表；后来真正预训练时数据清洗把它删干净了，导致这个词的向量一直没训过甚至被权重衰减缩成一团废铁，用户只要输入它模型就会陷入诡异复读或胡言乱语。另一个隐形杀手是升级 `tokenizers` 或换推理框架时，底层正则切分规则悄悄变了，线上送进模型的 token 序列和训练时完全对不上。这套审计流程就像出厂前的词表体检 + 跨环境指纹对账。",
+    "when_to_care": "只要你使用自定义 BPE 词表进行中大型模型预训练，或者准备将模型部署到 vLLM/SGLang 等独立推理引擎时，都必须在分片前跑词频检查、上线前跑正则一致性校验，并在训练中对词嵌入免除权重衰减。"
+  },
+  "observations": [
+    {
+      "source_label": "SolidGoldMagikarp (Rumbelow & Watkins, LessWrong 2023)",
+      "metric": "failure_mode_identification",
+      "delta": "发现了多批异常词表条目（例如存在于分词器训练数据但缺席预训练语料的 Reddit 用户名），输入后会触发模型幻觉式复读与离奇补全",
+      "notes": "引发了业界对分词器语料与预训练语料分布偏移的广泛审计。"
+    },
+    {
+      "source_label": "Fishing for Magikarp (Land & Bartolo, EMNLP 2024)",
+      "metric": "under_trained_token_detection",
+      "delta": "展示了跨多个开源前沿 LLM（最高 70B+）的自动化黑盒/白盒欠训练词元检测方法，结合反嵌入/词嵌入范数、均值余弦指标以及 logit 探针验证",
+      "notes": "开源了检测工具代码库（cohere-ai/magikarp）。"
+    },
+    {
+      "source_label": "GlitchMiner (2024)",
+      "metric": "glitch_token_mining_efficiency",
+      "delta": "基于梯度的离散优化方法通过最大化预测熵异常自动挖掘故障词元，无需穷举整个词表进行逐一探测",
+      "notes": "与 Magikarp 等静态权重几何检测器形成互补。"
+    }
+  ],
+  "body": "## 问题与动机\n\n两个无声的分词器 Bug 经常会污染原本健康的前沿预训练任务：\n\n1. **欠训练（“故障”）词元（Glitch Tokens）：** 分词器通常基于某个早期语料快照训练（往往包含未去重的 Reddit 用户名、原始 HTML 模板或外语爬虫垃圾）。随后的数据去重和质量过滤会把这些字符串从预训练语料中彻底清掉——留下数百个几乎零正向梯度更新的词表行。在 AdamW 下，这些未触碰的行要么停留在随机初始化附近，要么在错误开启词嵌入权重衰减时向零范数坍缩，形成退化方向；每当用户输入这些字符串时，模型就会爆发诡异复读、莫名拒答或失控 logits。\n2. **预分词正则漂移（Pre-tokenization regex drift）：** `tokenizers`、`transformers` 或 `regex` 库的版本升级——或者保存/重载序列化时的细微差别（例如 `\\p{M}` 组合附加符号处理或数字切分规则）——会悄无声息地改变文本在执行 BPE 合并*之前*的切分方式。结果推理服务吐出的 token 序列在预训练中罕见甚至从未出现过，即使面对普通自然文本也会复现出类似故障词元的崩坏行为。\n\n## 机制与从零实现架构\n\n完整的分词器健康检查流水线包含**两道关卡**：(a) 在燃烧 GPU 算力前执行的预训练词频/可达性审计，以及 (b) 发布前执行的训练后几何 + 行为审计（`Magikarp` 风格）外加正则一致性校验。\n\n- **几何指标（白盒）：** 欠训练行往往紧密聚集在平均反嵌入向量附近（或在 WD 作用下向零范数坍缩），表现为与平均未使用/稀有行之间存在异常高的余弦相似度，或相对于已训练词元中位数的极低 L2 范数。\n- **不可达 BPE 槽位检查：** 用分词器自身重新编码词表中的每个词元字符串；任何满足 `encode(decode([t])) != [t]` 的非特殊词元 `t` 在规范编码下都是不可达的（即永远无法在自然文本中出现的中间合并残留）。\n- **跨版本正则指纹：** 在流水线的每一个环节（数据分片、SFT、vLLM/SGLang 推理部署），对一套固定的多语言/代码/Unicode 黄金测试集计算分词输出哈希值。\n\n```python\nimport torch\n\ndef audit_embedding_rows(unembed: torch.Tensor, vocab_tokens: list[bytes], roundtrip_ok: list[bool], top_k: int = 200) -> dict:\n    # unembed: [V, d] FP32 tensor (lm_head.weight or tied wte.weight)\n    w = unembed.float()\n    norms = w.norm(dim=-1)\n    # Cosine similarity to the mean vector flags collapsed/untrained isotropic cluster\n    mean_dir = w.mean(dim=0, keepdim=True)\n    cos_to_mean = torch.nn.functional.cosine_similarity(w, mean_dir.expand_as(w), dim=-1)\n\n    unreachable = [i for i, ok in enumerate(roundtrip_ok) if not ok]\n    low_norm_ids = torch.argsort(norms)[:top_k].tolist()\n    high_cos_ids = torch.argsort(cos_to_mean, descending=True)[:top_k].tolist()\n\n    return {\n        \"unreachable_count\": len(unreachable),\n        \"median_norm\": float(norms.median().item()),\n        \"p01_norm\": float(torch.quantile(norms, 0.01).item()),\n        \"candidate_low_norm\": low_norm_ids[:50],\n        \"candidate_high_cos_to_mean\": high_cos_ids[:50],\n    }\n```\n\n## 实践避坑指南与代码/论文差异\n\n- **权重衰减会把稀有词元变成黑洞：** 直接对 `wte`/`lm_head` 施加解耦权重衰减会剧烈地把零频行收缩向原点（OLMo 2 对此有明确记录）。应配合 `no_decay_embeddings`（参见 `fp32-precision-islands-and-wd-masks`）并持续监控逐行范数分位数。\n- **不可达的“中间”BPE 词元未必都是 Bug，但特殊槽位绝不能出岔子：** 合并 `a+b -> ab` 和 `ab+c -> abc` 后，如果 `abc` 总是胜出或 `ab` 从不单独出现，`ab` 就会变得不可达或极罕见。不过，预留的特殊词元（`<|fim_prefix|>`、工具调用标签等）绝不能被卷入普通正则合并中。\n- **均值余弦阈值在绑定与解绑输出头间存在差异：** 权重绑定模型会把输入词频几何与反嵌入排斥混合在一起；而解绑的 `lm_head` 矩阵会把纯负样本词频漂移暴露得更加尖锐，使得 Magikarp 风格的反嵌入余弦指标区分度更强。\n- **正则漂移常藏身于序列化过程：** 用某框架保存 fast tokenizer、再在定制 Rust/Python 推理运行时中加载，可能会在不抛出任何异常的情况下丢弃或重排正则标志（`IGNORE_CASE`、Unicode 属性类）。务必在 CI 中对纳入版本控制的黄金测试语料断言 token ID 完全相等。\n- **切勿事后直接删除行而不重排索引：** 删除故障行会导致后续 token ID 全体错位并摧毁检查点；更稳妥的做法是在推理的 logit 层将其屏蔽，或者从第 0 天就用清洗后的干净语料训练分词器。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 语料词频审计阈值 | 标记预训练样本中出现次数 `< 100` 的词元 | 中 | 在锁定数据分片前，于*过滤后的*语料上裁剪或重训分词器 |\n| 黄金正则测试集规模 | `>= 500` 条对抗样本（Unicode、组合音标、数字、代码） | 高 | CI 中每次升级容器或依赖库时必跑 |\n| 词嵌入权重衰减 | `0.0`（对词嵌入和归一化层豁免 WD） | 高 | 防止未触碰行向原点坍缩 |\n| 验证探针预算 | 用“跟我复读”提示词探测范数最低 / 余弦最高的 Top 1–2% 行 | 低 | 将良性低频词与行为异常的故障词元区分开 |\n\n## 100 步冒烟测试\n\n- 构建完预训练数据分片后（第 0 步之前），在前 `100M` token 上统计精确的 token ID 频次直方图，核查出现次数为零的非特殊 ID 数量。\n- 对比离线数据分片分词器与评测、推理服务栈使用的确切加载器，运行黄金正则一致性检查；断言 token ID 差异数为 **0**。\n- 训练结束后（或每 10% 检查点处），记录 `lm_head.weight` 上的 `p01_norm / median_norm` 与 `max(cos_to_mean)`，及早捕获失控的稀有行衰减。\n\n## 何时不要使用\n\n- 不适用于仅含 256 个条目的定长字节级 / 分块级模型（`byte-latent-and-dynamic-patching`），因为每个字节都会高频出现——但黄金预处理一致性测试依然适用。\n- 永远不会被上线部署的中间科研消融模型无需执行耗时的行为故障词元探测，不过开跑前先算一遍极便宜的 `100M` token 词频直方图永远物超所值。\n"
+}

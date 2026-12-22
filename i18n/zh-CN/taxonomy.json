@@ -1,0 +1,295 @@
+{
+  "pillars": {
+    "data": {
+      "name": "数据与分词 (Data & Tokenization)",
+      "description": "分词器、语料清洗、去重、质量过滤、数据配比与课程学习调度。"
+    },
+    "architecture": {
+      "name": "架构与归纳偏置 (Architecture)",
+      "description": "注意力机制、位置编码、FFN/激活函数、MoE 路由、亚二次方混合架构、残差拓扑、参数记忆与初始化。"
+    },
+    "optimization": {
+      "name": "优化与训练稳定性 (Optimization)",
+      "description": "损失函数、优化器、学习率/批大小/权重衰减调度与训练稳定性干预。"
+    },
+    "precision": {
+      "name": "低精度与数值计算 (Precision)",
+      "description": "混合精度与低比特预训练格式、缩放配方与数值稳定性。"
+    },
+    "scaling": {
+      "name": "缩放定律与模型增长 (Scaling)",
+      "description": "缩放定律、算力/数据分配、超参迁移、模型生长、升级改造与预训练蒸馏。"
+    },
+    "systems": {
+      "name": "分布式系统与算子核 (Systems)",
+      "description": "3D–5D 并行策略、低通信训练、显存/激活优化算子与集群容错运维。"
+    },
+    "evaluation": {
+      "name": "评测与诊断遥测 (Evaluation)",
+      "description": "分词器无关指标、缩放阶梯、训练遥测监控与受控消融方法论。"
+    },
+    "multimodal": {
+      "name": "多模态专项预训练 (Multimodal)",
+      "description": "原生视觉、扩散/流匹配、音频/语音、视频/世界模型与具身机器人/科学预训练原语。"
+    }
+  },
+  "categories": {
+    "tokenization": {
+      "name": "分词与词表 (Tokenization)",
+      "description": "子词（BPE/Unigram）、字节/分块分词器、词表规模、压缩率与嵌入层技巧。"
+    },
+    "data-curation": {
+      "name": "数据清洗与筛选 (Data Curation)",
+      "description": "质量过滤、去重、质量分类器、合成数据生成与评测集去污染。"
+    },
+    "data-mixing-curriculum": {
+      "name": "数据配比与课程调度 (Data Mixing)",
+      "description": "领域权重配比、退火/冷却期数据配方、序列打包、文档掩码与上下文长度课程。"
+    },
+    "attention-mechanisms": {
+      "name": "注意力机制 (Attention)",
+      "description": "MHA/MQA/GQA/MLA、稀疏/滑动窗口/混合注意力、QK-Norm、值残差、门控与注意力汇聚。"
+    },
+    "positional-encoding": {
+      "name": "位置编码 (Positional Encoding)",
+      "description": "RoPE、YaRN/NTK 外推、ALiBi、NoPE、混合 RoPE/NoPE 与 2D/3D 时空位置编码。"
+    },
+    "ffn-activations": {
+      "name": "前馈网络与激活函数 (FFN)",
+      "description": "SwiGLU、GEGLU、ReLU²、门控线性单元与并行 Transformer 块。"
+    },
+    "moe-routing": {
+      "name": "混合专家与路由 (MoE)",
+      "description": "稀疏 MoE 架构、共享/细粒度专家、负载均衡、无丢弃路由与稠密转稀疏升级。"
+    },
+    "subquadratic-hybrids": {
+      "name": "线性/状态空间混合架构 (Hybrids)",
+      "description": "状态空间模型（Mamba）、线性注意力（DeltaNet/GLA/RWKV）与混合 Transformer 架构。"
+    },
+    "residual-normalization": {
+      "name": "残差连接与归一化 (Norm & Residuals)",
+      "description": "Pre-LN、RMSNorm、Sandwich-LN、超连接（mHC）、跨层跳跃与残差缩放。"
+    },
+    "memory-and-scaling": {
+      "name": "参数记忆与深度扩展 (Memory & Depth)",
+      "description": "查表记忆（Engram/PEER）、跨层 KV 共享、循环递归深度与隐空间计算。"
+    },
+    "initialization-parametrization": {
+      "name": "初始化与参数化 (Init & μP)",
+      "description": "谱/残差初始化、μP / CompleteP 超参迁移以及宽度/深度缩放参数化。"
+    },
+    "objectives-losses": {
+      "name": "训练目标与损失函数 (Losses)",
+      "description": "自回归交叉熵、Z-Loss、多 Token 预测（MTP）、选择性 Token 损失与掩码/扩散目标。"
+    },
+    "optimizers": {
+      "name": "优化器 (Optimizers)",
+      "description": "AdamW、Adafactor、Lion、Shampoo/SOAP、Muon/NorMuon、正交化与审慎更新。"
+    },
+    "schedules-batching": {
+      "name": "学习率调度与批大小 (Schedules)",
+      "description": "余弦退火、WSD（预热-稳定-衰减）、临界批大小、批大小预热、权重衰减调度与权重平均。"
+    },
+    "training-stability": {
+      "name": "训练稳定性 (Stability)",
+      "description": "Loss 尖峰缓解、自适应梯度裁剪、Adam β/ε 调优、离群值抑制与检查点回滚机制。"
+    },
+    "low-precision-training": {
+      "name": "低精度训练 (Low Precision)",
+      "description": "BF16、FP8（延迟/实时/分块缩放）、MXFP8、FP4/NVFP4、Hadamard 旋转、随机舍入与 1.58-bit QAT。"
+    },
+    "scaling-laws": {
+      "name": "缩放定律 (Scaling Laws)",
+      "description": "Chinchilla 定律、过训练/推理最优定律、MoE/数据受限/词表缩放与超参缩放规律。"
+    },
+    "model-growth-transfer": {
+      "name": "模型生长与知识迁移 (Model Growth)",
+      "description": "渐进式堆叠、宽度/深度扩展、稠密转 MoE 升级与预训练阶段蒸馏。"
+    },
+    "parallelism-communication": {
+      "name": "并行策略与通信优化 (Parallelism)",
+      "description": "FSDP/ZeRO、TP/SP/CP、零气泡/DualPipe 流水线、专家并行（DeepEP）与低通信训练（DiLoCo/DeMo）。"
+    },
+    "memory-activation-kernels": {
+      "name": "显存与融合算子 (Memory & Kernels)",
+      "description": "选择性激活重计算、FlashAttention 反向、融合训练算子（Liger/CCE）与量化优化器状态。"
+    },
+    "fault-tolerance-ops": {
+      "name": "集群容错与运维 (Fault Tolerance)",
+      "description": "异步检查点保存、静默数据损坏（SDC）检测、慢节点缓解与弹性恢复。"
+    },
+    "eval-and-diagnostics": {
+      "name": "评测与训练诊断 (Eval & Diagnostics)",
+      "description": "每字节比特数（BPB）、缩放阶梯、秩/熵/更新范数遥测与受控消融规范。"
+    },
+    "vision-multimodal": {
+      "name": "视觉与原生多模态 (Vision & VLM)",
+      "description": "原生分辨率切块、对比/掩码/JEPA 目标、早期与晚期融合以及统一多模态词元。"
+    },
+    "diffusion-flow-matching": {
+      "name": "扩散模型与流匹配 (Diffusion & Flow)",
+      "description": "DiT/MMDiT、校正流（Rectified Flow）、噪声调度、速度/x0 预测与自回归-扩散混合。"
+    },
+    "audio-speech": {
+      "name": "音频与语音 (Audio & Speech)",
+      "description": "神经音频编解码器（RVQ/Mimi）、交错语音-文本预训练与全双工流式目标。"
+    },
+    "video-world-models": {
+      "name": "视频与世界模型 (Video & World)",
+      "description": "时空 VAE、因果视频生成、动作条件世界模型与长时推演稳定性。"
+    },
+    "scientific-robotics": {
+      "name": "科学计算与具身机器人 (Sci & VLA)",
+      "description": "VLA 动作词元化与分块、基因组/蛋白质/分子预训练与等变目标。"
+    }
+  },
+  "modalities": {
+    "text": { "name": "文本 / 代码" },
+    "vision": { "name": "视觉 / 图像" },
+    "audio": { "name": "音频 / 语音" },
+    "video": { "name": "视频" },
+    "multimodal": { "name": "原生多模态" },
+    "world-models": { "name": "世界模型" },
+    "robotics-action": { "name": "具身机器人 / VLA" },
+    "bio-scientific": { "name": "生物 / 科学计算" },
+    "modality-agnostic": { "name": "跨模态通用" }
+  },
+  "optimization_axes": {
+    "sample-efficiency": {
+      "name": "样本效率",
+      "description": "看同样数量的 Token 时，达到更低的损失或更高的下游准确率。"
+    },
+    "compute-efficiency": {
+      "name": "算力效率 (IsoFLOP)",
+      "description": "同等计算量（FLOPs）下达到更好的效果前沿。"
+    },
+    "systems-throughput": {
+      "name": "系统吞吐与显存",
+      "description": "更高的 MFU（硬件利用率）、更快的单步耗时、更低的通信开销或峰值显存。"
+    },
+    "stability": {
+      "name": "训练稳定性",
+      "description": "更少的 Loss 尖峰、更宽的安全学习率范围、跨规模可预测的超参迁移。"
+    },
+    "downstream-inference": {
+      "name": "下游能力与推理耦合",
+      "description": "提升下游任务能力、长上下文外推，或降低推理部署成本（KV 缓存/激活参数）。"
+    }
+  },
+  "scale_regimes": {
+    "tiny-speedrun": {
+      "label": "< 500M（小模型速通）",
+      "description": "极速实验/代理规模（10M–500M 参数，0.5B–50B Token，如 modded-nanogpt）。"
+    },
+    "small-mid": {
+      "label": "500M – 10B（中小规模）",
+      "description": "单机到小集群训练（1B–8B 参数，50B–5T Token）。"
+    },
+    "large": {
+      "label": "10B – 100B（大规模生产）",
+      "description": "多机生产级预训练（14B–70B 稠密或中型 MoE，2T–20T Token）。"
+    },
+    "frontier": {
+      "label": "100B+（前沿超大模型）",
+      "description": "前沿稠密或稀疏 MoE 模型（100B–1T+ 总参数，10T–50T+ Token）。"
+    }
+  },
+  "scaling_verdicts": {
+    "scales-up": {
+      "label": "可规模化放大",
+      "description": "收益从小模型一路保持甚至在大模型/前沿规模上进一步增强。"
+    },
+    "small-scale-only": {
+      "label": "仅小模型有效",
+      "description": "在小模型速通上很亮眼，但放大到大规模后收益消失甚至变差。"
+    },
+    "large-scale-only": {
+      "label": "仅大模型必需",
+      "description": "小模型上无感甚至增加开销，但在百亿/千亿规模上是救命刚需。"
+    },
+    "regime-dependent": {
+      "label": "视训练条件而定",
+      "description": "效果强依赖过训练比例、批大小、数值精度或硬件拓扑。"
+    },
+    "untested-at-scale": {
+      "label": "尚未经大规模验证",
+      "description": "目前仅在小规模代理实验上验证，前沿规模的迁移效果仍待观察。"
+    }
+  },
+  "evidence_tiers": {
+    "T1_replicated_ablation": {
+      "name": "T1 · 多方复现的受控消融",
+      "description": "经过 2 个以上独立团队、代码库或基准复现验证的严谨对照实验。"
+    },
+    "T2_single_ablation": {
+      "name": "T2 · 单源受控消融",
+      "description": "来自单个一手来源、基线和条件清晰的受控对照实验。"
+    },
+    "T3_production_adopted": {
+      "name": "T3 · 前沿生产实装",
+      "description": "已在知名公开前沿大模型训练中采用，但未公开单独剥离的边际消融数据。"
+    },
+    "T4_practitioner_lore": {
+      "name": "T4 · 工程实战经验",
+      "description": "可信的公开工程分享（博客、PR、演讲、代码注释），但缺少严格控制变量实验。"
+    },
+    "T5_hypothesis_untested": {
+      "name": "T5 · 未验证假说/传闻",
+      "description": "探索性设想、未证实经验或可能已过时的瓶颈假说，务必先做小实验验证。"
+    }
+  },
+  "blast_radius": {
+    "config-only": {
+      "label": "仅改配置",
+      "description": "只需改超参或开关，无需改动模型架构或底层算子。"
+    },
+    "local-module": {
+      "label": "局部模块改动",
+      "description": "局部替换 PyTorch/JAX 网络层或损失函数（约 10–100 行代码）。"
+    },
+    "optimizer-loop": {
+      "label": "优化器/训练循环",
+      "description": "需要改动优化器状态、单步更新循环、梯度同步或精度缩放逻辑。"
+    },
+    "distributed-kernel": {
+      "label": "分布式/底层算子",
+      "description": "需要自定义 CUDA/Triton/CUTLASS 算子或并行通信原语改动。"
+    },
+    "data-pipeline": {
+      "label": "数据流水线重构",
+      "description": "需要重新分词、过滤、打包或重写数据加载器。"
+    }
+  },
+  "edge_relations": {
+    "requires": {
+      "label": "前置依赖",
+      "description": "使该技术稳定生效所需的前置技术或条件。"
+    },
+    "synergizes_with": {
+      "label": "协同增效",
+      "description": "实证中组合使用可产生 1+1>2 效果的搭配。"
+    },
+    "conflicts_with": {
+      "label": "互斥冲突",
+      "description": "两者互斥、功能冗余，或合用会带来负面效果。"
+    },
+    "evolved_from": {
+      "label": "演进自",
+      "description": "历史演进脉络——该技术直接改进、推广或替代了较早的方法。"
+    }
+  },
+  "symptoms": {
+    "loss-spike": { "label": "Loss 尖峰 / 训练发散" },
+    "logit-explosion": { "label": "注意力 Logit 爆炸 / 熵坍缩" },
+    "grad-norm-explosion": { "label": "梯度范数爆炸" },
+    "moe-router-collapse": { "label": "MoE 路由 / 专家坍缩" },
+    "fp8-fp4-underflow-nan": { "label": "FP8 / FP4 下溢 NaN 或精度掉点" },
+    "slow-convergence": { "label": "早中期收敛过慢" },
+    "late-stage-plateau": { "label": "训练后期 Loss 停滞平台期" },
+    "hp-transfer-failure": { "label": "跨规模超参迁移失效" },
+    "low-mfu": { "label": "硬件利用率 (MFU) 偏低 / 气泡过多" },
+    "oom-activation-memory": { "label": "激活值 / 优化器显存溢出 (OOM)" },
+    "long-context-degradation": { "label": "长上下文困惑度退化" },
+    "val-downstream-mismatch": { "label": "验证集 Loss 与下游评测背离" }
+  }
+}

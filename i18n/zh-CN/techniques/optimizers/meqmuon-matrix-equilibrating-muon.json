@@ -1,0 +1,19 @@
+{
+  "source_sha": "c2179b93c4ad9676",
+  "name": "MeqMuon（矩阵均衡化 Muon 优化器）",
+  "summary": "将仅按行归一化的 Muon（NorMuon）推广为针对任意更新矩阵失衡模式的自动行/列双轴均衡归一化，在省去 AdamW 二阶矩存储的同时，在 LLM 预训练收敛性上超越 AdamW 与原版 Muon。",
+  "ai_guide": {
+    "tldr": "给 Muon 的矩阵更新同时做“按行”和“按列”两个方向的能量拉平，不用像 AdamW 那样存整张大方差表，也能把不同输入通道和输出神经元的步幅都调均衡。",
+    "pain_point": "原版 Muon 做正交化后，虽然拉平了矩阵的奇异值谱，但具体到某些特别活跃的输出神经元（行）或输入通道（列），更新幅度依然严重冷热不均；NorMuon 只管了“行”，却放任“列”继续失衡。这就像调音台里把总音量拉齐了，NorMuon 只调平了各个声道的输出音量，而 MeqMuon 就像智能双向均衡器，用极小的“一行+一列”一维统计量自动把输入通道和输出声道的音量同时调均衡，显存远小于 AdamW 却更稳更快。",
+    "when_to_care": "当你已经在用 Muon / NorMuon 训 LLM、观察到矩形投影层（如 MLP 升维/降维矩阵）存在行/列双轴更新失衡，且想在极低优化器显存下追求更好收敛时值得尝试；不过该论文发布于 2026 年 9 月底，在 10B–100B+ 前沿规模的独立复现与完整数值表尚待验证。"
+  },
+  "observations": [
+    {
+      "source_label": "MeqMuon: Matrix-Equilibrating Muon for LLM Pretraining（Shi, Wang & Li, 2026）",
+      "metric": "convergence_and_optimizer_memory",
+      "delta": "在 LLM 预训练收敛表现上超越 AdamW、Muon 及其他基线，同时省去 AdamW 的二阶矩状态存储（精确数值差值待核验论文全文表格后补充）",
+      "notes": "针对多样化的矩阵失衡模式自动平衡行与列幅度，无需人工逐层调优。"
+    }
+  ],
+  "body": "## 机制\n\n原版 `muon-optimizer` 对二维梯度动量矩阵执行 Newton-Schulz 正交化，从而拉平不同谱方向上的奇异值。然而，正交化仍然会保留——有时甚至放大——单个输出神经元（行）或输入通道（列）之间的空间幅度失衡。`polar-express-and-normuon` 通过**逐行**二阶矩归一化部分缓解了这一问题，但对**逐列**以及混合失衡模式依然束手无策。\n\n**MeqMuon** 将此推广为**自动矩阵均衡化（automatic matrix equilibration）**：\n\n1. **行与列双重幅度平衡：** 仅追踪轻量级的一维行与列能量统计量（而不是完整的 `m × n` AdamW 二阶矩缓冲区），沿两个坐标轴对称地重新缩放正交化后的更新矩阵。\n2. **自适应失衡处理：** 跨任意行/列长宽比和失衡模式自动调整平衡策略，无需手工逐层调参。\n3. **更低的优化器状态显存：** 相比 AdamW 消除了完整的 `m × n` 二阶矩存储（辅助统计量仅需 `O(m + n)` 而非 `O(mn)`）。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef meqmuon_equilibrate_sim(\n    ortho_u: torch.Tensor,  # [m, n] orthogonalized Muon update\n    row_v: torch.Tensor,    # [m, 1] EMA of squared row norms (FP32)\n    col_v: torch.Tensor,    # [1, n] EMA of squared col norms (FP32)\n    beta2: float = 0.95,\n    eps: float = 1e-8,\n    iters: int = 2,\n) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n    \"\"\"Conceptual Sinkhorn-style dual row/column equilibration for an orthogonalized update.\n\n    Tracks only O(m + n) variance statistics instead of an O(m*n) AdamW second moment.\n    Note: exact paper update equations should be verified against arXiv:2609.35701 PDF.\n    \"\"\"\n    u = ortho_u.float()\n    target_norm = u.norm().clamp_min(eps)\n    r_v = beta2 * row_v + (1.0 - beta2) * u.pow(2).mean(dim=1, keepdim=True)\n    c_v = beta2 * col_v + (1.0 - beta2) * u.pow(2).mean(dim=0, keepdim=True)\n    # Alternating row/column RMS equilibration (conceptual Sinkhorn-style illustration)\n    for _ in range(iters):\n        u = u / (u.pow(2).mean(dim=1, keepdim=True).sqrt() + eps)\n        u = u / (u.pow(2).mean(dim=0, keepdim=True).sqrt() + eps)\n    # Apply smoothed inverse-RMS scaling when iters == 0, else blend with equilibrated update\n    if iters == 0:\n        u = ortho_u.float() / ((r_v.sqrt() + eps).sqrt() * (c_v.sqrt() + eps).sqrt())\n    else:\n        ema_scale = ((r_v.sqrt() + eps).sqrt() * (c_v.sqrt() + eps).sqrt()).clamp_min(eps)\n        u = u / ema_scale.pow(0.25)\n    # Preserve original Frobenius norm so the base Muon LR stays transferable\n    u = u * (target_norm / u.norm().clamp_min(eps))\n    return u.to(ortho_u.dtype), r_v, c_v\n```\n\n## 超参数旋钮与安全默认值\n\n- **EMA 衰减（`beta2`）：** 行/列方差追踪建议从 `0.95` 起步（与 NorMuon/AdamW 预训练惯例一致）。\n- **RMS 范数匹配：** 将均衡化后的矩阵重新缩回目标更新 RMS/Frobenius 范数，确保基础 Muon 学习率在不同层形状间保持可迁移性。\n- **适用范围：** 仅应用于由 Muon 处理的二维隐藏层权重矩阵；词嵌入、`lm_head`、偏置和一维归一化参数继续保留 AdamW。\n\n## 100 步冒烟测试\n\n- 检查均衡化前后更新的行 RMS 与列 RMS 离散度（`max / median`）：确认行比值与列比值均干净地向 `1.0` 收拢。\n- 验证优化器状态显存占用符合每个二维权重 `1` 个动量矩阵 + `O(m + n)` 向量的预期（严格小于 AdamW 的 `2` 个完整矩阵）。\n- 确认在长方形投影矩阵（例如 `[1024, 4096]` 和 `[4096, 1024]`）上全程零 NaN。\n\n## 权衡、失效模式与规模表现\n\n- **前沿规模收益尚未验证：** 在提取 `arXiv:2609.35701` PDF 完整数据表之前，此处仅记录摘要级别的定性结果；在投入大规模训练前，请在目标规模上直接与 `muon-optimizer` 和 `polar-express-and-normuon` 做对比测试。\n- **额外归约开销：** 每步增加了行与列归约操作（相比大型 GEMM 上的 Newton-Schulz 矩阵乘法通常可忽略不计，但仍值得在 Triton 中融合）。"
+}

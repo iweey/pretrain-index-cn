@@ -1,0 +1,19 @@
+{
+  "source_sha": "55231f464c8539af",
+  "name": "HyperP（面向 Muon 与 MoE 的可迁移超球面参数化）",
+  "summary": "在 Frobenius 球面约束的 Muon 优化下实现跨模型宽度、深度、训练 Token 数及 MoE 粒度的最优学习率迁移，证明权重衰减在球面上是一阶无效操作（no-op），保留 Depth-μP，并引入 SqrtGate 以实现保持输出 RMS 的 MoE 粒度扩展。",
+  "ai_guide": {
+    "tldr": "把二维权重矩阵牢牢锁在固定半径的“超球面”上用 Muon 优化，既杜绝了权重和激活值越训越飘，又让你在小模型上调好的学习率能一键无痛迁移到大宽度、深层、大 Token 和细粒度 MoE 模型上。",
+    "pain_point": "传统 μP 主要是为 AdamW 设计的，而且没法从根源上防止训练中后期权重范数偷偷长大、激活异常值越来越大；另外在 MoE 模型里把专家切得越细，传统 softmax 门控还会悄悄改变输出幅度，让超参失灵。HyperP 每次用 Muon 更新完权重，就顺手把矩阵投影回固定半径的球面上——就像把风筝线长度钉死，风筝只能在球面上自由飞翔，绝不会失控飞上天（连 weight decay 都自然省了）；同时用 SqrtGate 给 MoE 门控权重开根号，不管专家拆得多细，输出的能量尺度都稳稳守恒。",
+    "when_to_care": "当你采用 Muon 优化器训练中大规模稠密模型或细粒度 MoE，并希望实现跨宽度/深度/数据量/专家粒度的“一次调参、全规模迁移”，同时一并解决激活异常值增长和 MoE 负载均衡难题时，HyperP 是极具潜力的前沿参数化方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Rethinking Language Model Scaling under Transferable Hypersphere Optimization（Ren 等，2026）",
+      "metric": "计算效率与超参迁移（compute_efficiency_and_hp_transfer）",
+      "delta": "在最小规模上调优得到的单一基础学习率可直接迁移至全部算力预算，在 6e21 FLOPs 下相比强 Muon 基线实现了 1.58 倍计算效率，同时保持 Z 值、输出 RMS 与激活异常值有界且不增长",
+      "notes": "证明权重衰减在 Frobenius 球面上是一阶无效操作（no-op），确认 Depth-μP 依然必要，复现了 0.32 的数据扩展学习率指数，提出用于 MoE 粒度扩展的 SqrtGate，并支持显著更大的辅助负载均衡损失权重。"
+    }
+  ],
+  "body": "## 机制\n\n标准 μP 超参数迁移最初主要是面向一阶优化器（AdamW）发展的，并且无法从结构上阻止训练后期的范数增长、logit Z 值漂移或激活异常值。**HyperP** 将 **Frobenius 球面约束的 Muon 优化**与宽度/深度/数据量/MoE 粒度扩展规则结合了起来：\n\n1. **Frobenius 球面回缩（Retraction）：** 在每一次正交化 Muon 更新步之后，将每个 2D 权重矩阵 $W$ 重新投影回固定目标半径 $R$ 的球面上：\n\n$$\nW_{t+1} = R \\cdot \\frac{W_t - \\eta \\, \\Delta_t}{\\|W_t - \\eta \\, \\Delta_t\\|_F}\n$$\n\nHyperP 证明，在这种固定范数球面上，**解耦权重衰减是一阶无效操作（first-order no-op）**（因为径向收缩会立刻被重新归一化抵消）。\n2. **可迁移学习率与 Depth-μP：** 与球面约束配套时，Depth-μP 依然不可或缺。在 HyperP 下，在最小代理规模上调出的**单一基础学习率**能够干净地跨宽度、深度、Token 数量与 MoE 粒度迁移——并且最优学习率遵循此前在 AdamW 中观察到的相同 **0.32 数据扩展幂律指数**。\n3. **面向 MoE 粒度扩展的 SqrtGate：** 当把 MoE 拆分为 $G$ 个更细粒度专家并配合 top-$k$ 路由时，朴素 softmax 门控会随粒度变化而改变输出 RMS。**SqrtGate** 利用从超球面约束推导出的重缩放门控权重，在不同 MoE 粒度下保持输出 RMS 恒定；同时，球面约束权重能够在不损害语言建模 Loss 的前提下容忍**显著更大的辅助负载均衡权重**。\n\n## 极简净室伪代码\n\n```python\nimport math\nimport torch\n\ndef hyperp_sphere_step(\n    w: torch.Tensor,          # [d_out, d_in] 2D weight matrix\n    ortho_update: torch.Tensor,  # Muon orthogonalized update direction\n    lr: float,\n    target_frob: float,       # Fixed sphere radius R (scaled per HyperP width rule)\n) -> torch.Tensor:\n    \"\"\"Frobenius-sphere-constrained Muon update (weight decay is first-order no-op).\"\"\"\n    w_cand = w - lr * ortho_update\n    norm = w_cand.float().norm().clamp_min(1e-12)\n    return (w_cand.float() * (target_frob / norm)).to(w.dtype)\n\ndef sqrt_gate_moe_weights(router_logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:\n    \"\"\"Conceptual SqrtGate: RMS-preserving MoE gating weights across granularities.\"\"\"\n    topk_vals, topk_idx = torch.topk(router_logits.float(), k=top_k, dim=-1)\n    probs = torch.softmax(topk_vals, dim=-1)\n    # Square-root weighting keeps sum(w_i^2) = 1.0 -> preserves output RMS for uncorrelated experts\n    weights = torch.sqrt(probs.clamp_min(1e-12))\n    return weights.to(router_logits.dtype), topk_idx\n```\n\n## 超参数旋钮与安全默认值\n\n- **权重衰减（Weight decay）：** 对受 Frobenius 球面约束的矩阵将 `weight_decay` 设为 `0.0`（在投影操作下它是一阶无效操作）。\n- **基础学习率迁移：** 在最小代理规模上调好一个基础学习率，并结合 Depth-μP 残差缩放，按 `~0.32` 指数随 Token 数缩放。\n- **MoE 辅助损失权重：** 超球面约束允许使用远大于无约束模型的辅助负载均衡损失系数，从而兼得优秀的语言建模 Loss 与紧凑的专家负载均衡。\n\n## 100 步冒烟测试\n\n- 在 100 步内记录每个受约束 2D 矩阵的 `||W||_F / target_frob`：必须严格维持在 `1.000 ± 1e-4`。\n- 记录注意力 logit Z 值、块输出 RMS 以及最大激活异常值：三者都应随训练步数保持有界且不增长，并在 2 倍宽度扩展探针下保持一致。\n- 检查 `sqrt_gate_moe_weights`：确认无论 `top_k` 取何值，每个 Token 的 `weights.pow(2).sum(dim=-1)` 均等于 `1.0`。\n\n## 权衡、失效模式与规模行为\n\n- **无约束 vs 球面约束：** 需要在优化器步内用 FP32 范数算术维护球面投影；即使在球面上，跳过 Depth-μP 依然会破坏跨深度的超参迁移。\n- **MoE 协同效应：** 在高达 `6e21` FLOPs 的细粒度 MoE 上表现尤为突出（相比强 Muon 基线取得 `1.58×` 计算效率），同时解决专家均衡与激活异常值增长两大难题。\n"
+}

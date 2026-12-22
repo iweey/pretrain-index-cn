@@ -1,0 +1,19 @@
+{
+  "source_sha": "e549e2dbef5d7ce5",
+  "name": "面向因果视频世界模型的 Diffusion Forcing 与历史噪声增强",
+  "summary": "使用独立的逐帧噪声水平 t_1, ..., t_T（而非全局单一噪声水平）训练因果视频/序列扩散 Transformer，将自回归推演（Rollout）与扩散去噪统一起来，并消除长时域曝光偏差漂移。",
+  "ai_guide": {
+    "tldr": "训练视频扩散模型时给每一帧单独分配不同的噪声强度，让它学会从“有点糊的过去画面”里稳定生成清晰的未来画面，从而实现无限长实时视频推演。",
+    "pain_point": "传统视频扩散模型要求所有帧用同一个噪声等级并互相看前后帧，只能一次吐出固定 5 秒短视频；而逐帧接龙生成时，如果训练只喂给模型完美清晰的真实历史帧，推理时只要上一帧有一丁点瑕疵，误差就会滚雪球，几十帧后画面彻底糊掉。就像练车时只在绝对平整的室内跑道练过，真上路遇到一颗小石子就方向盘失控；Diffusion Forcing 相当于平时就故意在“稍微颠簸的路面”上训练，让模型自带抗干扰能力。",
+    "when_to_care": "开发交互式视频世界模型、实时游戏引擎模拟或机器人长时域动作推演（需要边接收输入边无限往后生成视频帧）时非常核心。"
+  },
+  "observations": [
+    {
+      "source_label": "Diffusion Forcing: Next-token Prediction Meets Full-Sequence Diffusion（Chen 等，MIT，NeurIPS 2024）",
+      "metric": "long_horizon_rollout_fvd_and_stability",
+      "delta": "按帧独立采样噪声水平实现了远超训练时域长度的稳定自回归推演（相较于基于干净历史帧的 Teacher Forcing 基线，实现了零灾难性曝光偏差崩溃）",
+      "notes": "直接启发了多款交互式实时视频世界模型（Oasis、MineWorld、CausVid、Self-Forcing、Cosmos-Predict 因果推演）。"
+    }
+  ],
+  "body": "## 机制\n\n标准视频扩散模型（`3d-full-attention-and-mrope-video`）在所有帧上使用**双向时间注意力**与**单一全局噪声水平 `t`**——因此它只能生成固定 5 秒的片段，永远无法实现交互式、无限长的实时世界推演！与此同时，仅在无瑕真实历史帧上训练（`teacher forcing`）的朴素自回归逐帧预测会遭受**曝光偏差（exposure bias）**：生成第 `k` 帧时的一点微小伪影就会让历史上下文落入分布外（out-of-distribution），在 30–60 帧内迅速恶化为发白噪点或融化幻觉！\n\n**Diffusion Forcing** 用两处简洁的改动同时解决了这两个问题：\n1. **分块因果时间掩码（Block-Causal Temporal Mask）：** 第 `k` 帧内部的 Token 彼此双向关注，并对过去帧 `1..k-1` 执行因果注意力（从而在实时流式推演中对历史帧实现精确的 **KV-cache 复用**！）。\n2. **独立逐帧时间步 `(t_1, t_2, ..., t_T)`：** 训练期间，为每一帧 `k` 独立采样噪声水平 `t_k ~ p(t)`（让每一帧获得各自独立的逐帧 `adaLN` 时间步嵌入！），并按帧回归速度/噪声。由于模型在训练时不断学习在**带有部分噪声的**过去帧 `1..k-1` 条件下预测干净的未来帧 `k`，因此推理时先前生成帧中的轻微瑕疵（或在推理时主动注入一点稳定用的历史噪声 `t_hist ≈ 0.05–0.15`！）完全处于训练分布之内——从而解锁稳定的数分钟级因果世界推演！\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef diffusion_forcing_flow_loss(causal_video_dit, x0: torch.Tensor, cond=None):\n    # x0: [B, T, C, H, W] causal 3D VAE video latents\n    B, T = x0.shape[:2]\n    # Sample INDEPENDENT noise level per frame (B, T) instead of shared (B, 1)!\n    t = torch.sigmoid(torch.randn(B, T, device=x0.device))\n    t_view = t.view(B, T, 1, 1, 1)\n    eps = torch.randn_like(x0)\n    xt = (1.0 - t_view) * x0 + t_view * eps\n    v_target = eps - x0\n    # Model uses block-causal attention across T and per-frame timestep conditioning t: [B, T]\n    v_pred = causal_video_dit(xt, t, cond)\n    return F.mse_loss(v_pred.float(), v_target.float())\n```\n\n## 超参数旋钮与安全默认值\n\n- **逐帧噪声 vs. 分块级噪声：** 对每个包含 **3–4 个潜在帧的块**施加独立噪声（`block-causal`），既能匹配实时流式生成延迟，又能保持块内运动的连贯性。\n- **推理历史稳定噪声（`t_hist ≈ 0.05–0.15`）：** 在长时域推演中喂入轻微加噪的过去帧（并告知 `adaLN` 其精确的噪声水平 `t_hist`），相当于一个主动去噪器，可有效抵御累积误差漂移！\n- **非递减噪声偏置（2025 改进）：** 在 30%–50% 的批次中采用满足 `t_1 <= t_2 <= ... <= t_T` 的有偏采样，比纯独立同分布采样更贴合流式金字塔/自回归推理分布。\n\n## 100 步冒烟测试\n\n- 验证**严格的时间因果性**（破坏未来帧 `T - 1` 时，对第 `0` 帧预测结果的影响严格为 `0.0`），并每 20K 步评测一次 **3 倍训练时域推演**（例如在 16 个潜在帧上训练，推演 48 个潜在帧！）以直接监控视觉漂移！\n\n## 权衡、失效模式与规模表现\n\n- 相比固定 `t` 的双向视频扩散，每步训练的优化难度略高（因为模型必须同时应对 `T` 种噪声组合）；此外，一旦物体移出滑动 KV 上下文窗口，模型仍然面临**记忆时域失忆**问题（参见 `open-problems/world-model-long-horizon-rollout-drift`）。"
+}

@@ -33,7 +33,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--fg);
-  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+  font: 14px/1.65 -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Helvetica, Arial, sans-serif;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -926,3 +926,225 @@ button, select {
     position: static;
   }
 }
+
+/* Bilingual Switch & AI Beginner Guide Toggle */
+.lang-switch button {
+  padding: 4px 8px;
+  font: 11.5px/1 var(--mono);
+  font-weight: 600;
+}
+
+.ai-guide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--soft);
+  color: var(--muted);
+  font: 11.5px/1.2 var(--mono);
+  white-space: nowrap;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.ai-guide-toggle[aria-pressed="true"] {
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+  background: color-mix(in srgb, var(--accent-blue) 10%, var(--bg));
+}
+
+.ai-guide-toggle .ai-dot {
+  font-size: 11px;
+  line-height: 1;
+}
+
+.name-en-sub {
+  display: block;
+  margin-block-start: 2px;
+  font: 11.5px/1.4 var(--mono);
+  color: var(--muted);
+}
+
+/* Per-entry AI Beginner Guide Card (<details>) */
+.ai-guide-card {
+  margin-block: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent-blue) 35%, var(--border));
+  border-inline-start: 3px solid var(--accent-blue);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent-blue) 6%, var(--soft));
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.ai-guide-card summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 600 12px/1.4 var(--mono);
+  color: var(--accent-blue);
+  user-select: none;
+}
+
+.ai-guide-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.ai-guide-card summary::after {
+  content: "▾";
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+
+.ai-guide-card[open] summary::after {
+  transform: rotate(180deg);
+}
+
+.ai-guide-body {
+  margin-block-start: 10px;
+  display: grid;
+  gap: 8px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--border-soft);
+}
+
+.ai-guide-row {
+  display: grid;
+  grid-template-columns: 7.2rem minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  line-height: 1.55;
+}
+
+.ai-guide-label {
+  font: 600 11.5px/1.4 var(--mono);
+  color: var(--accent-warm);
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .ai-guide-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}
+
+/* Inline Glossary Term Trigger (Hover / Focus / Click) */
+.glossary-term {
+  display: inline;
+  padding: 0 1px;
+  border-block-end: 1.5px dotted var(--accent-blue);
+  border-radius: 2px;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  text-align: inherit;
+  cursor: help;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.glossary-term:hover,
+.glossary-term:focus-visible,
+.glossary-term[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
+  border-block-end-style: solid;
+  color: var(--accent-blue);
+}
+
+/* Top-Layer Accessible Glossary Hovercard / Toggletip */
+[popover].glossary-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 13px 15px;
+  max-inline-size: min(370px, calc(100vw - 24px));
+  border: 1px solid color-mix(in srgb, var(--accent-blue) 42%, var(--border));
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08);
+  font-size: 12.5px;
+  line-height: 1.55;
+  z-index: 9999;
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
+}
+
+[popover].glossary-popover:is(:popover-open, .\:popover-open, .is-open) {
+  display: block;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+@supports not selector(:popover-open) {
+  [popover].glossary-popover:not(.\:popover-open):not(.is-open) {
+    display: none;
+  }
+}
+
+@starting-style {
+  [popover].glossary-popover:popover-open {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [popover].glossary-popover {
+    transition: opacity 0.16s ease, transform 0.16s ease, display 0.16s ease, overlay 0.16s ease;
+    transition-behavior: allow-discrete;
+  }
+}
+
+.gp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block-end: 8px;
+  padding-block-end: 7px;
+  border-block-end: 1px solid var(--border-soft);
+}
+
+.gp-title {
+  font-weight: 650;
+  font-size: 13.5px;
+  color: var(--fg);
+}
+
+.gp-cat {
+  font: 10.5px/1.3 var(--mono);
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--soft);
+  color: var(--accent-blue);
+  white-space: nowrap;
+}
+
+.gp-section {
+  margin-block-start: 7px;
+}
+
+.gp-section-label {
+  display: inline-block;
+  font: 600 11px/1.3 var(--mono);
+  color: var(--accent-warm);
+  margin-inline-end: 6px;
+}
+
+.gp-footer {
+  margin-block-start: 9px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--border-soft);
+  font: 10.5px var(--mono);
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+

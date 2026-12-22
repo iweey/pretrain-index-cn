@@ -1,0 +1,25 @@
+{
+  "source_sha": "5c6c5bd2a829fa0c",
+  "name": "veScale-FSDP 与 RaggedShard：面向分块量化与矩阵优化器的零拷贝分片",
+  "summary": "用 RaggedShard 取代 FSDP 中僵硬的 1D/行主序张量参数分片——一种灵活且保留分块与矩阵结构的分片布局，实现与分块量化（FP8/NVFP4）及非逐元素矩阵优化器（Muon、Shampoo）的零拷贝 FSDP 协同执行。在数万张 GPU 上相比现有 FSDP 基线带来 +5% 至 +66% 的吞吐提升和 -16% 至 -30% 的显存节省。",
+  "ai_guide": {
+    "tldr": "传统 FSDP 切参数像机械切香肠，一刀切碎了 FP8 量化块和 Muon 优化器所需的完整 2D 矩阵；RaggedShard 改成按整块、整矩阵打包分给各张卡，既省掉反复拷贝拼接的开销，又省下最高三成显存。",
+    "pain_point": "标准 FSDP 把所有参数摊平拉成一条直线，按卡数机械均分。对逐元素更新的 AdamW 没问题，但遇到现代两大法宝就“水土不服”了：一是 FP8/NVFP4 分块量化（128×128 块被一刀切到两张卡上，每次通信前都得额外拷贝补齐）；二是 Muon/Shampoo 矩阵优化器（必须拿到完整 2D 矩阵才能做正交化或预条件计算，被迫做额外 AllGather）。RaggedShard 就像智能装箱：不再把瓷砖劈成两半平分，而是把整块整块（完整矩阵或完整量化块）贪心装进各个箱子，保证每张卡总重量均衡，拿出来零拷贝直接就能算。",
+    "when_to_care": "当你在多卡/大规模集群上把 FSDP 与 Muon、Shampoo/SOAP 等矩阵优化器，或者 FP8/NVFP4 细粒度分块量化结合使用时，采用 RaggedShard 思路可以立刻消除隐形的拷贝开销和峰值显存暴涨。"
+  },
+  "observations": [
+    {
+      "source_label": "veScale-FSDP: Flexible and High-Performance FSDP at Scale（字节跳动 Seed, arXiv:2602.22437）",
+      "metric": "吞吐量与 HBM 显存（throughput_and_hbm_memory）",
+      "delta": "在可扩展至数万张 GPU 的规模下，通过 RaggedShard 零拷贝分片相比现有 FSDP 基线实现 +5% 至 +66% 的吞吐量提升以及 -16% 至 -30% 的峰值显存降低",
+      "notes": "解锁了与分块量化以及 Shampoo、Muon 等非逐元素优化器的零拷贝原生兼容（v3，2026 年 4 月）。"
+    },
+    {
+      "source_label": "veScale: A Flexible, Eager-Mode Framework for Hyperscale LLM/RL（arXiv:2509.07003）",
+      "metric": "加速比与代码复杂度（speedup_and_code_complexity）",
+      "delta": "通过 Eager SPMD 与单设备等价的分布式 RNG，相比 TorchTitan 实现最高 2.2× 加速并减少 78.4% 的代码复杂度",
+      "notes": "承载 veScale-FSDP 的配套框架（github.com/volcengine/veScale）。"
+    }
+  ],
+  "body": "## 核心机制\n\n经典 FSDP1 将所有参数拉平进单个 1D 缓冲区并切成等长的连续块（`numel / W`）。FSDP2（`DTensor`）转向了逐参数第 0 维切分（`dim=0`）。然而，当这两种布局与现代前沿训练的两大标配组合时，都会**静默失效或引发沉重的额外显存拷贝**：\n\n1. **分块量化（Block-wise Quantization，如 FP8 `128×128`、MXFP8 `1×32`、NVFP4 `16×16`）：** 任意偏移量的按卡切分会把一个量化块拦腰劈跨到两张 GPU 上，迫使每次量化集合通信前都要走一遍完整的临时拷贝与重新填充。\n2. **非逐元素优化器（`muon-optimizer`、`shampoo-and-soap-preconditioning`）：** 逐元素的 AdamW 对每个标量独立更新，因此任意切分都是精确的。但 Muon（Newton-Schulz 正交化）与 Shampoo（Kronecker 预条件器）要求在所属卡上持有**完整无缺的 2D 矩阵**——这迫使系统做临时的额外 `AllGather` 通信，或者退回到更慢的非分片优化器缓冲区！\n\n**`RaggedShard`** 通过将分片从“等字节机械切分”推广为跨卡的**结构对齐、允许不等长（“参差/ragged”）单元分配**，同时化解了这两个难题：\n\n- **单元原子划分（Unit-Atomic Partitioning）：** 每个分片归属卡分得整数个*完整的逻辑单元*（例如供 Muon/Shampoo 使用的完整 2D 矩阵，或供 FP8/MXFP8 使用的对齐 `128×128` / `1×32` 块），通过贪心均衡算法最小化跨卡负载不均。\n- **零拷贝视图与集合通信：** 参数、量化缩放因子与优化器状态在每张卡的分片内部保持内存连续，无需运行时重排/变形缓冲区，直接基于打包的参差元数据执行标准 NCCL `AllGather` / `ReduceScatter`。\n- **自动显存/计算均衡：** 由于各参差归属卡的元素总数可能略有差异，规划器会在全局层列表上做装箱调度（bin-packing），使峰值 HBM 和优化器 FLOPs 在所有 GPU 间保持高度均衡。\n\n## 极简洁净室伪代码\n\n```python\nfrom dataclasses import dataclass\nfrom typing import List, Tuple\n\n@dataclass\nclass RaggedPlacement:\n    rank: int\n    param_names: List[str]\n    total_elems: int\n\ndef plan_ragged_shard(named_shapes: List[Tuple[str, Tuple[int, ...]]], world_size: int, align_unit: str = \"matrix\"):\n    \"\"\"\n    Greedy LPT (Longest Processing Time) bin-packing of atomic parameter units across ranks.\n    Preserves whole 2D matrices for Muon/Shampoo (zero extra AllGather) or aligned blocks for FP8/NVFP4.\n    \"\"\"\n    loads = [0] * world_size\n    assignments = [[] for _ in range(world_size)]\n\n    # Sort largest matrices/blocks first for tight worst-case balance\n    items = []\n    for name, shape in named_shapes:\n        elems = 1\n        for d in shape:\n            elems *= d\n        items.append((elems, name))\n    items.sort(reverse=True)\n\n    for elems, name in items:\n        target = min(range(world_size), key=lambda r: loads[r])\n        assignments[target].append(name)\n        loads[target] += elems\n\n    return [RaggedPlacement(r, assignments[r], loads[r]) for r in range(world_size)]\n```\n\n## 超参数旋钮与安全默认值\n\n- **原子分片单元：**\n  - 搭配 **Muon / Shampoo / SOAP** 时：以**完整 2D 矩阵**为粒度分片（跨所有层运行 LPT 装箱，使各卡优化器步负载差异控制在 `< 5%` 以内）。\n  - 搭配 **FP8 分块量化 / NVFP4（不含 Muon）** 时：将分片偏移对齐至 `128×128`（或 `16×16` / `1×32`）块元素数的整数倍，确保块缩放因子绝不跨卡。\n- **填充与集合通信对齐：** 在每个通信桶内仅将每张卡的参差扁平包填充（pad）到**最大负载卡的大小**（`max(loads)`）一次，从而让 `AllGather` 保持为单次融合集合通信且浪费字节几乎可以忽略。\n- **HSDP vs 全局 FSDP：** 当 `world_size` 极大（`10K+`）且单个矩阵也很庞大（例如 `d_model = 8192`, `ffn = 28672`）时，应将 RaggedShard 与 HSDP / 子网格分片结合，确保每张卡都能分到多个矩阵，而不至于让尾部卡轮空。\n\n## 100 步冒烟测试\n\n- 在启用 **Muon** 的情况下，将 `veScale-FSDP (RaggedShard)` 与单卡基线或标准 FSDP2 对比运行 20–100 步：确认参数校验和严格匹配（FP32 下 `max_diff < 1e-5`），且 Profiler 中**没有**出现意外的额外 `AllGather` 或 `.contiguous()` 显存分配尖峰。\n- 检查跨所有卡的 `max(rank_elems) / mean(rank_elems)`：不均衡度应保持在 `<= 1.05`（否则应切换为更小的原子单元或扩大参与装箱的层池）。\n- 通过 `torch.cuda.max_memory_allocated()` 追踪峰值已分配 HBM——在拷贝繁重的量化/矩阵优化器技术栈上，预期可观察到 16–30% 的峰值显存降幅。\n\n## 权衡、失效模式与规模表现\n\n- **极少层数下的极端不均衡：** 如果模型总矩阵数少于 `world_size`（例如 32 层模型跑在 4,096 张 GPU 上），整矩阵分片会让绝大多数卡无事可干——此时应回退到 HSDP 副本分片，或仅在块对齐维度上切分矩阵并搭配分布式预条件器支持（参见 `dion-and-dion2-distributed-orthonormalized`）。\n- **Checkpoint 复杂度：** 参差分片在各卡上的字节长度不一致；务必配合与并行度无关的 checkpoint 元数据格式（`in-memory-p2p-and-unified-checkpointing` / DCP），确保模型能在不同集群规模间干净重加载。"
+}

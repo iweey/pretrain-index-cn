@@ -1,0 +1,19 @@
+{
+  "source_sha": "79e8082c6c5dcf60",
+  "name": "并行注意力与 FFN Transformer 块（PaLM / GPT-J）",
+  "summary": "从同一个归一化输入并行运行自注意力与 FFN 子层（y = x + Attn(Norm(x)) + FFN(Norm(x))），从而把 QKV 与 FFN 投影融合为一个大 GEMM，并将张量并行（TP）的 All-Reduce 次数减半——但在中小规模下存在明确的质量权衡。",
+  "ai_guide": {
+    "tldr": "把 Transformer 里原本“先算注意力、再算 FFN”的串行流水线改成“两者同时开算”，把两趟矩阵乘法和两趟显卡通信合成一趟来提速。",
+    "pain_point": "在标准串行 Transformer 块中，FFN 必须死等注意力算完、做完一次张量并行（TP）All-Reduce 通信之后才能开工，导致每层都要跑两趟昂贵的跨卡通信。就好比工厂里两道工序原本一前一后排队，每做完一道就要把半成品搬去隔壁车间汇总；改成并行块后，两道工序对着同一份原材料同时开工、最后一起打包汇报，能省下约 15% 的训练时间。但代价是模型的“有效串行深度”减半，在小中规模模型上往往会掉一点精度。",
+    "when_to_care": "在 60B 以上超大规模且依赖重度同步张量并行（TP >= 4）、同时缺乏 Async-TP 通信掩盖的训练栈中可以考虑；但在 2024–2026 年的现代训练体系下，Async-TP 已经能掩盖串行块的通信延迟，因此绝大多数 30B 以下乃至前沿大模型都重新回归了精度更高的标准串行块。"
+  },
+  "observations": [
+    {
+      "source_label": "PaLM: Scaling Language Modeling with Pathways（Chowdhery 等，Google）",
+      "metric": "挂钟速度与困惑度权衡（wall_clock_speed_vs_perplexity）",
+      "delta": "通过融合 QKV+FFN 矩阵乘法并将 TP All-Reduce 减半，使训练单步时间加快约 15%；在 8B 规模下出现轻微质量退化，但在 62B 规模时该退化基本消失",
+      "notes": "曾用于 GPT-J、PaLM、Cohere Command-R 和 ViT-22B；值得注意的是，Llama 3、DeepSeek-V3、Qwen3 和 OLMo 2 均未采用，它们保留了串行块以换取更高的单位参数质量。"
+    }
+  ],
+  "body": "## 机制\n\n标准的串行 Transformer 块先计算 `h = x + Attn(Norm_1(x))`，再计算 `y = h + FFN(Norm_2(h))`（存在两级串行依赖、两次独立的输入投影，以及每层**两次**张量并行 All-Reduce）。**并行块（Parallel Block）**移除了这一串行依赖：\n\n```\nx_norm = RMSNorm(x)\ny = x + Attn(x_norm) + FFN(x_norm)\n```\n\n这使得算子可以将 `[W_Q, W_K, W_V, W_gate, W_up]` 融合为单个宽输入 GEMM，将 `[W_O, W_down]` 融合为单个输出投影，并且每层只需执行**一次**张量并行 All-Reduce 而非两次（使挂钟单步吞吐提升约 15%）。\n\n## 极简净室伪代码\n\n```python\ndef parallel_block_forward(x, norm, attn, ffn):\n    h = norm(x)\n    # In production, fuse QKV + FFN_in GEMMs and W_O + W_down TP All-Reduce\n    return x + attn(h) + ffn(h)\n```\n\n## 超参数旋钮与安全默认值\n\n- 仅在 `TP >= 4` 时才融合 TP 集合通信（此时把 2 次集合通信砍成 1 次收益最大）。\n- 如果在并行块内部使用 `qk-norm`（如 ViT-22B），请保持 `qk-norm` 独立于共享的输入归一化层。\n\n## 100 步冒烟测试\n\n- 在你的目标规模下**同时**验证单步吞吐（`TP = 8` 时提速 `+10–15%`）以及等 Token 验证集 Loss：如果运行 `< 30B` 的稠密模型且具备现代 Async-TP 重叠机制（它本就能在串行块上隐藏 TP 延迟），通常串行块在 IsoFLOP 质量上会胜出！\n\n## 权衡、失效模式与规模行为\n\n- **为何 2024–2026 年的前沿模型大多回归了串行块：** 并行块将模型的有效串行组合深度砍掉了一半（`L` 次串行步而非 `2L` 次），在 `<= 10B` 规模下会损害推理能力和困惑度。与此同时，**Async-TP GEMM 与集合通信重叠**以及 **FSDP2** 已经消除了 2022 年最初催生并行块的大部分 TP 通信惩罚。\n"
+}

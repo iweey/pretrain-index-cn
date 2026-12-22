@@ -1,0 +1,31 @@
+{
+  "source_sha": "de59439bb6e5659e",
+  "name": "网络规模模糊去重（MinHash LSH）、精确子串与语义去重",
+  "summary": "从网络爬虫语料中清除近似重复文档（MinHash LSH）、重复样板子串（后缀数组）以及语义冗余簇（嵌入 k-means），显著减少逐字死记与复读并提升样本效率——同时警示在 10T+ 跨快照语料上切忌盲目执行过于激进的全局去重。",
+  "ai_guide": {
+    "tldr": "给互联网语料做四级“防复读体检”（精确哈希→文档模糊指纹 MinHash→重复页眉页脚子串剥离→语义聚类去重），但记住在几十个历史爬虫快照间千万别一刀切全局去重，否则反而把经典好文章洗没了。",
+    "pain_point": "原始 Common Crawl 里有 50%–85% 都是复制粘贴的镜像站和千篇一律的网页页脚，喂给大模型就像让它反复背同一本烂广告册——不仅浪费算力，还会引发严重过拟合和逐字背诵泄露。但 FineWeb 发现了一个反直觉的大坑：好文章（比如经典教程）因为常年屹立不倒，出现在 96 次爬虫快照里，全局去重把它压成 1 份，而随生随灭的垃圾页每次都不重样全留了下来！所以按单次快照去重或记录重复次数给优质常青页加权才是正解。",
+    "when_to_care": "只要你使用网页爬虫或开源代码库做预训练，去重都是必选基建；尤其是进入多快照、万亿级 Token 规模时，去重粒度（单快照 vs 全局）和代码阈值（0.85–0.90）的取舍直接影响模型上限。"
+  },
+  "observations": [
+    {
+      "source_label": "去重训练数据让语言模型更好（Lee 等，Google，ACL 2022）",
+      "metric": "val_perplexity_and_memorization",
+      "delta": "精确子串去重 + MinHash 近似去重将逐字记忆（verbatim memorization）降低了 10 倍以上，大幅削减训练-测试集重叠，并以更少的训练步数追平基线困惑度",
+      "notes": "表明精确子串去重能够捕获文档级 MinHash 漏掉的重复页眉、导航栏与开源协议声明块。"
+    },
+    {
+      "source_label": "FineWeb 数据集（Penedo 等，HuggingFace，NeurIPS 2024）",
+      "metric": "downstream_eval_score",
+      "delta": "在横跨 96 个 Common Crawl 快照的实验中，按单次快照执行 MinHash LSH 去重击败了激进的跨快照全局去重！",
+      "notes": "极为关键的反直觉发现：跨快照全局去重会不成比例地丢弃在多次爬取中持续留存的高价值常青页面（教程、百科文章），却保留了昙花一现的低质垃圾页！"
+    },
+    {
+      "source_label": "SemDeDup（Abbas 等，Meta）",
+      "metric": "data_efficiency",
+      "delta": "基于向量嵌入的语义去重剪枝了 20%–50% 语义冗余的网络样本，在同等甚至更少数据上达到持平或更优的下游性能",
+      "notes": "计算开销高于 MinHash；通常在 URL + MinHash 过滤之后选择性地应用。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n原始 Common Crawl 中包含 50%–85% 的重复网页、镜像站点以及样板页脚。反复训练嘈杂的网页模板不仅白白浪费 FLOPs、诱导模型生成时陷入逐字复读（regurgitation），还会在大规模训练时引发灾难性的双下降/过拟合（Hernandez 等人指出，哪怕只有 0.1% 的高重复数据也能明显拉低 1B+ 模型的表现！）。\n\n生产级数据流水线按计算开销由低到高逐层叠加去重：\n1. **精确 URL 与精确文档哈希**（对归一化文本计算 SHA-256 / xxHash64）。\n2. **模糊文档 MinHash LSH：** 在词级 5-gram 上计算 `128–140` 个 MinHash 签名（例如 `14 bands × 8 rows`，瞄准 Jaccard 相似度 `>= 0.8`）以合并近似重复页面。\n3. **精确子串 / 行级去重：** 在文档内部或跨文档剥离长度 `>= 50` Token 的重复样板片段（Cookie 横幅、Apache 许可证文本、导航栏）。\n4. **可选语义去重（`SemDeDup`）：** 用 k-means 对稠密文档嵌入向量聚类，并在每个簇内剪枝余弦距离小于 `epsilon` 的冗余样本。\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\n# Standard MinHash LSH banding parameters:\n# Probability a pair with Jaccard similarity s shares >= 1 band: P = 1 - (1 - s^r)^b\ndef lsh_match_prob(jaccard: float, bands: int = 14, rows: int = 8) -> float:\n    return 1.0 - (1.0 - jaccard ** rows) ** bands\n# With b=14, r=8 (112 hashes): s=0.8 -> P=0.92, s=0.5 -> P=0.05 (sharp threshold ~0.75-0.80)\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **FineWeb 全局去重陷阱（高价值工程洞察！）：** 在跨越几十个 Common Crawl 快照的多万亿 Token 语料上，**跨所有快照做全局去重反而可能拉低准确率**，因为高质量的常青页面会在多个快照里反复出现并被折叠成仅 1 份，而昙花一现的低质量垃圾页却得以幸存！应对之道是要么*按单个快照*分别去重（FineWeb），要么追踪重复簇的命中次数并对**高质量多命中簇进行加权上采样**（Nemotron-CC / DCLM）！\n- **保留簇大小元数据：** 将每篇幸存文档的原始重复计数存成元数据字段，供下游质量分类器作为特征使用。\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 在启动全集群 ETL 前，人工抽检 100 对随机*被移除*的文档对和 100 篇随机*保留*的文档；确认 Jaccard 阈值（`~0.8`）没有把仅共享相同开源协议头文件的不同源代码误合并为重复（对代码应先剥离协议头或提高阈值！）。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- 对代码仓库过度去重（尤其是样板 import 语句或单元测试套件）会严重摧毁代码评测基准；代码流水线通常采用更高的 Jaccard 阈值（`0.85–0.90`）或仓库级去重。\n"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "e0082fe73477e6a2",
+  "name": "嵌套弹性多合一超网架构（MatFormer 与 Flextron）",
+  "summary": "训练单个具备嵌套子网粒度的通用 Transformer 超网——MatFormer 按 FFN 隐藏层切片，Flextron 则扩展至注意力头 + MLP 宽度并结合自适应 token 路由——从而在部署时零额外训练即可免费切出数十个合法子模型，或直接复用为天然对齐的投机解码草稿模型。",
+  "ai_guide": {
+    "tldr": "把大、中、小好几个模型像俄罗斯套娃一样塞进同一个权重矩阵里一起训练，部署时根据手机或服务器显存大小直接“切前 25%、50% 或 100% 通道”拿出来就用，一鱼多吃。",
+    "pain_point": "平时为了覆盖高中低端硬件，团队往往要分别从零训练和维护 1B、3B、8B、16B 多个独立模型，算力和维护成本成倍增加；而且拿独立小模型给大模型做投机解码（speculative decoding）草稿时，由于表征不对齐，接收率经常不高。MatFormer/Flextron 就像编写一本自带精华高亮的教科书：核心基础全排在矩阵最前面（前 25% 神经元），进阶细节依次往外套娃排布，端侧设备只截前段就能独立跑，大服务器全量跑还能直接拿内层切片当天然同源的投机解码草稿。",
+    "when_to_care": "当你计划一套权重横跨多种显存/延迟档位（如手机端与云端同源模型家族，像 Gemma 3n 采用的 MatFormer），或者需要天然高接收率的投机解码草稿模型时，非常值得采用。"
+  },
+  "observations": [
+    {
+      "source_label": "MatFormer (Devvrit et al., 2023)",
+      "metric": "elastic_submodel_accuracy_vs_standalone_training",
+      "delta": "从单个训练好的 MatFormer 超网中提取出数十个嵌套 FFN 切片子模型，在多种部署预算下追平或非常接近各自独立训练的基线模型",
+      "notes": "支持按层混搭不同 FFN 粒度的 Mix'n'Match 切片，零额外训练即可获得平滑的精度-延迟权衡曲线。"
+    },
+    {
+      "source_label": "Flextron (Cai et al., 2024)",
+      "metric": "elastic_head_and_mlp_conversion",
+      "delta": "通过轻量转换现有 LLM，将嵌套弹性同时扩展至注意力头与 MLP 宽度并引入输入自适应 token 路由，构建了多合一的弹性部署家族",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n部署一个 LLM 产品家族通常意味着为每一档延迟/显存规格（`1B`、`3B`、`8B`、`16B`）各自训练并维护**独立**的 checkpoint——导致预训练算力、数据准备验证以及模型存储开销成倍增长。更糟的是，将独立训练的小模型作为草稿模型配对到大模型做投机解码（speculative decoding）时，只要二者数据或表征发生漂移，草稿接收率就会明显下降（见 `test-time-and-speculative-scaling-laws`）。\n\n**MatFormer**（2023）与 **Flextron**（2024）将一整套嵌套协同训练的子模型打包进**同一个超网 checkpoint** 内部——让你在推理部署时零额外训练，就能精准切出匹配目标设备 HBM 或延迟 SLA 的模型尺寸！\n\n## 机制与精简架构实现\n\n**MatFormer（嵌套 FFN）**：\n固定一组嵌套递增的 FFN 中间宽度序列 `d_1 < d_2 < ... < d_g = d_ff`（例如 `g = 4` 档：占 `d_ff` 的 `25%`、`50%`、`75%`、`100%`）。所有档位共享完全同一份线性层参数张量，第 `i` 档只需切片取出**前 `d_i` 行/列**（`W_gate[:d_i, :]`、`W_up[:d_i, :]`、`W_down[:, :d_i]`）。\n- 在每个训练步（或微批次）中，对**一个或多个采样粒度**计算损失（通常交替或联合加权平均 `loss = sum_i λ_i * L(submodel_i)`），迫使最内层前 `d_1` 个神经元承载最核心的通用表征，而外层切片负责逐级精修。\n- 部署时，任意档位 `d_i`——甚至跨层自由组合的 **Mix'n'Match** 中间规格——都可以直接按连续内存布局切片提取！\n\n**Flextron（注意力 + MLP + 输入自适应路由）**：\n将 MatFormer 的切片机制同时扩展到**注意力头与 MLP 宽度**，支持将已有的预训练 LLM **转换**为弹性超网（避免从零重训），并增加了一个轻量级的输入自适应路由器，使简单 token 走更小的内层切片、困难 token 调用完整模型。\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass MatFormerSwiGLU(nn.Module):\n    \"\"\"Clean-room nested SwiGLU FFN supporting contiguous sub-network slicing.\"\"\"\n    def __init__(self, d_model: int, d_ff: int, granularities: tuple[int, ...]):\n        super().__init__()\n        assert granularities[-1] == d_ff\n        self.granularities = granularities\n        self.w_gate = nn.Linear(d_model, d_ff, bias=False)\n        self.w_up = nn.Linear(d_model, d_ff, bias=False)\n        self.w_down = nn.Linear(d_ff, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor, active_d: int | None = None) -> torch.Tensor:\n        d = active_d if active_d is not None else self.granularities[-1]\n        # Contiguous leading slice: zero gather overhead during inference!\n        gate = F.linear(x, self.w_gate.weight[:d, :])\n        up = F.linear(x, self.w_up.weight[:d, :])\n        return F.linear(F.silu(gate) * up, self.w_down.weight[:, :d])\n```\n\n## 工程实践避坑与论文/代码差异\n\n- **内层与外层的梯度干扰（“三明治法则”权衡）**：每步同时更新全部 `g` 个档位会消耗 `g×` FLOPs！每步只随机抽 1 个档位虽然便宜（`1×` FLOPs），但噪声较大且可能拖慢全尺寸模型的峰值收敛。常见折中方案是每步运行**全尺寸模型 + 最小子模型 + 1 个随机中间档位**（或按比例轮换并给最大档位更高权重），同时分别监控*每一档*的验证集 loss。\n- **跨切片保持激活尺度均衡**：将 FFN 宽度从 `d_ff` 切到 `d_ff/4`，在初始化瞬间会让 `W_down(h)` 的求和方差大致缩小到 `1/4`！虽然 LayerNorm/RMSNorm 和联合训练会很快让内层权重自我补偿，但从已有 checkpoint 转换弹性超网时，最小档位在初期往往会出现更大的 loss 缺口。\n- **别忽视 KV Cache / 注意力瓶颈**：MatFormer 只切 FFN——这意味着所有子模型的**注意力头数和 KV Cache 大小完全不变**！如果你的推理瓶颈是长上下文解码时的 KV Cache 显存，请选用 **Flextron**（注意力头 + MLP 同时切片），而非仅切 FFN 的 MatFormer。\n- **部署前务必重新打包切片张量**：上线部署时，必须把切片后的子矩阵（`[:d, :]`）物理拷贝成独立的连续内存 checkpoint，切忌在每次前向传播时动态索引切片——否则 PyTorch 的视图（view）依然会把整个超网死占在 HBM 显存里。\n- **天然对齐的投机解码红利**：MatFormer/Flextron 的内层切片与全模型共享完全一致的隐状态语义和分词器，使其成为极佳的零额外训练投机解码草稿模型（务必实测验证接收率 `α`！）。\n\n## 核心旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 备注 |\n|---|---|---|\n| `granularities` | `4` 个嵌套比例（`0.125, 0.25, 0.5, 1.0` 或 `0.25, 0.5, 0.75, 1.0`） | 必须能被张量并行分片数整除（`% tp_size == 0`） |\n| `sampling_mode` | 全档位联合或加权随机采样 | 若最大档位的峰值精度最关键，需调高其权重 |\n| `elastic_axes` | 仅 FFN（MatFormer）vs FFN + 注意力头（Flextron） | 若 KV Cache/prefill 延迟占主导，需同时切注意力头 |\n| `conversion_vs_scratch` | 从零训练（MatFormer）或 CPT 转换（Flextron） | 转换路线可避免前期支付完整超网的从零训练成本 |\n\n## 100 步冒烟测试\n\n- 验证**严格切片独立性**：以 `active_d = d_1` 执行一次前向传播，并与仅由 `[:d_1, :]` 拷贝权重构建的独立稠密模型对比；最大绝对误差必须严格为 `0.0`！\n- 训练 200 步，在完全相同的验证 batch 上记录**全部**档位（`d_1, ..., d_g`）的验证集 loss；确认满足严格单调序 `L(d_1) >= L(d_2) >= ... >= L(d_g)` 且每一档均稳步下降。\n\n## 何时不要使用\n\n- 当你从头到尾只会部署**单一**固定尺寸的模型，希望不受任何内层梯度干扰、榨干每 FLOP 的峰值精度时。\n- 在重度张量并行（`TP >= 8`）部署下，最小 FFN 切片 `d_1 / TP` 可能出现对齐问题或过窄，导致 Tensor Core 利用率低下。\n- 当你想从已经训完的旗舰 checkpoint *事后*压缩出单参数质量极高的独立小模型时——请与 `minitron-structured-pruning-distillation` 对比权衡。\n"
+}

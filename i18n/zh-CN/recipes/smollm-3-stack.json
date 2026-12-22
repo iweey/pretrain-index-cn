@@ -1,0 +1,11 @@
+{
+  "source_sha": "219ee937d98b5caf",
+  "name": "SmolLM3 3B 全开源过训练 iRoPE 技术栈",
+  "summary": "完全开源的 3B 蓝图，在 11.2T Token 上深度过训练（约 3,700 Token/参数），结合 GQA、3:1 混合 RoPE/NoPE（iRoPE）、文档内掩码、三阶段 FineWeb/DCLM/数学/代码课程、WSD 冷却以及 64K→128K YaRN 上下文扩展。",
+  "ai_guide": {
+    "tldr": "SmolLM3 是 Hugging Face 给 3B 小模型喂下 11.2 万亿 Token“超级题海”的透明配方，靠 3:1 交替省掉部分位置编码（iRoPE）和严密的文档隔离，让小身材也能顺畅吃下 128K 长文。",
+    "pain_point": "小模型（3B）参数少，如果只按 Chinchilla 比例训几十 B Token，知识量根本不够看；而且把多个短文档拼成一条长序列训练时，跨文档互相偷看会污染长文本外推能力。SmolLM3 就像给天资聪颖的小个子学生做超长周期的精读训练（高达 3,700 Token/参数），同时在每 4 层里留 1 层不带位置编码的 NoPE 层帮它摆脱距离束缚，再严格用掩码隔断不同文章，最后用数学和代码精讲退火冲刺。",
+    "when_to_care": "当你准备在有限算力下打造端侧/小尺寸强力模型（1B–4B），想了解过训练（Overtraining）、iRoPE 混合位置编码、文档内掩码与三阶段退火数据的完整公开消融细节时，SmolLM3 是极佳的教科书范本。"
+  },
+  "body": "## 技术栈概览\n\nSmolLM3（HuggingFaceTB）是一份具有里程碑意义的透明小模型预训练配方（`3B` 稠密模型、`11.2T` Token——以约 `3,700` Token/参数实现了极致的 `overtraining-inference-optimal-scaling`），公开记录了每一项架构与数据消融实验。\n\n## 相比上一代的核心差异\n\n- 采纳了 **3:1 混合 `nope-and-hybrid-irope`**（每第 4 层移除 RoPE）与 `document-packing-intra-doc-masking`，通过 YaRN 从 `4K` → `64K` → `128K` 无缝扩展上下文。\n- 将 `wsd-schedule` 与多阶段数据课程相结合，在阶段 2–3 的中训练（`mid-training-annealing-cooldown`）期间大幅拉高 FineMath、Stack-Edu 代码与合成推理数据的权重。\n"
+}

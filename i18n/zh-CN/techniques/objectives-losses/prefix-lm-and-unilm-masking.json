@@ -1,0 +1,25 @@
+{
+  "source_sha": "66647c8a58009da8",
+  "name": "前缀语言模型与统一注意力掩码预训练（Prefix-LM 与 UniLM）",
+  "summary": "在单一 Transformer 堆叠内，对输入前缀施加双向自注意力、对续写目标施加因果掩码，从而实现统一的 NLU/NLG 预训练（UniLM），并在多任务提示微调后展现出比纯因果解码器更强的泛化能力。",
+  "ai_guide": {
+    "tldr": "不用拆成编码器和解码器两套网络，只需改一下注意力遮罩矩阵：读题目（前缀）时前后通看、写答案（续写）时老实从左往右写。",
+    "pain_point": "纯因果 LLM 在读你的提示词或输入图片时，前面的词也看不到后面的提示词，白白浪费了提示词一次性全给出的优势；而传统编码器-解码器（Encoder-Decoder）又要养两套参数，切分和部署麻烦。Prefix-LM 巧妙地在一个纯解码器架构里“一分为二”：对前缀部分放开双向注意力，让模型彻底吃透题干或整张图；到了生成答案部分立刻切回因果掩码，兼顾了强理解与顺畅生成。",
+    "when_to_care": "在**视觉-语言多模态模型（VLM）**里非常吃香（如 PaliGemma、Transfusion 对整张图像的 Prefix 块采用双向注意力，文本续写用因果注意力），也适合单轮问答/摘要任务；但如果是多轮对话文本模型且极度依赖前缀 KV-Cache 复用（Prompt Caching），动态文本 Prefix-LM 会破坏跨轮缓存，慎用！"
+  },
+  "observations": [
+    {
+      "source_label": "Unified Language Model Pre-training for NLU and NLG (UniLM, Dong et al., 2019)",
+      "metric": "自然语言理解与序列到序列摘要（NLU_and_seq2seq_summarization）",
+      "delta": "仅用单一 Transformer 联合双向、从左到右、从右到左及 seq2seq（Prefix-LM）四种注意力掩码训练，在 NLU 上持平或超越 BERT，同时在生成任务上击败 seq2seq 基线",
+      "notes": "证明仅靠切换注意力掩码即可在双向与因果范式间无缝共享全部参数。"
+    },
+    {
+      "source_label": "What Language Model Architecture and Pretraining Objective Work Best for Zero-Shot Generalization? (Wang et al., ICML 2022)",
+      "metric": "零样本多任务提示评测（zero_shot_multitask_prompted_eval）",
+      "delta": "纯因果解码器在无监督零样本泛化上领先，而 Prefix-LM / 非因果编码器-解码器模型在经过多任务提示微调后适配效果显著更佳",
+      "notes": "严格受控对比实验，清晰解耦了架构（因果 vs Prefix-LM vs 编解码器）与训练目标（AR vs MLM/span）。"
+    }
+  ],
+  "body": "## 问题与动机\n\n纯因果 Decoder-only LLM 强制提示词（或输入图像 / 文档）内部的每个 Token 只能严格关注更早出现的前缀 Token，尽管整个提示词在预填充（prefill）阶段其实是同时到达的。编码器-解码器（Encoder-Decoder）模型用独立的双向编码器解决了这一点，却使参数切分复杂度翻倍，并让编码器与解码器之间的 KV 预算分配变得棘手。**Prefix-LM** 只需修改注意力掩码，就能在**单一均质解码器堆叠**内获得双向提示编码能力：在前缀 `[0, P)` 内部双向可见，在目标 `[P, L)` 上保持因果。\n\n## 机制与干净参考架构\n\n对于长度为 $L$、拆分为前缀 $[0, P)$ 与目标续写 $[P, L)$ 的序列：\n\n- 位置 $q < P$ 可关注全部键 $k < P$（双向）。\n- 位置 $q \\ge P$ 可关注全部键 $k \\le q$（完整前缀 + 因果历史）。\n- 交叉熵损失**仅在目标 Token** $q \\in [P, L)$ 上计算（或像 UniLM 那样可选地对前缀中的掩码子集计算）。\n\n搭配**文档打包（document packing）**时，需增加 `doc_id` 约束以确保注意力绝不跨打包文档泄漏：\n\n$$\nM(q, k) = (\\text{doc}_q = \\text{doc}_k) \\;\\land\\; \\big((q \\ge k) \\lor (\\text{is\\_prefix}_q \\land \\text{is\\_prefix}_k)\\big)\n$$\n\n```python\nimport torch\n\ndef prefix_lm_mask_mod(doc_ids: torch.Tensor, is_prefix: torch.Tensor):\n    \"\"\"Compatible with torch.nn.attention.flex_attention create_block_mask.\"\"\"\n    def mask_mod(b, h, q_idx, kv_idx):\n        same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]\n        causal = q_idx >= kv_idx\n        bidir_prefix = is_prefix[b, q_idx] & is_prefix[b, kv_idx]\n        return same_doc & (causal | bidir_prefix)\n    return mask_mod\n\ndef dense_prefix_lm_mask(seq_len: int, prefix_len: int, device: str = \"cuda\") -> torch.Tensor:\n    \"\"\"Boolean allowed-attention mask [L, L] (True = attend) for testing/small L.\"\"\"\n    idx = torch.arange(seq_len, device=device)\n    q = idx[:, None]\n    k = idx[None, :]\n    return (q >= k) | ((q < prefix_len) & (k < prefix_len))\n```\n\n## 实战陷阱与代码/论文差异\n\n- **多轮对话 KV-Cache 失效：** 在对话/Agent 服务中，纯因果模型可直接把第 2 轮追加到第 1 轮的 KV Cache 后面。而用 Prefix-LM 时，如果把第 1 轮 + 第 2 轮合起来当作双向前缀，第 1 轮的 KV 状态就会发生改变，**必须从头重算**（除非你只对第 0 轮静态系统提示/图像前缀启用双向注意力，如 PaliGemma / Transfusion 的做法）。\n- **损失掩码 vs 前缀损失：** 因为双向前缀 Token 能看到自身以及未来的前缀 Token，**切勿在前缀 Token 上计算下一 Token 交叉熵**——否则模型会直接通过注意力偷看 Token $t+1$ 作弊（Loss 会瞬间崩塌至 `0.0`！）。\n- **动态随机采样 `prefix_len`：** 预训练期间务必动态采样 $P$（例如 `Uniform[0.1 * L, 0.7 * L]`）；固定 $P$ 会导致模型在前缀边界处发生位置过拟合。注意当 $P = 0$ 时即退化为纯因果 AR。\n- **稠密浮点掩码 OOM：** 标准 FlashAttention-2 在不写额外 kernel 时仅支持因果或滑动窗口掩码；在 `L >= 4096` 时物化 `[B, 1, L, L]` 稠密掩码会直接毁掉吞吐并打爆 HBM。请使用 `FlexAttention` 块掩码或 FlashAttention 的 varlen/prefix 扩展。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 典型范围 | 耦合 / 调参说明 |\n|---|---|---|---|\n| `prefix_ratio`（`P/L`） | `Uniform(0.1, 0.6)`（VLM 则为固定图像前缀） | `0.0 – 0.75` | 在约 20–50% 的样本上设 `prefix_ratio=0` 可保留纯因果零样本能力。 |\n| `loss_on_prefix` | `False`（始终遮蔽前缀目标） | `False` | 仅当同时对前缀 Token 施加 MLM 破坏（UniLM 风格）时才可开启。 |\n| `causal_lm_mix_prob` | `0.2 – 0.5` | `0.0 – 0.8` | 将已预训练的因果模型改造为 Prefix-LM 时，需要一段短暂的冷却适配阶段（占 `5–10%` Token）。 |\n\n## 100 步冒烟测试\n\n1. 验证防注意力作弊保护：确认 `loss_targets` 遮蔽了**全部**前缀 Token `[0, P)`（检查第 10 步 Loss 从接近 `ln(V)` 起步，绝不会 `< 1.0`）。\n2. 扰动目标区间 `[P, L)` 内的某个未来 Token 并运行前向，断言前缀隐藏状态 `[0, P)` **按位完全一致**（`max_abs_diff == 0`），证明目标区信息没有倒灌进前缀。\n3. 扰动较靠后的前缀 Token `P - 1`，验证更早的前缀状态 `0` **确实发生变化**（`max_abs_diff > 0`），证明双向前缀注意力真正生效。\n\n## 何时不要使用\n\n- 当服务场景需要长多轮前缀缓存会话（Prompt Caching / RadixAttention 强依赖只追加的因果 KV Cache）时，**不要**使用动态文本 Prefix-LM。\n- 如果目标是不经下游多任务/SFT 适配的纯无监督零样本续写，也不必采用——Wang 等人（2022）表明在提示微调之前，标准因果解码器优于 Prefix-LM。"
+}

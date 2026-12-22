@@ -1,0 +1,25 @@
+{
+  "source_sha": "37185e831ecb0dd6",
+  "name": "前置均方根归一化（Pre-LN with RMSNorm）",
+  "summary": "将省去均值中心化的均方根归一化（RMSNorm）置于每个 Transformer 子层的输入端而非残差加法之后，从而稳定梯度流并降低归一化计算开销。",
+  "ai_guide": {
+    "tldr": "在每个注意力和前馈层入口前放一个“简化版 LayerNorm”（不算均值、只除均方根），既让残差主干道畅通无阻好训练，又跑得比原版 LayerNorm 更快。",
+    "pain_point": "传统 LayerNorm 先减均值再除标准差，算两遍统计量比较耗时；而且放在残差加法后面会让深层梯度不稳定。研究发现，Transformer 归一化真正起决定作用的是“把向量长度缩放回合理尺度”，减不减均值几乎不影响效果。RMSNorm 直接省掉均值计算（像给水管装减压阀，只调水压不调水温），再放到子层入口处（Pre-LN），成了过去五年几乎所有大模型的标配积木。",
+    "when_to_care": "无论你是写第一个百兆级练手 GPT 还是搭建现代百亿级开源基座，Pre-LN + RMSNorm 都是你最基础的起步基线；只是模型规模跨过 7B–32B 后，需要额外给它配个搭档（如 QK-Norm 或 Sandwich/Peri-LN）以防残差流过深变胖。"
+  },
+  "observations": [
+    {
+      "source_label": "Root Mean Square Layer Normalization (Zhang & Sennrich)",
+      "metric": "wall_clock_step_time",
+      "delta": "在 65M–210M 规模上保持与 LayerNorm 持平的 BLEU / loss，同时将归一化环节开销加速 7% 至 64%",
+      "notes": "省去均值减法的同时完整保留了尺度缩放不变性（re-scaling invariance）。"
+    },
+    {
+      "source_label": "2 OLMo 2 Furious (AllenAI)",
+      "metric": "grad_norm_stability",
+      "delta": "在 7B–32B（4T–6T tokens, BF16）规模上，纯 Pre-LN 依然出现残差流增长尖峰；通过引入子层后 RMSNorm 与 QK-Norm 得以缓解",
+      "notes": "在数万亿 token 规模下，仅靠 Pre-LN 无法限制注意力 logit 或深层残差增长。"
+    }
+  ],
+  "body": "## 机制\n\n标准 Pre-LN 在每个注意力和 FFN 子层之前施加归一化，使主残差高速公路始终保持为恒等通道（`x_{l+1} = x_l + F(Norm(x_l))`），无需冗长 warmup 即可防止深层网络梯度消失。RMSNorm 进一步简化了 LayerNorm，省去了均值减法，仅按均方根（root-mean-square）进行缩放：\n\n```\nRMSNorm(x) = (x / sqrt(mean(x^2) + eps)) * gamma\n```\n\n## 极简干净伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass RMSNorm(nn.Module):\n    def __init__(self, dim: int, eps: float = 1e-6):\n        super().__init__()\n        self.eps = eps\n        self.weight = nn.Parameter(torch.ones(dim))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        # Always compute variance in FP32 to prevent BF16/FP16 underflow\n        x_fp32 = x.float()\n        normed = x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)\n        return (normed * self.weight.float()).to(x.dtype)\n```\n\n## 超参数旋钮与安全默认值\n\n- `eps`：`1e-5` 或 `1e-6`（无论激活精度是什么，归约统计务必在 FP32 中计算）。\n- 将一维的 RMSNorm `weight` 参数从权重衰减（weight decay）中豁免。\n\n## 100 步冒烟测试\n\n- 确认 RMSNorm 的前向与反向归约均运行在 FP32 累加下（`x.float()`），并检查初始化时各深度的子层输入 RMS 均稳定保持在 `1.0` 附近。\n\n## 权衡、失效模式与规模行为\n\n- 在极深模型中，Pre-LN 会放任残差流方差随深度按 `O(L)` 增长，这可能诱发注意力 logits 或深层范数漂移；在 `7B+` 规模上，建议搭配 `qk-norm` 或三明治/子层后归一化（sandwich/post-sublayer normalization）。"
+}

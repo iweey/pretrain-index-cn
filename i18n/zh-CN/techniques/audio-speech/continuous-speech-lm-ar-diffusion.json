@@ -1,0 +1,31 @@
+{
+  "source_sha": "48ca57e6e79190ac",
+  "name": "免分词器连续语音语言建模（MELLE / DiTAR / VoxCPM）",
+  "summary": "通过自回归预测连续梅尔频谱或潜空间补丁——或采用带频谱通量损失的直接变分回归（MELLE），或用基于补丁的因果语言模型驱动局部扩散/流匹配头（DiTAR、VoxCPM）——绕开语音语言模型中有损离散矢量量化的瓶颈。",
+  "ai_guide": {
+    "tldr": "不再先把声音压成有损的离散“语音词表”，而是让自回归大模型直接逐块吐出连续的声学特征，再配一个小扩散头（或变分采样头）把每块声音精雕细琢出来，保住最细腻的呼吸感与音色。",
+    "pain_point": "传统离散语音大模型（如 VALL-E）必须先用 VQ 编解码器把声音变成离散编号，这就像把无损交响乐强行压成低码率 MIDI，微小的韵律、气声、空间感和细腻音色在进大模型前就被永久扔掉了；而且训一个好 Codec 本身也很麻烦。连续语音 LM 直接省掉离散分词器，用因果大模型掌控长句节奏，每一步让局部小扩散头直接“画”出连续声学补丁（类似视觉里的 MAR），既自然又无量化伪影。",
+    "when_to_care": "当你追求极致表现力、逼真零样本音色克隆、且不想维护复杂 GAN/VQ 音频编解码器时，DiTAR/VoxCPM 这条路线极具吸引力；但如果你希望音频直接塞进纯文本 LLM 的同一个离散词表里统一训练，或者需要极低延迟边缘端部署，离散单码本方案会更省心。"
+  },
+  "observations": [
+    {
+      "source_label": "MELLE (Meng et al., Microsoft, 2024)",
+      "metric": "zero_shot_tts_wer_and_similarity",
+      "delta": "在语音质量、说话人相似度与鲁棒性上追平甚至超越基于离散编解码器的 VALL-E 基线，同时彻底省去了 VQ 编解码器训练及其量化损失",
+      "notes": "采用变分采样与频谱通量损失（spectrogram flux loss），避免了确定性 MSE 导致的过平滑。"
+    },
+    {
+      "source_label": "DiTAR (Jia et al., 2025)",
+      "metric": "continuous_speech_ar_quality_and_diversity",
+      "delta": "用基于因果 LM 隐藏状态条件化的局部扩散头生成的连续潜空间补丁取代逐帧离散 Token，并引入了显式的类温度 ODE 噪声控制",
+      "notes": "在全局补丁间连贯性与高保真补丁内声学生成之间取得了良好平衡。"
+    },
+    {
+      "source_label": "VoxCPM (Zhou et al., 2025)",
+      "metric": "context_aware_tts_and_voice_cloning",
+      "delta": "将免分词器连续生成扩展至极具表现力的上下文感知语音合成与高保真零样本声音克隆，且无离散 VQ 伪影",
+      "notes": "凸显了富有表现力的 TTS 领域持续摆脱有损离散音频瓶颈的趋势。"
+    }
+  ],
+  "body": "## 问题与动机\n\n每一个基于离散编解码器的语音语言模型都要缴纳一笔**量化税**：矢量量化（VQ）在语言模型甚至还没见到数据之前，就不可逆地丢弃了微韵律、气声质感、环境底噪与微妙的说话人音色。更糟的是，构建编解码器还需额外训练一套复杂的对抗 GAN + 多尺度 STFT 判别器栈，而码本自身的缺陷会永久封死语音语言模型的上限。\n\n**免分词器连续语音语言模型（Tokenizer-free continuous speech LMs）**保留了因果自回归 Transformer（带来天然的变长生成、流式输出以及隐式文本-音频对齐），同时用连续补丁/帧生成取代离散词表预测：\n- **MELLE（变分回归）：** 预测下一帧连续梅尔频谱的对角高斯分布 `(μ, log σ)`，配合 KL 散度与时间维**频谱通量损失（spectrogram flux loss）**进行正则化，以惩罚过平滑现象。\n- **DiTAR / VoxCPM（自回归 + 局部扩散头）：** 因果语言模型每处理一个连续潜空间**补丁**（多帧合并为一块）就将历史总结为一个条件向量 `c_k`，随后由一个轻量级**局部双向 DiT / 流匹配头**在 `c_k` 条件下对下一个连续补丁去噪（与视觉领域的 `mar-masked-autoregressive-diffusion-loss` 如出一辙！）。\n\n## 核心机制与净室架构\n\n在 **AR 补丁 + 局部扩散/流匹配头**配方（DiTAR / VoxCPM）中：\n1. **补丁化（Patchification）：** 将连续梅尔或 VAE 帧 `X ∈ R^{T × F}` 分组为 `N = T / P` 个补丁 `p_k ∈ R^{P × F}`（补丁大小 `P` 权衡了语言模型上下文长度与局部扩散头的建模负担）。\n2. **因果全局语言模型：** 将前序干净的真值补丁 `p_{<k}`（右移一位，并与文本提示嵌入交错拼接）送入因果 Transformer，输出条件隐藏状态 `c_k ∈ R^D`。\n3. **局部扩散 / 流匹配头：** 为每个补丁独立采样 `t ∈ [0, 1]` 与噪声 `ε ~ N(0, I)`（或每次 LM 前向传播重复采样 `M` 次以摊薄 LM 计算量！）。训练一个极小的双向 Transformer/MLP 速度场头 `v_φ(x_t, t, c_k)` 去拟合目标速度 `p_k - ε`。\n4. **停止预测头（Stop Head）：** 在 `c_k` 上挂载一个二分类头，用于预测语句结束（`EOS`）。\n5. **推理（温度可控 ODE）：** 在每个补丁步 `k`，只需计算一次 `c_k`，接着运行一次简短的 ODE 求解（从缩放噪声 `τ · ε` 出发或注入 SDE 噪声）合成 `p_k`，将 `p_k` 喂回带 KV Cache 的因果 LM，并在 `P(EOS | c_k) > threshold` 时停止生成。\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\ndef ar_diffusion_patch_loss(causal_lm, diff_head, stop_head,\n                            text_emb: torch.Tensor, patches: torch.Tensor,\n                            eos_labels: torch.Tensor, diff_repeats: int = 4):\n    \"\"\"Clean-room DiTAR/MAR-style causal patch LM + local flow-matching head.\n    patches: [B, N, P, F] continuous mel/latent patches\n    text_emb: [B, L, D], eos_labels: [B, N] float {0, 1}\n    \"\"\"\n    B, N, P, F_dim = patches.shape\n    # Causal LM encodes [text, BOS_patch, p_0, ..., p_{N-2}] -> hidden states c: [B, N, D]\n    c = causal_lm(text_emb, patches[:, :-1])                            # [B, N, D]\n    stop_loss = F.binary_cross_entropy_with_logits(stop_head(c).squeeze(-1), eos_labels.float())\n\n    # Amortize LM compute by sampling `diff_repeats` noise levels per patch hidden state\n    c_rep = c.unsqueeze(2).expand(B, N, diff_repeats, -1).reshape(B * N * diff_repeats, -1)\n    x1 = patches.unsqueeze(2).expand(B, N, diff_repeats, P, F_dim).reshape(-1, P, F_dim)\n    x0 = torch.randn_like(x1)\n    t = torch.rand(x1.shape[0], 1, 1, device=x1.device)\n    xt = (1.0 - t) * x0 + t * x1\n    v_target = x1 - x0\n\n    v_pred = diff_head(xt, t.squeeze(-1), c_rep)                        # [B*N*R, P, F]\n    diff_loss = F.mse_loss(v_pred.float(), v_target.float())\n    return diff_loss + 0.1 * stop_loss\n```\n\n## 工程踩坑与代码-论文差异\n\n- **没有现成的 Softmax 温度旋钮：** 脱离离散 logits 后，朴素的确定性回归会坍缩成平淡发闷的平均语音（“均值回归模糊”）。变分采样 + 通量损失（MELLE）或随机初始/ODE 噪声缩放（DiTAR）是*必选项*，否则无法保留清脆的谐波结构，声音会变得呆板机械。\n- **连续曝光偏差与长句漂移：** 生成补丁 `p_k` 中的微小连续误差会直接反馈进因果 LM 对 `p_{k+1}` 的输入投影中。在训练阶段对教师强制（teacher-forced）的输入补丁轻轻添加少量高斯**历史噪声增强（history noise augmentation）**，可显著改善长段落多句合成的稳定性。\n- **补丁大小 `P` 的甜点：** 补丁太小（`P=1` 帧）会撑爆 LM 上下文长度，并迫使每秒串行运行过多轮扩散；补丁太大又会逼迫局部扩散头去建模跨词语义，削弱与文本提示的对齐精度。\n- **用 `diff_repeats` 摊薄 LM 开销：** 每次补丁前向传播只采 1 个扩散噪声步 `t` 会严重浪费昂贵的因果 LM 算力；像 MAR 一样把每个 `c_k` 跨 `4–8` 组随机 `(t, ε)` 样本复用，仅增加微不足道的开销就能大幅稳定速度场梯度。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `patch_size` (`P`) | `4 – 16` 个梅尔/潜帧 | 权衡因果 LM 长度与补丁内扩散建模容量。 |\n| `diff_repeats` (`R`) | `4 – 8` | 将因果 LM 的前向/反向开销摊薄到多组流噪声采样上。 |\n| `stop_loss_weight` | `0.1 – 1.0` | 监控过早误截断与无限拖尾静音之间的平衡。 |\n| `inference_noise_scale` (`τ`) | `0.7 – 1.0` | 充当离散采样温度在连续空间中的等价旋钮。 |\n| `history_noise_std` | `0.0 – 0.05`（需微调） | 轻微的教师强制输入扰动有助于压制自回归误差漂移。 |\n\n## 100 步冒烟测试\n\n1. **因果移位完整性：** 故意破坏补丁 `p_{k+1}`，验证隐藏状态 `c_k` 及其梯度保持逐比特完全不变（`max_abs_diff == 0.0`）。\n2. **连续数值尺度检查：** 确认输入的梅尔/潜特征已经全局归一化（`mean ≈ 0, std ≈ 1`），确保流速度目标 `x1 - x0` 的方差落在 `~2.0` 附近，而不至于相对 `eps` 过大或消失。\n3. **单条片段生成检验：** 在 1 条语音上过拟合 100–200 步；执行自回归生成并检查梅尔频谱图锐度（确认呈现出清晰的共振峰谐波条纹，而非糊成一片的灰影）。\n\n## 何时不要使用\n\n- **当你希望与未修改的离散文本 LLM 实现即插即用的多模态统一时：** 连续补丁头无法与文本 Token 共享同一套绑定词嵌入和 softmax 交叉熵输出头；请改用 `single-codebook-semantic-speech-codecs`。\n- **当你在算力较弱的边缘硬件上部署超低延迟流式 TTS 时：** 每个补丁都要跑多步 ODE 扩散头，其解码开销比“1D 离散 LM 单次前向 + 轻量声码器”要重得多。"
+}

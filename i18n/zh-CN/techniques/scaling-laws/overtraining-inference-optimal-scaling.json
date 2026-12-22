@@ -1,0 +1,19 @@
+{
+  "source_sha": "e404e7e4936fe7ea",
+  "name": "过训练与推理最优缩放定律（100N–2000N Tokens）（Overtraining & Inference-Optimal Scaling Laws）",
+  "summary": "以全生命周期总算力（训练 FLOPs + 预期部署推理 FLOPs）而非单纯训练 FLOPs 为优化目标，证明在单参数 100×–2000× tokens 上进行重度过训练的显著更小模型，能够主导线上服务的成本-质量帕累托前沿。",
+  "ai_guide": {
+    "tldr": "与其为了省一次训练电费造一个大而笨重的模型，不如多花点训练算力把一个小模型“喂饱”（过训练），这样上线后给千万用户做推理时能省下海量 GPU 费用且速度翻倍。",
+    "pain_point": "经典的 Chinchilla 定律只算“造车成本（训练）”，完全不管“开十年车的油钱（推理）”。如果你的模型上线后每天要回答数亿个问题，大模型高昂的推理显卡账单会瞬间把你拖垮。推理最优缩放定律就像精打细算的航空公司：宁愿前期多花研发成本（多喂 100 倍甚至 1000 倍的训练数据）把发动机做得更小巧紧凑，换取未来几年飞行中一半的油耗和更快的起飞速度。",
+    "when_to_care": "当你计划发布开源模型或大规模线上生产模型（预期服务总量超过 10^12 tokens）时，务必采用过训练策略（200N–2000N tokens）；若只是内部科研一次性验证（推理量极低），则留在 Chinchilla 比例（20–40N）即可。"
+  },
+  "observations": [
+    {
+      "source_label": "Beyond Chinchilla-Optimal: Accounting for Inference（Sardana 等人，Databricks/MosaicML，ICML 2024）",
+      "metric": "total_train_plus_inference_flops",
+      "delta": "证明了当预期服务需求超过约 10^9–10^12 tokens 时，将模型训练至超出 Chinchilla 最优 D/N 比例 5×–100×（例如 200–2000 tokens/param）能严格降低全生命周期总算力，且在远超 1,000 tokens/param 后依然保持平滑的幂律提升",
+      "notes": "解释了为何 Llama 3 8B（15.6T = 约 1,950 tokens/param）、Qwen3 4B/8B（36T）和 SmolLM3 3B（11T）都对小模型进行大规模过训练。"
+    }
+  ],
+  "body": "## 机制\n\n`chinchilla-isoflop-scaling` 最小化的是训练算力 `C_train = 6 N D_train`，而忽略了模型发布后服务数百万用户所需支付的推理成本 `C_inf ≈ 2 N D_inf`。最小化**全生命周期总算力** `C_total = 6 N D_train + 2 N D_inf` 会将最优资源分配大幅推向**更小的参数量 `N` 与大得多的训练数据量 `D_train`**：只要 `D_inf >> 3 D_train`，将 `N` 缩小 `2×` 并把训练时长延长 `4–8×`，就能以一半的线上推理 GPU 账单和 `2×` 更低的解码延迟换来同等的模型质量！\n\n## 极简净室伪代码\n\n```python\nimport numpy as np\n\ndef lifecycle_optimal_ND(target_loss: float, D_inf: float, E=1.69, A=406.4, B=410.7, alpha=0.34, beta=0.28):\n    # Note: defaults are Hoffmann et al. (2022) Approach 3 published constants;\n    # Besiroglu et al. (arXiv:2404.10102) revised these intervals/fits — refit on your own ladder.\n    # Numerical search minimizing C_total(N, D) = 6*N*D + 2*N*D_inf subject to L(N, D) == target_loss\n    best = None\n    for N in np.geomspace(1e8, 1e12, 4000):\n        rem = target_loss - E - A * (N ** -alpha)\n        if rem <= 0:\n            continue\n        D = (B / rem) ** (1.0 / beta)\n        cost = 6.0 * N * D + 2.0 * N * D_inf\n        if best is None or cost < best[0]:\n            best = (cost, float(N), float(D), float(D / N))\n    return best  # (total_flops, opt_N, opt_D, tokens_per_param)\n```\n\n## 超参数旋钮与安全默认值\n\n- **极端过训练（`>200N` tokens）下的学习率与权重衰减**：随着 `D / N` 从 `20` 攀升至 `1,000+`，最优峰值学习率会温和下降（参见 `hyperparameter-scaling-laws-step-law`），同时**后训练量化敏感度会显著上升**（过训练后的权重在每比特上压缩了更多信息——务必监控 INT4/FP8 量化退化！）。\n- **数据供给瓶颈**：在 `15T` tokens 上过训练一个 `8B` 模型需要海量的去重独立数据（结合 `model-based-quality-filtering` 与 `synthetic-textbook-rephrasing`），以免突破约 `~4` 个 epoch 的重复上限（`data-constrained-epoch-scaling`）。\n\n## 100 步冒烟测试\n\n- 在锁定模型规模 `N` 之前，先估算切合实际的 12 个月线上服务 token 总量 `D_inf` 并运行 `lifecycle_optimal_ND`：如果 `D_inf < 10^10`（科研或内部实验模型），保持在 Chinchilla 的 `20–40N` 附近即可；如果准备发布开源或生产级模型（`D_inf > 10^12`），则应将目标定在 `200N–2000N` tokens！\n\n## 权衡、失效模式与规模表现\n\n- **灾难性的量化脆弱性（2024–2025 年发现）**：Kumar 等人（*Scaling Laws for Precision*）表明，重度过训练的模型（`>500–1000 tokens/param`）在后训练 INT4/FP4 量化下的性能衰减速度**远快于** Chinchilla 最优模型——如果计划部署量化端侧模型，务必提前规划原生 QAT 或 FP8/FP4 预训练！\n"
+}

@@ -1,0 +1,11 @@
+{
+  "source_sha": "32b5dbabab11888b",
+  "name": "缓解重度过训练模型（>500N Tokens）的训练后量化崩塌问题",
+  "summary": "过训练超过 500–3000 tokens/param 的小模型（如 Llama 3 8B、SmolLM3 3B、Qwen3 4B）在每个权重中压缩了远超常规的信息量，因此相比 Chinchilla 最优模型会遭遇更陡峭的 INT4/FP4 量化精度损失——这需要从预训练阶段就进行协同设计。",
+  "ai_guide": {
+    "tldr": "用海量数据“死磕”训练出来的小模型，脑子塞得太满，一旦压缩到 4-bit（量化）就比普通模型掉点严重得多，怎么在训练期就让它“抗压”还是个开放难题。",
+    "pain_point": "小模型本来就是为了塞进手机或消费级显卡才拿海量数据过度训练的，但部署时又必须做 INT4/FP4 量化省显存。这就像把一整间屋子的行李用真空袋极限压进一个小登机箱——箱子本来就一点空隙没有，机场安检如果要求把箱子再削薄一半（量化），东西就会直接被压坏，而平时半空的箱子却很容易再压一压。",
+    "when_to_care": "当你计划用超过 500× 参数量的 Token 去过训练一个 1B–8B 端侧小模型，并且最终部署目标依赖 INT4/FP4 甚至 2-bit 量化时，必须提前考虑退火阶段的 QAT 协同设计或无离群值架构，而不能等 BF16 训完再做 PTQ。"
+  },
+  "body": "## 问题描述\n\n`overtraining-inference-optimal-scaling` 将 `1B–8B` 端侧模型推向 `10T–36T` tokens（即 `1,000–5,000` tokens/param）的训练量，然而经验性的精度缩放定律（precision scaling laws）表明，量化退化会随着 `D / N` 急剧恶化！由于正是这些小模型在端侧部署时最需要激进地量化到 4-bit/2-bit，纯 BF16 过训练会撞上一道痛苦的服务部署悬崖。\n\n## 为何先前尝试停滞不前\n\n- 采用 `bitnet-158-qat-from-scratch` 从头训练会付出显著的训练 FLOP 与质量代价；而标准 BF16 预训练在训练期间完全忽视权重分布的量化敏感性，直到训练后量化（PTQ）失败才暴露问题。\n- 2025 年落地的补救方案（`late-stage-qat-paretoq-cooldown`：Gemma 3 的 5K 步教师蒸馏 QAT，以及 ParetoQ 的 FPT+QAT 算力切分）已大幅缩小 INT4/低比特差距，但**在极端 `>1,000N` 过训练下的 NVFP4/W4A4 缩放定律**仍然远未摸清。\n\n## 供智能体测试的候选假设\n\n1. **极端过训练（`>1,000N`）下的 NVFP4 / W4A4 QAT 退火定律：** 扩展 `late-stage-qat-paretoq-cooldown`（Gemma 3 的教师蒸馏 QAT 与 ParetoQ 的 FPT+QAT 算力切分），在 `D/N ∈ {200, 1000, 3000}` 范围内测量：在最终的 `mid-training-annealing-cooldown` 阶段从 BF16/FP8 切换到 `nvfp4-fp4-pretraining` 或 `W4A4` QAT 所需的最小退火比例。\n2. **面向过训练的无离群值（Outlier-Free）默认架构：** 定量验证将 `gated-attention`（可消除巨幅激活值 massive activations）+ `relu-squared-activation` + `cautious-weight-decay` 组合使用，是否能在标准 BF16 训练下系统性地降低过训练量化退化斜率。\n"
+}

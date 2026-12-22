@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { loadZhOverlay } from "./i18n.ts";
 import { validateCorpus } from "./parser.ts";
 import { loadTaxonomy, ROOT_DIR } from "./schema.ts";
 
@@ -26,6 +27,7 @@ function canonicalizeUrl(raw: string): string {
 
 export function buildCatalog(rootDir: string = ROOT_DIR) {
   const taxonomy = loadTaxonomy();
+  const zhOverlay = loadZhOverlay(rootDir);
   const { corpus, errors, warnings } = validateCorpus(rootDir);
 
   if (errors.length > 0) {
@@ -38,7 +40,8 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
   mkdirSync(GENERATED_DIR, { recursive: true });
   mkdirSync(STATIC_DIR, { recursive: true });
 
-  const tmpPath = `${DB_PATH}.tmp`;
+  const tmpSuffix = `${process.pid}.${Date.now()}`;
+  const tmpPath = `${DB_PATH}.${tmpSuffix}.tmp`;
   rmSync(tmpPath, { force: true });
 
   const db = new DatabaseSync(tmpPath);
@@ -211,6 +214,23 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
         tokenize = 'porter unicode61 remove_diacritics 2'
       );
 
+      CREATE TABLE translations (
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL,
+        lang TEXT NOT NULL,
+        payload TEXT NOT NULL CHECK (json_valid(payload)),
+        PRIMARY KEY (kind, id, lang)
+      );
+      CREATE INDEX idx_translations_kind_lang ON translations(kind, lang);
+
+      CREATE TABLE technique_search_text (
+        id TEXT PRIMARY KEY REFERENCES techniques(id),
+        name_text TEXT NOT NULL,
+        summary_text TEXT NOT NULL,
+        tags_text TEXT NOT NULL,
+        body_text TEXT NOT NULL
+      );
+
       BEGIN;
     `);
 
@@ -231,6 +251,12 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
     );
     const insFts = db.prepare(
       `INSERT INTO technique_fts VALUES (?, ?, ?, ?, ?)`,
+    );
+    const insTranslation = db.prepare(
+      `INSERT OR REPLACE INTO translations VALUES (?, ?, ?, ?)`,
+    );
+    const insSearchText = db.prepare(
+      `INSERT INTO technique_search_text VALUES (?, ?, ?, ?, ?)`,
     );
 
     const graphNodes: Array<Record<string, unknown>> = [];
@@ -277,6 +303,22 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
         m.scaling_verdict,
       ].join(" ");
       insFts.run(m.id, m.name, m.summary, tagText, entry.body);
+
+      const zhTech = zhOverlay.techniques[m.id];
+      if (zhTech) {
+        insTranslation.run("technique", m.id, "zh", JSON.stringify(zhTech));
+      }
+      const zhCatName = zhOverlay.taxonomy.categories?.[m.category]?.name ?? "";
+      const zhGuideText = zhTech?.ai_guide
+        ? `${zhTech.ai_guide.tldr} ${zhTech.ai_guide.pain_point} ${zhTech.ai_guide.when_to_care}`
+        : "";
+      insSearchText.run(
+        m.id,
+        `${m.id} ${m.name} ${zhTech?.name ?? ""}`.toLowerCase(),
+        `${m.summary} ${zhTech?.summary ?? ""} ${zhGuideText}`.toLowerCase(),
+        `${tagText} ${zhCatName}`.toLowerCase(),
+        `${entry.body} ${zhTech?.body ?? ""}`.toLowerCase(),
+      );
 
       const allSources = [
         ...m.sources,
@@ -431,6 +473,23 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
       }
     }
 
+    // Insert non-technique zh-CN translation overlays
+    for (const [id, payload] of Object.entries(zhOverlay.recipes)) {
+      insTranslation.run("recipe", id, "zh", JSON.stringify(payload));
+    }
+    for (const [id, payload] of Object.entries(zhOverlay.playbooks)) {
+      insTranslation.run("playbook", id, "zh", JSON.stringify(payload));
+    }
+    for (const [id, payload] of Object.entries(zhOverlay.openProblems)) {
+      insTranslation.run("open_problem", id, "zh", JSON.stringify(payload));
+    }
+    for (const [id, payload] of Object.entries(zhOverlay.labs)) {
+      insTranslation.run("lab", id, "zh", JSON.stringify(payload));
+    }
+    for (const [id, payload] of Object.entries(zhOverlay.labDocs)) {
+      insTranslation.run("lab_doc", id, "zh", JSON.stringify(payload));
+    }
+
     db.exec("COMMIT;");
 
     // Build static agent fast-path artifacts
@@ -458,15 +517,33 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
       },
       category_counts: catCounts,
       taxonomy,
+      i18n: {
+        default_ui_lang: "zh",
+        supported_langs: ["zh", "en"],
+        zh: {
+          taxonomy: zhOverlay.taxonomy,
+          glossary_count: zhOverlay.glossary.length,
+          coverage: {
+            techniques: Object.keys(zhOverlay.techniques).length,
+            recipes: Object.keys(zhOverlay.recipes).length,
+            playbooks: Object.keys(zhOverlay.playbooks).length,
+            open_problems: Object.keys(zhOverlay.openProblems).length,
+            labs: Object.keys(zhOverlay.labs).length,
+            lab_docs: Object.keys(zhOverlay.labDocs).length,
+          },
+        },
+      },
     };
 
     const manifestJson = JSON.stringify(manifest, null, 2);
     const indexJsonl = indexLines.join("\n") + (indexLines.length ? "\n" : "");
     const graphJson = JSON.stringify({ version: taxonomy.version, nodes: graphNodes, edges: graphEdges }, null, 2);
+    const glossaryJson = JSON.stringify({ lang: "zh-CN", count: zhOverlay.glossary.length, items: zhOverlay.glossary }, null, 2);
 
     writeFileSync(resolve(STATIC_DIR, "manifest.json"), manifestJson);
     writeFileSync(resolve(STATIC_DIR, "index.jsonl"), indexJsonl);
     writeFileSync(resolve(STATIC_DIR, "graph.json"), graphJson);
+    writeFileSync(resolve(STATIC_DIR, "glossary.json"), glossaryJson);
 
     const llmsTxt = `# pretrain-index
 > A Markdown-first, agent-optimized index and lite-graph of foundation model pre-training techniques across all eras, scales, and modalities.
@@ -560,16 +637,20 @@ export function buildCatalog(rootDir: string = ROOT_DIR) {
       labs: corpus.labs.map((l) => ({ rel_path: l.relPath, meta: l.meta, body: l.body })),
       labDocs: corpus.labDocs.map((d) => ({ rel_path: d.relPath, meta: d.meta, body: d.body })),
       sources: sourceRows,
+      zhOverlay,
       staticAssets: {
         agentsMd: readFileSync(resolve(rootDir, "AGENTS.md"), "utf8"),
         llmsTxt,
         manifestJson,
         indexJsonl,
         graphJson,
+        glossaryJson,
         web: webAssets,
       },
     };
-    writeFileSync(WORKER_BUNDLE_PATH, JSON.stringify(workerBundle));
+    const workerTmpPath = `${WORKER_BUNDLE_PATH}.${tmpSuffix}.tmp`;
+    writeFileSync(workerTmpPath, JSON.stringify(workerBundle));
+    renameSync(workerTmpPath, WORKER_BUNDLE_PATH);
   } finally {
     db.close();
   }

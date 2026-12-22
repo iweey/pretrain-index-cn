@@ -1,0 +1,37 @@
+{
+  "source_sha": "a5034006a043e455",
+  "name": "在线动态数据配比（Online Dynamic Data Mixing：Skill-It、DoGE、ODM、Aioli）",
+  "summary": "在预训练过程中动态调整各领域采样权重，而非锁死静态离线代理配比（DoReMi/RegMix）：Skill-It 调度相互依赖的技能，DoGE 采用双层梯度对齐，ODM 在训练损失上运行轻量级多臂老虎机，Aioli 则通过指数梯度更新在线学习混合缩放律。",
+  "ai_guide": {
+    "tldr": "不再在训练开始前就把各学科数据的比例写死，而是在训练中途实时观察模型哪科进步快、哪科最需要补课，动态调整下一批喂什么数据。",
+    "pain_point": "静态配比就像开学第一天就定死全年的学习时间表——不管你英语是不是已经满分、数学是不是还差一大截，每天都死板地按固定比例刷题。结果容易学完的简单领域一直在空转，而真正还能大幅提分的难领域（如数学、代码）却吃不饱。",
+    "when_to_care": "适合具备可动态调权数据加载器的中小规模及实验性大规模预训练，尤其是当你希望省去单独训练离线代理模型的开销，或者领域难度与技能依赖在训练过程中变化明显时。"
+  },
+  "observations": [
+    {
+      "source_label": "Skill-It!（Chen 等人，NeurIPS 2023）",
+      "metric": "skill_ordering_efficiency",
+      "delta": "对有向技能依赖图建模并优先调度前置技能，在组合式目标评测套件上优于静态均匀混合",
+      "notes": "凸显了最优数据顺序取决于跨技能迁移关系，而不仅仅是静态的领域难度。"
+    },
+    {
+      "source_label": "DoGE（Fan 等人，ICML 2024）",
+      "metric": "ood_and_target_perplexity",
+      "delta": "双层梯度对齐优化会提高那些梯度最能降低所有领域验证损失的领域权重，泛化效果优于 DoReMi",
+      "notes": "同时支持在线重加权和从代理模型到目标模型的静态迁移。"
+    },
+    {
+      "source_label": "ODM: Efficient Online Data Mixing（Albalak 等人，2023）",
+      "metric": "compute_overhead_and_perplexity",
+      "delta": "利用逐领域训练损失奖励将数据混合建模为非平稳多臂老虎机（几乎零额外 FLOPs），无需训练单独的参考模型即可追平或超越 DoReMi",
+      "notes": "在线重加权非常实用的低开销入门方案。"
+    },
+    {
+      "source_label": "Aioli（Chen 等人，2024）",
+      "metric": "unified_online_mixing_loss",
+      "delta": "通过在线估计局部领域交互混合律并应用指数梯度权重更新，将离线混合律与在线自适应统一起来",
+      "notes": "相比朴素贪心多臂老虎机更新，有效降低了权重震荡。"
+    }
+  ],
+  "body": "## 问题与动机\n\n离线数据配比方法（`automated-domain-mixing-doremi-regmix`）会在正式训练前先跑一次小代理模型，然后把单一的静态领域比例向量 `p = (p_1, ..., p_K)` 锁死用于整个万亿 token 的训练过程。这种做法忽视了两类根本的动态特性：\n\n1. **非平稳性：** 简单/低熵领域会很快饱和，而困难领域（数学、代码、低资源语言）在训练后期仍能持续带来巨大的边际损失下降。\n2. **技能迁移与规模漂移：** 随着模型容量逐步释放、跨越学习率衰减边界，或较小领域耗尽唯一 token，最优配比也会随之变化。\n\n在线动态数据配比利用廉价的训练损失、多臂老虎机奖励或梯度对齐信号，直接在主训练循环内持续更新 `p(t)`。\n\n## 机制与净室架构\n\n在四种主流变体中，控制器每隔 `M` 步（如 `M = 100–1000`）运行一次：\n\n- **ODM（多臂老虎机，开销最低）：** 维护各领域训练损失（或损失降幅）的指数移动平均（EMA）作为老虎机奖励。使用带探索混合项 `gamma` 和硬性概率下限 `p_min` 的 EXP3 / softmax 更新各领域 logits。\n- **DoGE（梯度对齐）：** 周期性评估各领域梯度 `g_i` 与目标/平均验证梯度 `g_val`（在小批量或 LoRA/最后一层切片上计算）的内积，并提高具有正内积 `g_i · g_val` 的领域权重。\n- **Skill-It!：** 通过短探针估计有向迁移矩阵 `A_{i -> j}`（训练技能 `i` 能使技能 `j` 的损失降低多少），并将采样概率向当前高杠杆的前置技能倾斜。\n- **Aioli：** 周期性地直接从近期训练轨迹窗口中估计局部两两/线性混合律系数，再通过正则化的指数梯度更新权重。\n\n```python\nimport math\n\nclass OnlineDomainMixer:\n    def __init__(\n        self,\n        n_domains: int,\n        p_init: list[float],\n        lr: float = 0.05,\n        p_min: float = 0.02,\n        irreducible_loss: list[float] | None = None,\n    ):\n        self.K = n_domains\n        self.p = list(p_init)\n        self.lr = lr\n        self.p_min = p_min\n        self.irreducible_loss = irreducible_loss\n        self.ema_loss: list[float | None] = [None] * n_domains\n        self.prev_ema_loss: list[float | None] = [None] * n_domains\n\n    def update(self, domain_losses: dict[int, float], ema_beta: float = 0.9) -> list[float]:\n        # Default reward: learning progress (EMA loss drop) or excess loss over baseline entropy,\n        # avoiding raw-loss hijacking by noisy/incompressible domains.\n        scores = []\n        for i in range(self.K):\n            if i in domain_losses:\n                val = domain_losses[i]\n                self.prev_ema_loss[i] = self.ema_loss[i]\n                self.ema_loss[i] = val if self.ema_loss[i] is None else ema_beta * self.ema_loss[i] + (1 - ema_beta) * val\n            cur = self.ema_loss[i]\n            if cur is None:\n                scores.append(0.0)\n            elif self.irreducible_loss is not None:\n                scores.append(max(0.0, cur - self.irreducible_loss[i]))\n            elif self.prev_ema_loss[i] is not None:\n                scores.append(self.prev_ema_loss[i] - cur)  # positive = faster recent drop\n            else:\n                scores.append(0.0)\n\n        # Normalize reward scale so LR decay / loss magnitudes don't swing softmax wildly\n        mean_s = sum(scores) / max(1, self.K)\n        var_s = sum((s - mean_s) ** 2 for s in scores) / max(1, self.K)\n        std_s = math.sqrt(var_s) + 1e-6\n\n        # Exponentiated-gradient step with floor + smoothing (prevents collapse)\n        log_p = [math.log(max(pi, 1e-12)) + self.lr * ((s - mean_s) / std_s) for pi, s in zip(self.p, scores)]\n        m = max(log_p)\n        raw = [math.exp(x - m) for x in log_p]\n        Z = sum(raw)\n        probs = [r / Z for r in raw]\n        # Mix with uniform floor so no domain starves or forgets\n        budget = 1.0 - self.K * self.p_min\n        self.p = [self.p_min + budget * pr for pr in probs]\n        return list(self.p)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **高熵噪声会劫持基于损失的混合器：** 纯原始损失驱动的老虎机奖励会系统性地把 50% 的算力倾倒给*最嘈杂*或最不可压缩的领域（例如加密数据块、原始网页垃圾、随机 UUID），因为它的损失永远降不下去！务必使用**超额损失**（当前损失减去估计的不可约熵）、**学习进度**（`loss(t - delta) - loss(t)`）或**梯度对齐**（`DoGE`）来加权，并对单个领域的最大权重封顶！\n- **忘记设置概率下限（`p_min`）：** 放任在线控制器把某个干净核心领域的 `p_i` 压向 `0`，会诱发严重的灾难性遗忘并毁掉最终 checkpoint。务必强制执行 `p_min`（如 `0.02–0.05` 或按领域规模缩放）以及显式的**轮次重复上限**（`data-constrained-epoch-scaling`）。\n- **数据加载器断点续训噩梦：** 动态逐领域采样要求精确保存 `self.p` 权重、EMA 状态*以及*每个领域独立的分片游标（`stateful-dataloader-resumption-bugs`）——否则崩溃重启后会悄无声息地重放或丢弃某些领域。\n- **学习率冷却期的震荡与过拟合：** 在学习率衰减期间激进更新配比权重，会把步长变化和奖励噪声耦合在一起。在最终冷却/退火阶段请冻结或大幅阻尼配比权重更新（或者干脆按计划切换到 `mid-training-annealing-cooldown` 的目标退火配比）。\n- **DoGE 全量梯度的开销：** 在 70B 模型上计算完整的逐领域参数梯度会彻底拖垮吞吐量；应在小型代理运行中近似估计，或将对齐内积限制在一小部分参数/层上。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 更新间隔 `M` | `100 - 1,000` 个优化器步 | 中 | 太频繁会震荡；太稀疏会错过阶段切换 |\n| 混合步长 `lr` | `0.01 - 0.1`（归一化指数梯度） | 高 | 保持保守以防权重剧烈摇摆 |\n| 概率下限 `p_min` | 每领域 `>= 0.02`（或按最小份额成比例设置） | 高 | 防止领域饥饿与灾难性遗忘 |\n| 单领域最大轮次上限 | `<= 4` 轮（`data-constrained-epoch-scaling`） | 高 | 防止被在线高配权的小领域发生过拟合 |\n| 奖励信号 | 超额损失 / 损失降幅 / 梯度对齐（绝不用原始高噪损失） | 高 | 原始损失会被高不可约熵领域劫持 |\n\n## 100 步冒烟测试\n\n- 在每次混合器更新时记录各领域采样权重 `p_i(t)`、累计消耗轮次以及逐领域 EMA 损失。\n- 断言所有 `p_i >= p_min`、`abs(sum(p) - 1.0) < 1e-6`，并且注入的纯随机噪声测试领域不会夺取失控的高权重。\n- 在第 50 步强杀并恢复测试运行，确认恢复后的 `p(t)`、EMA 缓冲区及各领域游标与未中断运行完全一致。\n\n## 何时不要使用\n\n- 需要固定、确定性预构建数据清单，且不支持动态分领域流式采样的前沿多节点大规模训练。\n- 包含未经充分过滤的高熵噪声领域、且尚未严格校准超额损失基线或梯度对齐奖励的语料库。"
+}

@@ -1,0 +1,37 @@
+{
+  "source_sha": "5f31e572776a84ae",
+  "name": "预训练在线 Logit 蒸馏与剪枝蒸馏（Minitron / Gemma 2）",
+  "summary": "使用更大型预训练教师模型输出的软概率分布（KL 散度）来训练较小的学生模型——并可选用对教师做结构化剪枝作为学生初始化（Minitron）——仅用一小部分 token 预算即可大幅超越从零训练的同尺寸小模型。",
+  "ai_guide": {
+    "tldr": "让小模型不再只对着冷冰冰的唯一标准答案死记硬背，而是直接学习大模型给出的“所有候选词概率打分”（暗知识），用少得多的语料就能练出远超从零训练的强力小模型。",
+    "pain_point": "传统的下一个词预测（one-hot 交叉熵）只告诉小模型“下一个词必须是苹果，其他词全算 0 分”，完全丢失了“香蕉 30%、梨子 20% 也合理”的丰富语义层次。预训练 Logit 蒸馏就像名师批改作文：老师不仅勾出标准答案，还给出每个备选表达的概率分布，甚至可以把名师先剪枝瘦身（Minitron）再精炼；为了不让 128K 词表的全量概率撑爆显存，工程上只需保留教师的 top-64 或 top-128 概率就能抓住 99% 以上的精华。",
+    "when_to_care": "当你手头已经有一个同分词器的强大教师模型（如 27B/70B），需要打造面向推理部署的高性价比小模型家族（如 1B/2B/4B/9B）时，预训练 Logit 蒸馏（如 Gemma 2 与 Minitron）几乎是提升小模型上限的必杀技。"
+  },
+  "observations": [
+    {
+      "source_label": "Distilling the Knowledge in a Neural Network (Hinton et al., 2015)",
+      "metric": "soft_target_generalization",
+      "delta": "确立了带温度缩放的软目标 KL 知识蒸馏范式，成功将大型教师模型集成的“暗知识（dark knowledge）”迁移至更小的学生网络",
+      "notes": "现代 LLM 在线预训练 logit 蒸馏的奠基性先驱工作。"
+    },
+    {
+      "source_label": "Gemma 2 技术报告（Google DeepMind — 由 27B+ 蒸馏出 2B 与 9B）",
+      "metric": "downstream_benchmarks_vs_scratch",
+      "delta": "用教师的下一个 token logit 而非纯 one-hot 真实标签训练 2B（2T tokens）与 9B（8T tokens）学生模型，在 MMLU 和推理基准上大幅超越了在相同 token 上从零训练的同架构模型",
+      "notes": "软教师概率为学生提供了覆盖所有合理续写的稠密梯度信号（暗知识），而非单一嘈杂的 one-hot 目标。"
+    },
+    {
+      "source_label": "Compact Language Models via Pruning and Knowledge Distillation (Muralidharan et al., NVIDIA, NeurIPS 2024)",
+      "metric": "compute_savings_and_mmlu",
+      "delta": "结构化宽度+深度剪枝配合纯 logit KL 蒸馏，相比从零预训练 4B/8B 模型取得了高达 16% 更高的 MMLU 得分，且所需训练 token 减少了 40 倍（94B–380B 恢复 token）",
+      "notes": "关键消融结论：纯前向 KL logit 蒸馏优于混合硬 CE + KL，且在单轴压缩上宽度剪枝优于深度剪枝。"
+    },
+    {
+      "source_label": "LLM Pruning and Distillation in Practice: The Minitron Approach (Sreenivas et al., NVIDIA, 2024)",
+      "metric": "practical_pruning_and_teacher_correction",
+      "delta": "将 Minitron 扩展到 Llama 3.1 8B -> 4B 与 Mistral NeMo 12B -> 8B，并提出教师校正（Teacher Correction）及宽度 vs 深度剪枝实用配方",
+      "notes": "arXiv:2407.14679 的配套后续工作，详述了当恢复数据与教师原始预训练语料不同时如何实施教师校正。"
+    }
+  ],
+  "body": "## 机制\n\n独热（one-hot）下一个 token 交叉熵只告诉学生语料里出现了哪一个词，却隐藏了整个有效同义词、推理步骤以及校准后不确定性的完整概率分布。**预训练 Logit 蒸馏（Pre-training Logit Distillation）**在学生模型旁运行一个冻结的更大教师模型（二者必须共享完全相同的分词器！），并最小化 KL 散度 `KL(p_teacher || p_student)`（或反向/混合 KL）：\n- **从零蒸馏（Gemma 2 2B/9B）：**让随机初始化的学生模型纯粹对着教师 logit（或缓存的 top-`k` 教师 logit，例如每个 token 只存前 64 个概率，可将教师通信与存储开销骤降 `2000×`！）进行训练。\n- **先剪枝后蒸馏（Minitron）：**先在微型校准集上评估神经元/注意力头/层的重要性，将 `15B` 教师结构化剪枝为 `8B` 或 `4B`，随后在 `<100B–400B` tokens 内通过 logit 蒸馏完成恢复——相比从零训练节省 `10×–40×` 算力！\n\n## 精简伪代码实现\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef topk_logit_distill_loss(student_logits: torch.Tensor, teacher_topk_vals: torch.Tensor, teacher_topk_idx: torch.Tensor, temp: float = 1.0):\n    # Memory-efficient top-K distillation (e.g. K=64-128 avoids storing full 128K-vocab teacher logits!)\n    # student_logits: [N, V], teacher_topk_vals/idx: [N, K]\n    s_log_probs = F.log_softmax(student_logits.float() / temp, dim=-1)\n    s_topk_logp = s_log_probs.gather(-1, teacher_topk_idx)\n    t_topk_probs = F.softmax(teacher_topk_vals.float() / temp, dim=-1)\n    return -(t_topk_probs * s_topk_logp).sum(dim=-1).mean() * (temp ** 2)\n```\n\n## 超参数旋钮与安全默认值\n\n- **分词器锁定（硬约束）：**执行 token 级 logit 蒸馏时，教师与学生**必须**共享完全一致的分词器词表。\n- **Top-K 稀疏教师 logit：**每个 token 仅存储/传输 **top-64 到 top-128** 的教师 logit 及其索引，即可捕获 `>99%` 的概率质量，同时让离线预计算教师 logit 或异步教师服务流式传输变得非常廉价！\n- **前向 KL vs 反向 KL：**前向 KL（`KL(P_T || P_S)`）具有模式覆盖（mode-covering）特性，是预训练保广度的标准选择（Minitron/Gemma 2）；混入一小项硬 CE 损失（`0.1 * CE + 0.9 * KL`）可以防范罕见的教师幻觉。\n\n## 100 步冒烟测试\n\n- 验证教师 logit 与学生目标 token 严格对齐（计算 `CE(teacher_logits, targets)` 应与教师已知的低验证集 loss 完全吻合！），并确认学生 KL 损失在前 100 步内平滑下降。\n\n## 权衡、失效模式与规模行为\n\n- **教师前向 FLOP 开销：**在线蒸馏每一步都要支付一次完整的教师前向传播（约 `2 N_teacher D` FLOPs）——只有当你手头已经有一个更强的教师*并且*目标是构建推理至上的小模型家族（例如 `70B → 8B/3B/1B` 或 `27B → 2B/9B`）时，在算力账上才是最优的。\n- 除非混入新鲜的真实标签 CE 损失，否则学生会完整继承教师的偏见与知识截止时间。\n"
+}

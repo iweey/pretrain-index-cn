@@ -1,0 +1,19 @@
+{
+  "source_sha": "3d0caf4b7774efcb",
+  "name": "扩散与流匹配 Transformer 的表征对齐（REPA）",
+  "summary": "通过一个轻量级 MLP 正则化带噪扩散/流匹配 Transformer 的中间隐藏层（例如 24 层中的第 8 层），最大化其与冻结的干净 DINOv2/SigLIP 视觉编码器之间的逐 patch 余弦相似度，从而在零推理开销下将 SiT/DiT 的收敛速度提升超过 17.5 倍。",
+  "ai_guide": {
+    "tldr": "在扩散模型训练时请一位懂视觉语义的“老师”（如冻结的 DINOv2）给模型中间层“划重点”，让它更快理解画面结构，推理时直接把老师请走、零额外耗时。",
+    "pain_point": "从零训练扩散 Transformer 就像让一个没学过解剖和透视的新手仅靠“临摹像素噪点”去画画——它必须同时从微弱的像素去噪误差里硬啃“世界是什么样”和“每一笔怎么画”，往往需要数百万步 GPU 训练才开窍。",
+    "when_to_care": "每当你从零训练图像或视频 DiT / SiT / MMDiT 模型（特别是搭配高维 16ch–32ch VAE 时），几乎都可以默认加上 REPA：实现仅十来行代码，训练开销极小，却能带来数量级的收敛加速。"
+  },
+  "observations": [
+    {
+      "source_label": "Representation Alignment for Generation: REPA (Yu et al., KAIST/NYU, ICLR 2025 Oral)",
+      "metric": "training_speedup_and_fid",
+      "delta": "在 SiT-XL 上实现了 >17.5 倍的训练加速（不到 400K 步即匹配 7M 步基线的 FID！），结合 guidance interval 达到 SOTA FID 1.42——推理时完全丢弃极小的对齐 MLP",
+      "notes": "证明了对齐偏前至中间的层（约 1/3 深度，例如 28 层中的第 8 层）至关重要，这样上层网络仍可自由专注于预测高频去噪速度，而不会坍缩到纯语义特征上！"
+    }
+  ],
+  "body": "## 机制原理\n\n从零训练扩散/流匹配 Transformer（Diffusion/Flow Transformer）会迫使模型仅凭微弱的去噪 MSE 信号同时学习**两件截然不同的事情**：（1）对世界的高层语义/几何视觉表征，以及（2）精确的速度/噪声预测。仅靠去噪 MSE 学习语义往往需要数百万步 GPU 训练！\n\n**REPA** 仅用 15 行辅助损失便打破了这一瓶颈：\n1. 将**干净**的输入图像 `x_0` 送入冻结的预训练自监督视觉编码器（`dinov2-self-distillation-vision`，如 DINOv2-B/L），提取干净的 patch 嵌入 `y* ∈ R^{N × D_enc}`。\n2. 提取**带噪** DiT/SiT 在**偏前至中间层 `l`**（约 `1/3` 深度，例如 24/28 层中的第 8 层）的中间隐藏状态 `h_l ∈ R^{N × D}`。\n3. 用一个极小的 3 层 MLP `h_phi(h_l)` 投影 `h_l`，最小化负的逐 patch 余弦相似度：\n   ```\n   L_total = L_flow + lambda_repa * ( -mean_n cos( h_phi(h_l[n]), y*[n] ) )\n   ```\n4. 推理时彻底丢弃 `h_phi` 与冻结的 DINOv2 编码器（**零线上服务成本**！）。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef repa_alignment_loss(dit_hidden_layer_l: torch.Tensor, proj_mlp, frozen_dinov2_patches: torch.Tensor) -> torch.Tensor:\n    # dit_hidden_layer_l: [B, N, D_dit], frozen_dinov2_patches: [B, N, D_enc] (interpolated to match N!)\n    proj = F.normalize(proj_mlp(dit_hidden_layer_l).float(), p=2, dim=-1)\n    tgt = F.normalize(frozen_dinov2_patches.detach().float(), p=2, dim=-1)\n    return -(proj * tgt).sum(dim=-1).mean()\n```\n\n## 超参数旋钮与安全默认值\n\n- **对齐层选择 `l`（极其关键！）：** 在约 **25%–35% 深度**处对齐（例如 SiT-XL 的 28 层中选第 8 层，或 SiT-B 的 12 层中选第 4 层）。若在接近**最后一层**处对齐会损害 FID，因为最后几层必须专注于精确的高频速度/像素细节，而非 DINO 语义！\n- **损失权重 `lambda_repa`：** `0.5` 是简洁稳健的默认值（在 `0.25–1.0` 范围内均表现鲁棒）。\n- **目标编码器选择：** `dinov2-self-distillation-vision`（具备稠密空间几何信息！）作为 REPA 目标编码器持续优于 CLIP/MAE。对于视频 DiT，可逐帧对齐或使用 `V-JEPA 2`（`jepa-latent-predictive-pretraining`）对齐！\n\n## 100 步冒烟测试\n\n- 验证空间网格对齐（满足 `N_dit == N_dinov2`，若潜变量 patch 数量不同，则对 `frozen_dinov2_patches` 做双线性插值！），确认 `-repa_loss` 在前 20K 步内从约 `0.0` 快速攀升至 `0.75–0.88`，并检查 50K–100K 步时的 FID 是否大幅领先无对齐基线。\n\n## 权衡、失效模式与规模行为\n\n- **为何这是 2025 年的里程碑式技术：** 几乎免费（运行冻结 DINOv2 前向仅带来约 `5–10%` 训练开销，推理零开销；若将 DINOv2 特征与 VAE 潜变量一起离线预提取，则训练开销为 0%！），却能在 `DiT`、`SiT`、`MMDiT` 与 3D 视频流模型上带来**数量级的训练加速**——同时还有助于释放 `16ch–32ch` 高维 VAE 的潜力（`latent-diffusion-and-vae-kl-bottleneck`）！"
+}

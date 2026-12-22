@@ -1,0 +1,25 @@
+{
+  "source_sha": "d29da9d95f045cab",
+  "name": "值残差学习（Value Residual Learning / ResFormer / Value Embeddings）",
+  "summary": "通过每层可学习标量，将第一层的 Value 张量（或专用的 Token 级 Value 嵌入）直接混入每一更深注意力层的 Value 向量中，有效对抗深层过平滑并提升参数与数据效率。",
+  "ai_guide": {
+    "tldr": "给注意力里的 Value 向量也修一条从第一层直通所有深层的“高速直达线”，防止深层网络越传越糊，让模型少用 15%–20% 的数据就能学到同样水平。",
+    "pain_point": "Transformer 虽然给隐藏状态主干道修好了残差连接，但每一层注意力内部的 Value 向量在经过层层混合后，原始词义特征还是容易被“稀释变糊”（深层过平滑）。这就像传话游戏传到第 20 个人时已经失真了。Value Residual Learning 干脆把第 1 层的原始 Value 直接拉一根捷径混进后面每一层的 Value 里，几乎零算力成本就能显著提速收敛。",
+    "when_to_care": "在单机或无流水线并行（PP=1）的中小型模型（<3B）和 speedrun 预训练中是极高性价比的提效利器；但如果你的超大规模集群开了多机流水线并行（PP > 1），把第 0 层的 V_1 跨节点传到最后一层会引入通信负担，此时需限制在 PP 阶段内或改用独立 Token Value 嵌入表。"
+  },
+  "observations": [
+    {
+      "source_label": "Value Residual Learning (Zhou et al., ACL 2025)",
+      "metric": "parameter_and_data_efficiency",
+      "delta": "在几乎零 FLOP 开销下，仅用少约 13%–16% 的参数量和少约 15%–20% 的训练 Token 即追平基线 Transformer 的验证集损失",
+      "notes": "同时提出了 SVFormer（全层共享 v_1），以微小的损失代价将 KV Cache 削减近一半。"
+    },
+    {
+      "source_label": "modded-nanogpt speedrun (Keller Jordan et al.)",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "核心竞速原语：将 v_1（以及后来的独立门控 Token Value 嵌入）混入各层，大幅加速了 FineWeb 3.28 验证损失的收敛",
+      "notes": "后续竞速迭代用按层门控的专用 Token Value 嵌入表替代或增强了 v_1 复用。"
+    }
+  ],
+  "body": "## 核心机制\n\n标准 Transformer 通过隐藏状态残差连接（`x_l`）在网络深度上保留底层特征，但深层注意力仍会遭遇表征过平滑（over-smoothing）问题，导致 Token 身份信号在 Value 投影 `V_l` 内部被不断稀释。值残差学习（Value Residual Learning）从第 1 层的 Value 张量 `V_1` 向后续每一层 `l >= 2` 添加一条直接捷径：\n\n```\nV_l' = lambda_1 * V_l + lambda_2 * V_1\n```\n\n（通常按层或按头初始化为 `lambda_1 = 0.5, lambda_2 = 0.5` 或 `1 - alpha, alpha`）。一种密切相关的竞速变体（`modded-nanogpt`）甚至完全绕过 `V_1`，改为学习稀疏的 Token 级 Value 嵌入表并直接叠加到选定层的 `V_l` 中。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef apply_value_residual(v_curr: torch.Tensor, v_first: torch.Tensor, lam: torch.Tensor) -> torch.Tensor:\n    # lam: learnable scalar (or per-head tensor); initialize lam = 0.0 so sigmoid(lam) = 0.5\n    alpha = torch.sigmoid(lam)\n    return (1.0 - alpha) * v_curr + alpha * v_first\n```\n\n## 超参数旋钮与安全默认值\n\n- 将 `alpha` 初始化在 `0.5` 附近（如果是改造现有深层模型，可取较小的 `0.1–0.2`），以便早期梯度平滑流回第 1 层的 `W_V`。\n- 将标量混合权重 `lam` 排除在权重衰减之外，并对其使用 AdamW（而非 Muon）优化。\n\n## 100 步冒烟测试\n\n- 确认 `v_first` **没有**被 detach（来自深层的梯度必须反传回第 1 层的 `W_V`），并检查各层的 `alpha` 是否顺利离开初始值（中间层与尾层通常会学出截然不同的混合权重）。\n\n## 权衡、失效模式与尺度表现\n\n- **流水线并行（PP）摩擦（前沿规模的重要提示）：** 在流水线并行集群（`PP > 1`）中，将 `V_1` 从第 0 层一直携带到第 `L-1` 层会制造跨阶段的长距激活依赖，需要额外的阶段间通信，或者必须将值残差限制在本地 PP 阶段内，或改用独立的 Token Value 嵌入表！\n- 最扎实的受控消融证据目前集中在约 `1B–3B` 规模以内（属于 `regime-dependent`，在 `100B+` PP 前沿规模上公开验证较少）。"
+}

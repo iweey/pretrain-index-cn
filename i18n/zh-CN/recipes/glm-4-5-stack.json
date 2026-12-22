@@ -1,0 +1,11 @@
+{
+  "source_sha": "e342dc19a8ae90b2",
+  "name": "GLM-4.5（2025）智能体 MoE + Muon 技术栈",
+  "summary": "355B 总参数 / 32B 激活参数的稀疏 MoE，在 23T Token 上针对统一智能体、推理与编码（ARC）任务预训练，在隐藏层矩阵采用 Muon 优化器，并结合部分 RoPE、QK-Norm、GQA、共享专家与 MTP。",
+  "ai_guide": {
+    "tldr": "智谱 2025 年推出的 355B 智能体/推理/编码三合一 MoE 大模型：大胆在超大规模训练中把隐藏层优化器换成 Muon，并刻意把网络做得“更深更窄”来强化多步逻辑推理。",
+    "pain_point": "过去 Muon 这类矩阵正交化优化器多停留在小规模极速竞速实验里，业界普遍担心它在几百 B、20T+ Token 的 MoE 上会训崩；同时同等激活算力下，是把模型做“宽”还是做“深”更利于推理也常有争议。GLM-4.5 用部分 RoPE + QK-Norm 兜住 Muon 稳定性，并用消融证明了“深而窄”在多步推理上更有优势。",
+    "when_to_care": "如果你想了解 Muon 优化器如何在百亿至千亿 MoE 生产训练中落地，或者正在规划面向代码与 Agent 工具调用的 20T+ 多阶段数据课程，GLM-4.5 是非常有参考价值的工程案例。"
+  },
+  "body": "## 技术栈概览\n\nGLM-4.5 将智能体工具调用、深度推理与软件编码能力统一到单一“更深更窄”的 MoE 基础模型套件中（`GLM-4.5` 为 355B 总参 / 32B 激活，`GLM-4.5-Air` 为 106B 总参 / 12B 激活），累计训练 23T Token。\n\n- **架构：** 相比宽型 MoE 采用更深、更窄的隐藏维度（通过加深层数强化推理容量），搭配带 `qk-norm` 的 `grouped-query-attention`、`partial-rope-fractional-rotation`、采用 `aux-loss-free-moe-balancing` 偏置更新（辅以轻量级序列级均衡项）的 `fine-grained-and-shared-experts-moe`、SwiGLU 专家以及 `multi-token-prediction`（MTP）头。\n- **数据与课程：** 多阶段 **23T Token** 预训练——先进行 15T 通用多语言/网页预训练，接着 7T 代码/数学/推理密集型中期训练，最后约 1T 的第三阶段涵盖分阶段合成推理与智能体轨迹（`reasoning-cot-midtraining-corpora`）以及 128K 长上下文扩展。\n- **优化：** 对二维隐藏层矩阵权重（不含嵌入层、偏置项与 RMSNorm 参数）应用 `muon-optimizer`，其余非矩阵参数配合 `adamw-decoupled` 与余弦学习率调度；后训练阶段结合混合思考/非思考模式，并在编码、推理与智能体环境中开展统一强化学习。\n\n## 相比前代的核心差异\n\n- 完成了 `muon-optimizer` 最早一批超大规模前沿落地之一（355B / 23T MoE 预训练），证明矩阵正交化更新不仅限于小型竞速场景（`modded-nanogpt-speedrun`）。\n- 在固定激活参数预算（32B）下主动以宽度换取**深度**——内部缩放消融显示，更深的 MoE 主干在多步推理基准上具备更强的泛化能力。\n- 将 MTP、部分 RoPE 与 QK-Norm 组合使用，既稳定了 Muon 激进步长几何下的训练动态，又为推理期投机解码做好准备。\n\n## 已知未消融 / 混淆因素\n\n- Muon 与 AdamW 的对比消融是在代理规模上完成的，并未在完整 355B / 23T Token 上重跑；Muon 步长缩放、MoE 路由动态与 23T 过训练之间的交互效应在一定程度上与数据课程变更存在混淆。\n- GLM-4.5 尚未引入 DeepSeek-V3.2 的稀疏注意力（`deepseek-sparse-attention-dsa`），该技术随后在 GLM-5（`arxiv:2602.15763`）中被正式采纳。"
+}

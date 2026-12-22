@@ -1,0 +1,31 @@
+{
+  "source_sha": "7abd7f6ca4976c00",
+  "name": "临界批大小（梯度噪声尺度）与批大小预热（Critical Batch Size & Batch-Size Warmup）",
+  "summary": "度量梯度噪声尺度 B_simple（临界批大小）——一旦批大小超过该阈值，继续增大 batch 在“单位 token 换取损失下降”上将遭遇边际收益递减；并在预训练初期从较小的批大小起步，随着训练推进与 B_crit 增长再逐步拉升批大小。",
+  "ai_guide": {
+    "tldr": "训练刚开始别把 Batch Size 开得太大，因为初期每批数据的梯度都大同小异、盲目堆大 Batch 纯属浪费 token；应该从小 Batch 起步，随着模型学得越来越深再分阶段放大。",
+    "pain_point": "在刚初始化的模型眼里，全互联网的文本都在大喊同一件事：“先学会预测逗号和 the 吧！”这时候你一次喂 1600 万个 token 去算平均梯度，跟喂 400 万个算出来的方向几乎一模一样，白白烧掉了四分之三的数据和步数。这就像做民意调查：初期全村人都只关心“今天有没有饭吃”，问 10 个人就够了；等温饱解决、大家意见五花八门（长尾知识梯度噪声变大）时，才需要扩大抽样人数（放大 Batch Size）来稳住方向。",
+    "when_to_care": "在所有中大型预训练（从百兆竞速到 Llama 3 405B、DeepSeek-V3 671B 级别）中都极为实用：既能加速早期收敛、节省 token，又能避免大 Batch 初期引发的训练不稳定。"
+  },
+  "observations": [
+    {
+      "source_label": "大批量训练的经验模型（McCandlish 等人，OpenAI）",
+      "metric": "steps_vs_data_pareto_frontier",
+      "delta": "确立了临界批大小 B_crit ≈ B_simple = tr(Σ) / ||G||^2 精确支配着挂钟步数与样本效率之间的权衡，且会随着训练损失下降而单调增大",
+      "notes": "低于 B_crit 时，批大小翻倍可使挂钟步数减半而几乎不消耗额外 token；远高于 B_crit 时，多余的 token 都浪费在冗余的方差缩减上。"
+    },
+    {
+      "source_label": "Llama 3 模型家族（生产级批大小预热，Production Batch Warmup）",
+      "metric": "early_sample_efficiency_and_stability",
+      "delta": "在预训练早期将全局批大小从 4M -> 8M -> 16M tokens 阶梯式拉升，以匹配不断增长的临界批大小并提升稳定性",
+      "notes": "甚至 modded-nanogpt 的 124M 极速竞速也采用了渐进式批大小调度。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告（生产级批大小预热，Production Batch Warmup）",
+      "metric": "early_sample_efficiency_and_stability",
+      "delta": "在前 469B tokens 期间将批大小从 3,072 条序列逐步提升至 15,360 条序列（4K 序列长度下对应 12.6M -> 63M tokens）",
+      "notes": "与不断增长的梯度噪声尺度同步平缓地扩大批大小。"
+    }
+  ],
+  "body": "## 机制\n\n在预训练第 0 步，梯度非常巨大且在不同文档之间高度相关（每个 batch 都在异口同声地说：“快学会预测像 `the` 和 `,` 这样的高频词”），因此**梯度噪声尺度（Gradient Noise Scale）** `B_simple = Var(g) / ||E[g]||^2` **极其微小**。如果在第 1 步就塞进高达 `16M` tokens 的超大 batch，只会把宝贵的 token 浪费在平均高度冗余的梯度上，拖慢早期收敛速度！随着损失下降、模型开始学习微妙的长尾事实，梯度方差相对于信号强度逐步上升——将**临界批大小 `B_crit`** 在整个训练过程中推高 `5×–10×`。\n\n**批大小预热（Batch-Size Warmup）**直接追踪 `B_crit(t)` 的增长曲线：\n1. 在前 `5%–10%` 的 token 阶段，从目标全局批大小的 `0.25×` 起步（例如从 `4M` tokens 而非 `16M` 起步，小规模实验则从 `128K` 而非 `512K` 起步）。\n2. 通过 2–3 次离散翻倍平滑爬坡（例如 `4M → 8M → 16M`），同时将 AdamW 学习率温和地按 `~sqrt(B_new / B_old)` 缩放（如果学习率已接近盆地最优点，则保持学习率平滑过渡）。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef estimate_gradient_noise_scale(g_small_norm_sq: float, g_big_norm_sq: float, b_small: int, b_big: int) -> float:\n    # McCandlish et al. (2018) Appendix A unbiased estimator from comparing 1 micro-batch vs full global batch\n    # |G|^2 ≈ (b_big * g_big^2 - b_small * g_small^2) / (b_big - b_small)\n    # S     ≈ (g_small^2 - g_big^2) / (1/b_small - 1/b_big)\n    g2 = (b_big * g_big_norm_sq - b_small * g_small_norm_sq) / (b_big - b_small)\n    s = (g_small_norm_sq - g_big_norm_sq) / (1.0 / b_small - 1.0 / b_big)\n    return max(0.0, s / max(g2, 1e-12))  # Estimated B_simple in tokens (if b_small, b_big are in tokens)\n```\n\n## 超参数旋钮与安全默认值\n\n- **保持 `B_global <= B_crit`（数据受限时取 `~0.5 * B_crit`）**：停留在 `0.5–1.0× B_crit` 附近能在维持集群并行度的同时最大化样本效率。\n- **批大小剧烈变动时同步调整 `beta2`**：如果在小型实验中将批大小削减 `4×`，应考虑略微调高 Adam 的 `beta2`（例如 `0.95 -> 0.98`），以保持二阶矩对应的 token 记忆窗口一致。\n\n## 100 步冒烟测试\n\n- 在第 200 步和第 2,000 步附近连续 10 步计算 `estimate_gradient_noise_scale`：如果你配置的 `B_global` 在第 200 步就已经超过 `> 3× B_simple`，请将初始批大小减半（既省 token 又能加快早期损失下降！）。\n\n## 权衡、失效模式与规模表现\n\n- 在固定规模的超大集群上（例如 `16K GPUs`），你无法在不让 GPU 闲置的前提下把 `B_global` 缩减到 `DP_size * seq_len` 以下——这正是前沿实验室选择在批大小预热期减少梯度累积步数（`grad_accum = 1`）、缩短序列长度（`4K` vs `8K`），或分阶段动态扩大集群卡数的原因。\n"
+}

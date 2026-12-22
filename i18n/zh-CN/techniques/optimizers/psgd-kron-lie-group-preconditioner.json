@@ -1,0 +1,25 @@
+{
+  "source_sha": "aa27f9ba0e20dff1",
+  "name": "PSGD 与 Kron（李群 Kronecker 分解预条件随机梯度下降）",
+  "summary": "通过无求逆的李群更新在线拟合正定 Hessian/白化预条件矩阵 `P = Q^T Q`，使预条件梯度扰动匹配参数扰动；其 Kronecker 分解变体 `Kron` 无需矩阵求逆或 Adam 的 `v` 状态即可提供可扩展的矩阵级预条件优化。",
+  "ai_guide": {
+    "tldr": "不用昂贵的矩阵求逆或特征分解，直接在线学习一对左右小型变形矩阵把二维梯度“白化扶正”，让优化器像看懂地形等高线一样更快下山。",
+    "pain_point": "传统二阶预条件方法（如 K-FAC/Shampoo）需要定期做容易发散且昂贵的矩阵求逆或特征值分解。PSGD-Kron 就像给地形实时贴合一对可微调的伸缩尺，用极小的随机探测步骤直接调整平方根因子，永远保持正定且完全不用算逆矩阵。",
+    "when_to_care": "适合单机或小规模集群、且希望探索超越 AdamW 的矩阵级优化器时对比测试；但在超大规模 FSDP/TP 分布式切分下工程复杂度高于 AdamW 或 Muon。"
+  },
+  "observations": [
+    {
+      "source_label": "预条件随机梯度下降 PSGD（Li，2015）",
+      "metric": "相对 SGD 与 Adam 的收敛速度",
+      "delta": "提出无矩阵求逆的李群预条件因子拟合方法，在随机噪声与非凸地形下直接逼近 Hessian/曲率白化",
+      "notes": "不同于 K-FAC/Shampoo，直接更新平方根因子 `Q`，全程无需显式特征分解或矩阵求逆。"
+    },
+    {
+      "source_label": "kron_torch / psgd_torch 大模型预训练实现",
+      "metric": "相对 AdamW 的验证集 Loss 效率",
+      "delta": "在 124M–1.5B 规模上，Kronecker 分解变体 `Kron` 借助按概率更新的三角/对角因子，追平或超越 AdamW 并与 Shampoo/SOAP 旗鼓相当",
+      "notes": "需要仔细调节预条件更新概率和阻尼系数；分布式参数切分比 AdamW 更重。"
+    }
+  ],
+  "body": "## 问题与动机\n\n与对角线的 AdamW 相比，`shampoo-and-soap-preconditioning` 这类矩阵级预条件器能极大改善优化条件数，但传统实现依赖周期性的矩阵求逆或特征分解（SVD/Eigh/Cholesky），不仅开销高昂，还对精度损失极为敏感，在非凸地形下易脆弱崩溃。**PSGD（预条件随机梯度下降）**——尤其是其 **Kronecker 分解 `Kron` 变体**——彻底绕开了矩阵求逆，借助微小的随机拟合损失直接在李群（Lie Group）上更新平方根预条件因子 $Q$（满足 $P = Q^T Q$）。\n\n## 机制与从零架构\n\nPSGD 在随机高斯探测对 $(v, h)$ 上最小化白化/曲率匹配准则（其中 $v$ 是参数扰动，$h = Hv \\approx \\delta g$ 是对应的梯度扰动，或在随机白化形式中直接使用带阻尼的噪声梯度 $g$）：\n\n$$\n\\min_{P \\succ 0}\\; \\mathbb{E}\\!\\left[ \\text{tr}(P\\, g g^T) + \\text{tr}(P^{-1}) \\right] \\quad \\text{parameterized as } P = Q^T Q\n$$\n\n借助**李群更新**，$Q$ 通过左乘切空间步长 $Q \\leftarrow Q - \\eta_Q (\\nabla_Q\\, Q)$ 迭代，从而在全程不调用 `inv()` 或 `eigh()` 的前提下，严格保持可逆性与正定性（配合 `torch.triu` 投影还能保持上三角结构）。\n\n对于二维权重梯度 $G \\in \\mathbb{R}^{m \\times n}$，**PSGD-Kron** 仅维护两个小型因子 $Q_L \\in \\mathbb{R}^{m \\times m}$ 与 $Q_R \\in \\mathbb{R}^{n \\times n}$（当 $m$ 或 $n$ 极大时如词表嵌入层，则退化为三角或对角变体），预条件更新形式极为简洁：\n\n$$\nU = Q_L^T \\big(Q_L\\, M\\, Q_R^T\\big) Q_R\n$$\n\n```python\nimport torch\n\n@torch.no_grad()\ndef psgd_kron_precond_grad(Q_L: torch.Tensor, Q_R: torch.Tensor, G: torch.Tensor) -> torch.Tensor:\n    \"\"\"Applies factored preconditioner P = Q^T Q to momentum/gradient G [m, n].\"\"\"\n    # Equivalent to (Q_L^T Q_L) @ G @ (Q_R^T Q_R) without forming [mn, mn] matrix\n    return Q_L.T @ (Q_L @ G @ Q_R.T) @ Q_R\n\n@torch.no_grad()\ndef psgd_kron_update_factors_sketch(\n    Q_L: torch.Tensor, Q_R: torch.Tensor, G: torch.Tensor,\n    precond_lr: float = 0.05, damping: float = 1e-6,\n):\n    \"\"\"Whitening-form Lie-group step sketch (Q_L, Q_R both upper triangular; see lixilinx/psgd_torch or kron_torch).\"\"\"\n    V = torch.randn_like(G)\n    # In PSGD whitening, (A, B) compare preconditioned gradient norm vs dual inverse probe\n    A = Q_L @ (G + damping * V) @ Q_R.T\n    # Both Q_L and Q_R are upper triangular, so Q_L.T and Q_R.T are lower triangular (upper=False)\n    B = torch.linalg.solve_triangular(\n        Q_L.T,\n        torch.linalg.solve_triangular(Q_R.T, V.T, upper=False).T,\n        upper=False,\n    )\n\n    # Lie-group symmetric gradients projected to upper triangle to preserve triangular invariant\n    grad_L = (A @ A.T - B @ B.T) / G.shape[1]\n    grad_R = (A.T @ A - B.T @ B) / G.shape[0]\n    step_L = precond_lr / (grad_L.abs().max().clamp_min(1e-8))\n    step_R = precond_lr / (grad_R.abs().max().clamp_min(1e-8))\n    Q_L.sub_(step_L * (torch.triu(grad_L) @ Q_L))\n    Q_R.sub_(step_R * (torch.triu(grad_R) @ Q_R))\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **词表/嵌入矩阵显存爆炸：** 为 `128K` 词表的嵌入矩阵存一个完整稠密 `[V, V]` 因子 `Q_L` 会吃掉 `64 GB` 显存！生产级 `kron_torch` 会自动将任何超过 `max_size_triangular`（如 `4096`–`10000`）的维度切换为**一维对角向量**因子。\n- **按概率摊薄更新开销：** 每一步都更新 `Q_L, Q_R` 会带来不必要的矩阵乘与三角求解开销。以概率 `p_upd = 0.1` 更新（或从前期 `1.0` 退火至后期 `0.03`）能在极小算力代价下获得几乎相同的 Loss 曲线。\n- **`Q_L, Q_R` 在 BF16 下易数值发散：** 预条件因子会不断累积连乘和三角求解——务必将 `Q_L, Q_R` 保留在 **FP32**（绝不用 BF16！），并严格约束 `precond_lr` 防止条件数恶化。\n- **规模与拓扑权衡：** 务必在你实际的硬件与 FSDP 拓扑上拿 `psgd-kron` 与 `shampoo-and-soap-preconditioning` 及 `muon-optimizer` 做同台对比——当单机/复制矩阵算力相对显存带宽充裕时 Kron 表现出色，但分布式切分需要定制工程支持。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 安全默认值 | 常见范围 | 耦合与调优说明 |\n|---|---|---|---|\n| `precond_update_prob` | `0.1`（或从 `1.0 -> 0.03` 退火） | `0.02 – 1.0` | 直接控制优化器墙钟耗时与预条件新鲜度的平衡。 |\n| `precond_lr` | `0.05 – 0.1`（后期退火） | `0.01 – 0.2` | 过大易导致因子震荡；冷却期应同步衰减。 |\n| `max_size_triangular` | `4096`（超出则回退对角） | `2048 – 16384` | 防止词嵌入、`lm_head` 和超宽 MoE 门控层显存 OOM。 |\n| `momentum` (`beta1`) | `0.9` | `0.9 – 0.95` | 在乘以 `Q_L^T Q_L M Q_R^T Q_R` 前施加的标准动量 EMA。 |\n\n## 100 步冒烟测试\n\n1. 确认 `torch.isfinite(Q_L).all()` 与 `torch.isfinite(Q_R).all()`，并监控对角元素最大/最小比值（条件数代理）——若冲破 `1e6`，说明 `precond_lr` 过大或阻尼过小。\n2. 检查所有尺寸大于 `max_size_triangular` 的层（如 `wte`、`lm_head`）均实例化为**一维对角向量**，而非巨型二维 `[V, V]` 矩阵。\n3. 对比 `p_upd=0.1` 与 `AdamW` 基线的平均单步耗时，确保在你当前 Batch Size 下额外开销可接受。\n\n## 何时不该使用\n\n- **切勿**在缺乏分布式因子切分支持的 `70B+` FSDP/ZeRO-3 集群上直接硬套稠密 `Kron`——请改用 `dion-and-dion2-distributed-orthonormalized` 或 `muon-optimizer`。\n- 在极小批大小（`batch_tokens < 16K`）场景下应避免使用，因为此时单步耗时已完全被优化器算子下发开销主导而非前反向矩阵乘。"
+}

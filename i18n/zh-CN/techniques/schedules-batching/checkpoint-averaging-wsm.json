@@ -1,0 +1,31 @@
+{
+  "source_sha": "984166e51d872adb",
+  "name": "检查点平均、模型融合与 WSM（Warmup-Stable-and-Merge）（Checkpoint Averaging, Model Souping & WSM）",
+  "summary": "对单次训练尾部多个检查点的权重求平均（EMA / WSM），或对并行退火分支进行融合（OLMo 2 模型煲汤/Souping），能够媲美甚至超越昂贵的学习率衰减尾部，同时支持无衰减的持续预训练。",
+  "ai_guide": {
+    "tldr": "把训练末尾几个检查点（或几条平行微调分支）的权重直接取平均，不用降学习率也能白嫖同样甚至更好的 Loss 下降，还不影响后续接着训。",
+    "pain_point": "高学习率训练时，模型权重会在低 Loss 山谷里左右震荡，通常必须把学习率慢慢降到 0（退火）才能落到谷底；可一旦降到 0，模型就失去了继续训练的弹性，想加新数据很麻烦。检查点平均就像给山谷里来回晃动的小球拍下最后 10 张连拍照片，然后取这 10 个位置的“平均坐标”——震荡噪声互相抵消，直接稳稳落在平坦的谷底正中心，既省去了单独退火的麻烦，又保住了原检查点继续训练的活力。",
+    "when_to_care": "几乎适用于所有规模的预训练（从 124M 竞速到 32B+ 前沿模型）：当你使用 WSD 恒定学习率阶段想随时产出高质量发布权重，或跑了多条退火分支想以零推理成本再榨出额外基准涨点时，都是必选项。"
+  },
+  "observations": [
+    {
+      "source_label": "WSM：通过检查点融合实现无衰减学习率调度（WSM: Decay-Free Learning Rate Schedule via Checkpoint Merging, ICLR 2026）",
+      "metric": "downstream_benchmarks_and_val_loss",
+      "delta": "通过融合尾部稳定窗口内的多个检查点，在不衰减学习率的情况下，在 MATH、HumanEval 和 MMLU-Pro 上追平或超越了 WSD 衰减方案；融合窗口跨度比检查点间隔更关键",
+      "notes": "证明了学习率冷却衰减与加权检查点平均之间的形式等价性。"
+    },
+    {
+      "source_label": "2 OLMo 2 Furious（AllenAI 冷却期模型融合，Cooldown Souping）",
+      "metric": "downstream_eval_average",
+      "delta": "对 3 条独立的中期训练退火分支进行均匀权重平均，在各项基准测试上稳定超越了任意单条退火检查点",
+      "notes": "零额外推理成本，且事后评测极其简便。"
+    },
+    {
+      "source_label": "modded-nanogpt 竞速（尾部 EMA + 抬高学习率下界）",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "尾部权重平均（EMA）配合更高的终端学习率下界，表现击败了将学习率一路衰减至零的方案",
+      "notes": "证实权重平均在 124M 极速实验与 32B 前沿训练中同样奏效。"
+    }
+  ],
+  "body": "## 机制\n\n在高学习率恒定阶段训练（或后期退火阶段）中，模型权重会在一片宽阔的低损失盆地内随机震荡。**检查点平均 / WSM** 利用了邻近检查点之间的线性模式连通性（linear mode connectivity）：沿训练末尾窗口平均 `K` 个检查点（单次训练内的 WSM/EMA），或对从同一稳定检查点分叉出的 `M` 条并行退火分支求平均（跨分支的模型融合 / model souping），可以抵消梯度噪声并直接落入盆地的平坦中心——在**不扼杀优化器可塑性**的前提下，拿到等同于学习率衰减带来的损失下降！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef merge_checkpoints_fp32(state_dicts: list[dict[str, torch.Tensor]], weights: list[float] | None = None):\n    n = len(state_dicts)\n    w = weights if weights is not None else [1.0 / n] * n\n    merged = {}\n    for key in state_dicts[0].keys():\n        acc = torch.zeros_like(state_dicts[0][key], dtype=torch.float32)\n        for sd, alpha in zip(state_dicts, w):\n            acc.add_(sd[key].float(), alpha=alpha)\n        merged[key] = acc.to(state_dicts[0][key].dtype)\n    return merged\n```\n\n## 超参数旋钮与安全默认值\n\n- **单次训练内 WSM 窗口**：融合持续的时间跨度（通常是稳定阶段的最后 **5%–15% 步数**）远比精确的检查点个数重要（均匀间隔取 `K = 8–20` 个检查点即已足够）。\n- **跨分支 OLMo 式模型融合（Souping）**：从一个共享的 WSD 检查点分叉出 `3–5` 条退火分支，使用不同的随机种子或略有差异的高质量数据配比，随后在 FP32 精度下对其权重做均匀平均。\n- **务必在 FP32 下累加**，然后再转换回 BF16，以避免跨多个检查点累加时产生量化舍入漂移。\n\n## 100 步冒烟测试\n\n- 在一次短程代理训练的最后 20% 步数内保存 5 个检查点，评估它们的 FP32 均匀平均权重与单个最终检查点的验证损失：平均权重应当立刻严格击败或持平最后一个检查点（如果性能大幅恶化，说明所选窗口跨越了过大的学习率/轨迹偏移，或者这些检查点来自彼此不连通的损失盆地）。\n\n## 权衡、失效模式与规模表现\n\n- 需要在磁盘上额外保存一批检查点（配合异步 checkpointing 开销很低），或者在 CPU/GPU 内存中维护一份 EMA 影子权重副本。\n- **切勿**在未验证线性模式连通性的情况下，对跨越重大架构/上下文长度跳变或相距过远训练阶段的检查点直接求平均。\n"
+}

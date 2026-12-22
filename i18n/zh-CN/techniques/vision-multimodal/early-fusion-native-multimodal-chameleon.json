@@ -1,0 +1,19 @@
+{
+  "source_sha": "ec4cac0003920a06",
+  "name": "早期融合离散混合模态预训练（Chameleon 稳定性配方）",
+  "summary": "从第 0 步起就在单一统一的自回归 Transformer 上对交错的离散文本 BPE Token 和 VQ-VAE 图像 Token 进行预训练——这一路线暴露了严重的跨模态 Softmax 范数竞争问题，需要在 7B-34B 规模下结合 QK-Norm、输出 z-loss 以及 Swin 风格的归一化重排来维持训练稳定。",
+  "ai_guide": {
+    "tldr": "把图片也切成类似文字的“离散词元”，让同一个大模型从头混在一起读和写，并用一套组合拳防止图文互相“抢话筒”导致训练崩溃。",
+    "pain_point": "传统多模态模型像“翻译官配作家”（外挂视觉编码器），没法自由生成图片；但如果硬把图片 Token 和文字 Token 塞进同一个预测词表，就像把摇滚乐队和低声朗诵放进同一个麦克风频道——两者信息分布截然不同，都会拼命放大自己的特征范数（“喊得更大声”）去压过对方，结果很快把 BF16 数值撑爆引发 Loss Spike 和训练发散。",
+    "when_to_care": "当你计划从零预训练原生统一输入输出（任意图文交错理解与生成）的离散早期融合多模态模型，尤其是参数扩展到 7B-34B 以上、出现跨模态范数漂移与梯度爆炸时，必须参考这套稳定性方案。"
+  },
+  "observations": [
+    {
+      "source_label": "Chameleon: Mixed-Modal Early-Fusion Foundation Models (Meta)",
+      "metric": "mixed_modal_stability_and_quality",
+      "delta": "标准的 Llama Pre-LN 在混合文本+VQ 图像数据流上训练到 20%-30% 之后因模态范数竞争反复发散；将 QK-Norm + z-loss (1e-5) + Swin 风格子层后归一化重排结合后，在 34B 规模下彻底消除了训练发散",
+      "notes": "关键的负向/消融洞察：关闭图像生成后发散立即消失，证明共享 Softmax 内部的跨模态熵差异正是失稳根源；此外，与连续视觉编码器相比，VQ 词元化仍会丢失精细的视觉 OCR 细节。"
+    }
+  ],
+  "body": "## 核心机制\n\n晚期融合 VLM（如 LLaVA / Qwen-VL）是将冻结的视觉编码器外挂到 LLM 上，这阻碍了统一的文本+图像生成。**早期融合离散预训练（Chameleon）**则将每张图像词元化为离散的 VQ-VAE 码本 ID（例如来自 `8,192` 条目码本的 `1,024` 个 Token），直接拼接到 LLM 词表中，使单个因果 Transformer 能用同一个交叉熵损失预测任意交错的文本和图像 Token。\n\n**臭名昭著的模态竞争失稳现象（Meta 血泪消融经验）：**\n当图像 Token（高熵、均匀空间结构）与文本 Token（尖锐的齐夫分布）共享**完全相同的注意力和输出 Softmax** 时，Softmax 的平移不变性会让每个模态通过比另一模态更快地拉高其残差流 L2 范数来“喊得更大声”！经过数万步后，激活范数螺旋式冲破 BF16 动态范围并直接爆炸！\n\n**Chameleon 的三段式稳定化疗法：**\n1. 在每个注意力头内部引入 **`qk-norm`**（通过约束注意力 Logits 消除了约 1/3 的尖峰）。\n2. 在输出 Logits 上施加 **`z-loss` (`1e-5`)**（在文本与图像词表分区之间共同锚定 `log Z`！）。\n3. 在 `34B` 规模下采用**子层后归一化重排（`post-ln-and-deepnorm` / Swin 风格）**（`x = x + Norm(Attn(x))`，`x = x + Norm(FFN(x))`），因为在标准 Pre-LN 下 SwiGLU 的乘法输出仍会放大残差范数！*（注：`7B` 模型除了 QK-Norm 之外还需要 `dropout = 0.1`；`34B` 则依赖归一化重排 + QK-Norm + z-loss！）*\n\n## 极简净室伪代码\n\n```python\n# Chameleon-34B Swin-style norm reordering (bounds SwiGLU + cross-modal norm escalation)\ndef chameleon_34b_block(x, attn_norm, ffn_norm, attn_with_qknorm, swiglu_ffn):\n    x = x + attn_norm(attn_with_qknorm(x))\n    x = x + ffn_norm(swiglu_ffn(x))\n    return x\n```\n\n## 超参数旋钮与安全默认值\n\n- **分模态损失监控（强制要求）：** 务必每 50 步分别记录 `text_loss`、`image_loss`、`text_hidden_norm` 和 `image_hidden_norm`！一旦 `image_hidden_norm / text_hidden_norm` 漂移超过 `2×–3×`，就说明模态竞争已经开始！\n- **按模态缩放/加权损失：** 防止每张图的 1,024 个图像 Token 在梯度量级上淹没仅有 20 个 Token 的图文标题。\n\n## 100 步冒烟测试\n\n- 在第 100 步和第 1,000 步对比每一层深度上的 `rms(h_text)` 与 `rms(h_image)`：启用 `qk-norm` + 归一化重排 + `z-loss` 后，两种模态的残差范数应紧密并行演进，而不是呈指数级分叉。\n\n## 权衡、失效模式与规模行为\n\n- **离散 VQ 瓶颈：** 相比连续编码器（`vit-and-navit-native-resolution`）或连续扩散头，把图像压缩成离散 VQ Token 不可避免地会丢弃清晰的小字（OCR）和细腻的摄影纹理——这也推动了 2024–2025 年向 `transfusion-and-bagel-unified-ar-diffusion` 的范式转向！"
+}

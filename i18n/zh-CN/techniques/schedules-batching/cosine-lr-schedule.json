@@ -1,0 +1,25 @@
+{
+  "source_sha": "065d1221532e4bf8",
+  "name": "线性预热与匹配周期余弦学习率衰减（Warmup + Matched-Horizon Cosine Learning Rate Decay）",
+  "summary": "将学习率从 0 线性预热至峰值 lr_max，随后沿半个余弦周期平滑衰减至 min_lr（通常为 0.1 * lr_max 或 0.0），且衰减周期严格对齐总 token 预算 T；这是预训练领域的基础基线方案，如今正日益被无固定周期限制的 WSD 调度所取代。",
+  "ai_guide": {
+    "tldr": "最经典的学习率调度策略：开局先慢慢加速（预热），然后像滑梯一样沿半条余弦曲线平稳减速到终点。",
+    "pain_point": "训练刚开始时优化器的动量统计还不准，直接上大步子容易把模型训飞；到了训练后期步子太大又会在山谷底部反复横跳、降不下 Loss。余弦衰减就像跑一场定好距离的马拉松：先热身起跑，再匀速巡航，临近终点按漂亮的弧线慢慢收步停稳——但它的致命软肋是“必须开跑前就定死终点线”，中途想多跑一公里就得重新强行加速，反而把节奏全打乱。",
+    "when_to_care": "当你运行总 token 预算完全固定、不需要中途扩展或分叉多个退火版本的经典训练/消融实验时，它是最稳健的参考基线；只要预算可能追加或需要持续预训练，就应改用 WSD 调度。"
+  },
+  "observations": [
+    {
+      "source_label": "SGDR：带热重启的随机梯度下降（Loshchilov & Hutter, ICLR 2017）",
+      "metric": "test_error",
+      "delta": "引入了余弦退火调度，在深度网络上超越了阶梯式学习率下降",
+      "notes": "现代 LLM 预训练采用单周期半余弦（不做重启），并在前期搭配线性预热。"
+    },
+    {
+      "source_label": "训练算力最优的大语言模型 / Chinchilla（Hoffmann 等人，2022）",
+      "metric": "val_loss_vs_cycle_mismatch",
+      "delta": "证明将余弦周期长度设为超过实际训练预算的 1.25× 会严重恶化最终验证损失；严格匹配周期长度至 T 在所有规模上均击败了失配调度",
+      "notes": "正是这种严格的训练周期锁定（horizon lock-in）缺陷，促使 WSD（wsd-schedule）在 2024–2026 年间在持续预训练与多分支前沿训练中取代了余弦调度。"
+    }
+  ],
+  "body": "## 机制\n\n经过一段简短的线性预热（约占总步数的 `~0.5%–2%`，通常为 `500–2,000` 步），让 Adam 的二阶矩 `v_t` 在不发生早期梯度过冲的情况下稳定下来，随后余弦衰减将学习率从 `lr_max` 平滑降至 `lr_min`：\n\n```\nlr(t) = lr_min + 0.5 * (lr_max - lr_min) * (1 + cos(pi * (t - T_w) / (T - T_w)))\n```\n\n## 极简净室伪代码\n\n```python\nimport math\n\ndef cosine_lr(step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr_ratio: float = 0.1) -> float:\n    if step < warmup_steps:\n        return max_lr * (step + 1) / max(1, warmup_steps)\n    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))\n    min_lr = max_lr * min_lr_ratio\n    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))\n```\n\n## 超参数旋钮与安全默认值\n\n- **`min_lr_ratio`**：历史上习惯设为 `0.1`（Chinchilla、Llama 1/2），但现代消融实验（Llama 3、SmolLM2/3）表明，一路衰减至 **`0.01` 或 `0.0`** 能进一步压榨出额外的末期损失下降！\n- **预热长度**：随全局 batch size 缩放（万亿级训练通常预热约 `~1B–8B` tokens；`<1B` 代理实验预热 `100–500` 步）。\n\n## 100 步冒烟测试\n\n- 在正式启动前打印第 `0`、`warmup_steps`、`total_steps // 2` 和 `total_steps - 1` 步的 `lr`，确认 `lr` 在 `warmup_steps` 准确触及 `max_lr`，并在 `total_steps` 严格落到 `min_lr`（而不是晚了 `10×`！）。\n\n## 权衡、失效模式与规模表现\n\n- **致命的工程运维缺陷**：你无法干净地延长一次已完成的余弦训练（此时 LR 已被压死在 `min_lr`，强行重升温会立刻触发 Loss Spike 并浪费算力），也无法公平比较两条不同目标周期训练在 `50%` 进度时的中间检查点。只要 token 预算可能扩张，或计划衍生多条退火分支，都应直接使用 `wsd-schedule`！\n"
+}

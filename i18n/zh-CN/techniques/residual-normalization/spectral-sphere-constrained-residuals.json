@@ -1,0 +1,19 @@
+{
+  "source_sha": "1da03dc85c2ab704",
+  "name": "端到端有界谱预训练（谱球面 mHC + Muon 假说 / Spectral-Sphere mHC）",
+  "summary": "一项尚未经大规模验证的前沿假说：提议将谱球面约束超连接（SS-mHC）与谱范数有界的 Muon 权重更新相结合，以期在 100B+ 规模实现端到端 Lipschitz 有界预训练，无需事后 QK-Clip 或 z-loss 等补丁式稳定手段。",
+  "ai_guide": {
+    "tldr": "把 DeepSeek mHC 只能用正数的残差混合矩阵放宽到“允许负数但最大奇异值 ≤ 1”（谱球面），再和同样控制谱范数的 Muon 优化器强强联合，试图从数学根源上锁死百亿大模型的信号爆炸（注意：目前属于未充分验证的前沿 T5 假说）。",
+    "pain_point": "现在的大模型稳定训练像打补丁：这边加 QK-Norm，那边加 z-loss，再加 QK-Clip 和梯度裁剪，治标不治本；同时 DeepSeek 的 Birkhoff mHC 虽然稳，但只允许非负权重（不能让不同残差通道互相做减法抵消）。这个前沿假说提出：如果把残差混合矩阵投影到“谱单位球”（允许正负号但最大放大倍数 ≤ 1），同时用 Muon 把每步权重更新的谱范数也锁住，理论上整张深层网络从头到尾的放大系数都是 O(1)，就像给整条供电网的每一级变压器都装了严格不超 1 倍的物理稳压器。",
+    "when_to_care": "这是一个明确标注为 `T5_hypothesis_untested`（未验证假说）的科研探索种子，适合你在 300M–1.5B 代理规模上做前沿架构消融研究或自动化科研实验；**切勿**在缺乏实证对比前直接当成百亿级生产预训练的默认配置。"
+  },
+  "observations": [
+    {
+      "source_label": "Spectral-Sphere-Constrained Hyper-Connections (arXiv:2603.20896 — Hypothesis Seed)",
+      "metric": "end_to_end_lipschitz_stability",
+      "delta": "尚未在 100B+ 规模上与 Muon + NVFP4 联合验证；标记为 T5 假说，供研究者与自动化科研智能体相对于标准 QK-Norm + mHC 开展消融实验",
+      "notes": "T5_hypothesis_untested：请严格将其视为实验性候选方案，绝非已经确立的生产默认方案！"
+    }
+  ],
+  "body": "## 机制（待验证的候选假说）\n\n现代稳定性技术栈往往依赖彼此割裂的局部“创可贴”来修补发散问题（`qk-norm`、`z-loss`、`qk-clip-muonclip`、`adaptive-grad-clipping-zclip`）。2026 年初关于**谱球面约束超连接（Spectral-Sphere-Constrained Hyper-Connections）**的研究（`arXiv:2603.20896`）将 DeepSeek 的 Birkhoff 多胞体（`hyper-connections-mhc`，仅允许 `H_res` 为非负双随机矩阵）推广至更宽广的**谱球面（spectral sphere）**（`||H_res||_2 <= 1`，允许带负号的混合元素，同时依然保持严格的非扩张谱范数！）。\n\n**这项 `T5` 未验证研究假说：** 将带符号谱球面残差混合（`||H_res||_2 <= 1`）与 `muon-optimizer`（通过极分解在精确谱范数下约束权重更新）以及权重范数谱约束相结合，有望构建出一种在任意深度下前向与反向 Lipschitz 常数都可证明为 `O(1)` 的 Transformer——从而可能在不依赖 `qk-clip-muonclip` 或 `z-loss` 的情况下解锁更高的稳定学习率以及原生 `nvfp4-fp4-pretraining`！\n\n## 极简干净伪代码\n\n```python\nimport torch\n\ndef spectral_sphere_project(M: torch.Tensor) -> torch.Tensor:\n    # Projects a small n x n residual mixing matrix M onto the spectral unit ball ||M||_2 <= 1\n    # (Unlike Birkhoff/Sinkhorn, permits negative off-diagonal cancellation between streams!)\n    # Use exact spectral norm for tiny stream-mixing matrices (e.g. n = 4) because constant\n    # power-iteration seeds like `ones` lie in the null space of signed difference matrices (M @ 1 = 0).\n    M_f = M.float()\n    sigma_max = torch.linalg.matrix_norm(M_f, ord=2)\n    scale = torch.clamp(sigma_max, min=1.0).unsqueeze(-1).unsqueeze(-1)\n    return (M_f / scale).to(M.dtype)\n```\n\n## 超参数旋钮与安全默认值（实验设计）\n\n- 在 `300M -> 1.5B`（`50B` tokens）规模上运行受控三路消融对比：(1) Pre-LN + QK-Norm + Muon，(2) Birkhoff `mHC`（非负 Sinkhorn）+ Muon，以及 (3) 带符号谱球面 `mHC` + Muon（分别测试开/关 QK-Norm）。\n- 关键观测指标：峰值稳定学习率、最大注意力 logit 轨迹、跨层累积反向梯度增益以及挂钟单步耗时。\n\n## 100 步冒烟测试\n\n- 验证所有层均满足 `torch.linalg.matrix_norm(H_res, ord=2).max() <= 1.001`，并确认带符号非对角元素确实演化出了显著的非零负值（否则它实际上退化回了标准的非负 Birkhoff `mHC`）。\n\n## 权衡、失效模式与规模行为\n\n- **明确的 `T5_hypothesis_untested` 警告：** 残差流之间引入带符号的相减抵消，既可能解锁更丰富的特征擦除表达力，也可能相比 Birkhoff 严格正凸组合引入隐蔽的优化不稳定性——投入生产前必须经过严谨的实证消融验证！"
+}

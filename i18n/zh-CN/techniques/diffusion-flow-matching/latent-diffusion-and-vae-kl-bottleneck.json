@@ -1,0 +1,25 @@
+{
+  "source_sha": "9e4f7f3e0a298402",
+  "name": "潜空间扩散与高通道 KL-VAE 压缩（4ch → 16ch）（Latent Diffusion & High-Channel KL-VAE Compression）",
+  "summary": "将感知级像素压缩（冻结的空间/时空 KL-VAE）与压缩潜空间内的语义生成建模解耦，其中将 VAE 通道数从 4（SD1.5/SDXL）扩展到 16（SD3/Flux）大幅提升了文字渲染与精细细节——同时也引入了关键的优化权衡。",
+  "ai_guide": {
+    "tldr": "直接在百万像素上跑扩散模型算力根本吃不消，所以先用一个“压缩包解码器（KL-VAE）”把高清图压成小巧的潜空间张量再画，画完再解压回高清图；把压缩包通道从 4 扩到 16 能画清小字和手指，但也要更大的 DiT 才能驾驭。",
+    "pain_point": "一张 1024×1024 的图片有 310 万个像素值，直接做自注意力简直是算力灾难。但早期 Stable Diffusion 的 4 通道压缩包压得太狠，很多小字和人脸细节一压缩就丢了，后面扩散模型再怎么努力也“无中生有”不出来。",
+    "when_to_care": "构建 512px/1024px 高清图像与视频生成模型时仍是绝对主流底座；小模型（<500M）宜配 4ch/8ch 或语义对齐潜空间，生产级大模型（2B–12B+）则标配 16ch 乃至 32ch，并务必把潜变量严格归一化到均值 0、方差 1。"
+  },
+  "observations": [
+    {
+      "source_label": "High-Resolution Image Synthesis with Latent Diffusion Models（Rombach 等人，CVPR 2022）",
+      "metric": "training_compute_and_fid",
+      "delta": "空间下采样因子 f=8（空间 token 数减少 64 倍）相较像素扩散削减了 >10 倍的训练与推理算力，奠定了 Stable Diffusion、Flux、Sora 与 Wan 的架构蓝图",
+      "notes": "受限于重建上限，4 通道 f=8 VAE 在微小人脸和清晰小字方面表现吃力。"
+    },
+    {
+      "source_label": "Scaling Rectified Flow Transformers / SD3（Esser 等人，Stability AI，ICML 2024）",
+      "metric": "reconstruction_psnr_and_generation_fid",
+      "delta": "将 VAE 潜空间通道从 d=4 扩展到 d=16 显著提升了重建 PSNR/rFID 与清晰文字渲染能力，但更高维度的潜空间需要更大的 DiT 容量（或 REPA 表征对齐）才能干净建模",
+      "notes": "关键的扩展张力（即“VAE 优化困境”）：更宽的潜空间通道抬高了重建天花板，却让小规模扩散模型的去噪建模变得更难！"
+    }
+  ],
+  "body": "## 机制原理\n\n直接在原始 `1024 × 1024` RGB 像素（`3.1M` 个数值）上运行自注意力在计算上几乎不可行。**潜空间扩散（Latent Diffusion）** 采用两阶段管线：\n1. **第一阶段 — 感知 KL-VAE：** 使用 `L1/L2 + LPIPS 感知损失 + PatchGAN 对抗损失 + 微弱 KL(q||N(0,I))` 损失（`kl_weight ~ 1e-6`），将 `[3, H, W]` 压缩为 `[C_lat, H/8, W/8]`（对于 `causal-3d-spatiotemporal-vae` 则是 `[C_lat, T/4, H/8, W/8]`）。\n2. **第二阶段 — 潜变量归一化（极其隐蔽的关键缺陷！）：** 在把潜变量 `z` 喂给 DiT/Flow 模型之前，必须将 `z` 归一化到**精确的零均值与单位方差**（`z_norm = (z - shift) * scale`，其中 `scale = 1 / std(z)` 在 100K 训练样本上统计得到——例如 SD1.5 的 `scale = 0.18215`，SD3 的 `scale = 1.5305, shift = 0.0609`！）。如果不把 `z` 平移缩放到单位方差，噪声调度 `x_t = (1-t) z + t eps` 的信噪比就会彻底错位！\n\n## 极简净室伪代码\n\n```python\n# Mandatory latent normalization before flow/diffusion training (per-channel or global mean/std)\ndef normalize_latents(z: torch.Tensor, shift: float, scale: float) -> torch.Tensor:\n    return (z - shift) * scale\n\ndef unnormalize_latents(z_norm: torch.Tensor, shift: float, scale: float) -> torch.Tensor:\n    return z_norm / scale + shift\n```\n\n## 超参数旋钮与安全默认值\n\n- **通道数 `C_lat` 与 DiT 规模的匹配（`VAE 优化困境`）：**\n  - 小型 DiT（`<500M`）：`4ch` 或 `8ch` 收敛更快（除非搭配 `repa-representation-alignment-diffusion` / VA-VAE！）。\n  - 生产级/前沿 DiT（`2B–12B+`，SD3 / Flux / Wan）：**`16ch`**（或搭配 `f=16` 下采样的 `32ch`，如 DC-AE / SD3.5 / Wan 2.2）可解锁锐利文字、人脸与精细解剖结构。\n- **尽可能离线预编码潜变量：** 对于无需在线随机空间裁剪的图像/视频预训练，预先计算 VAE 潜变量（或按宽高比分桶存储潜变量）可削减 `20%–35%` 的训练 I/O 与 GPU 开销。\n\n## 100 步冒烟测试\n\n- 在 1,000 个编码后的训练 batch 上统计经验 `mean(z_norm)` 与 `std(z_norm)`：**`mean` 必须落在 `0.0 ± 0.05`，`std` 必须落在 `1.0 ± 0.05`**（全局与逐通道均应满足！）。如果 `std(z_norm)` 是 `4.0` 或 `0.2`，说明你的扩散噪声调度完全没有校准好！\n\n## 权衡、失效模式与规模表现\n\n- **无法逾越的重建天花板：** 凡是被 `decode(encode(x))` 丢掉的细节（例如极小的 6pt 文字或复杂的手指结构），单靠扩大 DiT 规模**永远无法**凭空找回——在为第二阶段投入大算力之前，务必先审计原始 VAE 在文字与人脸上的重建 rFID/PSNR！"
+}

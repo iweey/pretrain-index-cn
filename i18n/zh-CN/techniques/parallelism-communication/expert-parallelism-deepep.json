@@ -1,0 +1,25 @@
+{
+  "source_sha": "0a31d1e3475984db",
+  "name": "专家并行（EP）、无丢弃 MoE（MegaBlocks）与低延迟 All-to-All（DeepEP）",
+  "summary": "将 MoE 专家分片到多张 GPU 上（EP），通过块稀疏分组矩阵乘法（MegaBlocks Grouped GEMM）消除 token 丢弃，并利用专用 SM 通信核函数重叠节点内 NVLink 与节点间 RDMA 的 All-to-All 分发与聚合（DeepEP）。",
+  "ai_guide": {
+    "tldr": "把几百个 MoE 专家分摊到多台机器上，用“变长分组矩阵乘”彻底杜绝丢词，再专门拨出一小部分显卡核心像快递分拣员一样用 FP8 压缩格式高速收发 token。",
+    "pain_point": "训练像 DeepSeek-V3 这样拥有几百个专家的超大 MoE 模型时，单机显存放不下所有专家，必须做专家并行（EP）。但老做法有两个大坑：一是硬性限制每个专家最多接多少词（capacity factor），超了就直接丢掉导致模型学坏；二是全集群互发 token（All-to-All）极易堵死网络。MegaBlocks + DeepEP 就像升级成了弹性快递中心：不再拒收超额包裹（无丢弃 Grouped GEMM），限制每个包裹最多发往少数几个分拨中心（节点受限路由），发货前先抽真空压缩体积减半（FP8 分发），并派专人边卸货边处理（SM 划分重叠）。",
+    "when_to_care": "只要你在多卡或多节点上训练稀疏 MoE 模型（尤其是总参数量超过单机显存、专家数达到 64–256+ 时），无丢弃 Grouped GEMM 与 DeepEP 风格的低延迟 All-to-All 就是现代标准基础设施。"
+  },
+  "observations": [
+    {
+      "source_label": "MegaBlocks: Efficient Sparse Training with Mixture-of-Experts（Gale et al., Stanford/Databricks）",
+      "metric": "吞吐量与零 Token 丢弃（throughput_and_zero_token_drop）",
+      "delta": "通过块稀疏分组 GEMM（block-sparse grouped GEMMs）实现零 token 丢弃，速度比 Tutel / 容量因子 MoE 快达 40%，比 Megatron 稠密基线快 2.4×",
+      "notes": "移除了脆弱的 capacity_factor 超参数——该参数此前会在负载尖峰时静默丢弃 token。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告与 DeepEP（节点受限路由 + 跨节点 EP）",
+      "metric": "All-to-All 通信效率（all_to_all_efficiency）",
+      "delta": "将每个 token 限制在最多 M=4 个节点内（节点受限路由），并通过 20 个专用 SM 融合 NVLink+IBGDA/RDMA 分发与聚合，在零 token 丢弃的情况下同时打满 InfiniBand 与 NVLink 带宽",
+      "notes": "已开源于 deepseek-ai/DeepEP；采用 FP8 token 分发使 All-to-All 通信字节数减半。"
+    }
+  ],
+  "body": "## 核心机制\n\n稀疏 MoE 的总参数容量远超单节点的 HBM 上限，因此需要**专家并行（Expert Parallelism，EP）**——在每张卡上放置 `E / EP` 个不同专家，并在每个 MoE 层通过两次 `All-to-All` 集合通信在各卡间路由 token（专家 FFN 之前的 `dispatch` 分发，以及之后的 `combine` 聚合）。\n\n三大系统原语将 EP 从通信阻塞的瓶颈转变成了 MFU 超过 50% 的前沿训练引擎：\n1. **无丢弃分组 GEMM（MegaBlocks）：** 不再将每个专家填充（pad）到固定的 `capacity_factor`（那要么在零填充上白白浪费 FLOPs，要么丢弃溢出的 token 损害 loss），而是按分配到的专家对 token 排序，直接在变长的连续专家切片上运行单次融合的 **Grouped GEMM**。\n2. **节点受限路由（Node-Limited Routing）：** 约束每个 token 的 `top-k` 专家最多分布在 `M` 个物理节点上（例如 DeepSeek-V3 中在 `8` 个 EP 节点里限制 `M = 4`），从而为跨节点 InfiniBand 流量封顶，同时保留节点内 NVLink 的自由扇出。\n3. **FP8 分发 + SM 划分重叠（DeepEP）：** 在 `All-to-All` 分发*之前*先将 token 激活量化为 FP8（直接让链路流量减半），划出一小部分 SM（例如 H800 上约 `20/132` 个）专门驱动异步 IB/NVLink 传输，并通过 `pipeline-parallelism-zero-bubble-dualpipe` 与计算重叠。\n\n## 极简洁净室伪代码\n\n```python\n# Conceptual Dropless Token Permutation for Grouped GEMM (single-rank or post-All-to-All)\nimport torch\n\ndef permute_tokens_for_experts(x: torch.Tensor, topk_ids: torch.Tensor, num_experts: int):\n    # x: [T, D], topk_ids: [T, K]\n    flat_ids = topk_ids.reshape(-1)\n    order = torch.argsort(flat_ids, stable=True)\n    token_idx = order // topk_ids.size(1)\n    permuted_x = x[token_idx]\n    expert_counts = torch.bincount(flat_ids, minlength=num_experts)\n    return permuted_x, expert_counts, order, token_idx\n```\n\n## 超参数旋钮与安全默认值\n\n- **始终优先选择无丢弃模式（`capacity_factor = None` + Grouped GEMM）**而非会丢词的 MoE；token 丢弃会导致静默梯度损坏，并显著损害代码与数学推理能力。\n- **FP8 分发 / BF16 聚合：** 在分发（dispatch）阶段使用 FP8（`E4M3` + `1×128` 缩放因子）让带宽减半，但在加权聚合（`combine`）求和阶段保持 BF16/FP32，以保护路由精度。\n\n## 100 步冒烟测试\n\n- 每 10 步记录跨 EP rank 的 `max_tokens_per_rank / mean_tokens_per_rank`：即便启用了无丢弃 Grouped GEMM，严重的负载倾斜也会让所有卡停下来苦等最慢的那张专家卡；需确认 `aux-loss-free-moe-balancing` 将 EP 倾斜度稳定控制在 `< 1.2×`。\n\n## 权衡、失效模式与规模表现\n\n- All-to-All 延迟对掉队者（stragglers）和路由不均极其敏感；在无丢弃模式下，如果缺乏 `aux-loss-free-moe-balancing` 或序列级均衡保护，只要出现一个过热的专家，其所在 EP 卡就会立刻 OOM！"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "1122d408968cc12b",
+  "name": "Puzzle 与 miniPuzzle 硬件感知逐块 NAS 压缩",
+  "summary": "利用逐块局部知识蒸馏（BLD）为每一个 Transformer/混合架构层构建压缩替代变体库，再通过硬件约束的组合优化搜索拼装出异构（Puzzle）或同构（miniPuzzle）模型，在目标延迟与显存预算下最大化模型质量。",
+  "ai_guide": {
+    "tldr": "先给大模型的每一层并行准备“原版、瘦身版、直接跳过”等不同零件备选库并就地对齐输出，再用数学规划按目标显卡的实际延迟和显存预算，自动拼出一台又快又准的定制模型。",
+    "pain_point": "传统均匀剪枝像一刀切地给每层砍掉同样比例的权重，完全无视不同层的重要性差异——有些中间层的注意力几乎是冗余的，直接砍掉就能狂省 KV Cache，而首尾层却动不得。Puzzle 就像买电脑 DIY 攒机：先并行测试每层各种压缩零件的失真度（局部蒸馏）和在目标 GPU 上的真实耗时/显存开销，再用整数规划（MIP）在预算内挑出全局性价比最高的零件组合，拼好后做一次短程全局蒸馏磨合（若推理框架要求每层规格统一，就用 miniPuzzle）。",
+    "when_to_care": "当你手头有一个已经收敛的旗舰大模型（如 56B/70B/253B 级别），需要针对特定推理显卡（如 H100/B200）与目标 batch 延迟/KV Cache 上限压榨出极致推理吞吐（如 NVIDIA Llama-Nemotron 和 Nemotron-H 系列）时，非常值得关注。"
+  },
+  "observations": [
+    {
+      "source_label": "Puzzle: Distillation-Based NAS for Inference-Optimized LLMs (NVIDIA)",
+      "metric": "inference_throughput_at_matched_quality",
+      "delta": "通过并行逐块局部蒸馏 + 硬件感知 MIP/搜索产出异构 Llama-3.1-Nemotron-51B（从 70B 压缩），在保持精度的同时大幅削减了 KV Cache 与推理延迟",
+      "notes": "随后成功应用于 Llama-Nemotron Super 49B 与 Ultra 253B。"
+    },
+    {
+      "source_label": "Nemotron-H 技术报告（miniPuzzle）",
+      "metric": "inference_speed_after_compression",
+      "delta": "miniPuzzle（同构块约束）将 Nemotron-H-56B 压缩至 47B，在精度几乎不变的前提下带来额外 +20% 的推理速度提升",
+      "notes": "证明 Puzzle 系列能够干净地扩展到 Mamba-2 + Attention + MLP 混合主干架构。"
+    },
+    {
+      "source_label": "Llama-Nemotron 技术报告",
+      "metric": "production_adoption",
+      "delta": "在经过推理微调的 Llama-Nemotron Super（49B）与 Ultra（253B）上全面落地了 Puzzle 压缩异构架构",
+      "notes": "针对目标 GPU 推理包络，为每一层挑选最优的注意力/FFN 变体（包含整层跳过/no-op）。"
+    }
+  ],
+  "body": "## 机制\n\n均匀剪枝把每一个 Transformer 层都当成同等可压缩的，忽略了首层/末层与高度冗余的中间注意力或 FFN 子块之间的巨大差异——同时也无视了真实的 GPU 服务瓶颈（例如 KV Cache 显存 vs GEMM 计算延迟）。\n\n**Puzzle** 将模型压缩拆解为三个解耦的阶段：\n\n1. **逐块局部蒸馏（Blockwise Local Distillation，BLD）候选库构建：**针对冻结母模型的每一层 `l in [0, L-1]`，**独立且并行地**训练一组候选替代模块菜单（例如跳过/no-op、线性化/缩减 GQA 注意力、收窄 FFN 宽度 `0.5x/0.75x`，或保持不变）。每个候选变体 `c` 在给定完全相同的层输入时，最小化其输出与母模型该层缓存输出之间的局部 MSE/余弦距离：\n   对每个块 $l$ 及候选变体 $c$，最小化与母块输出之间的局部 MSE：$\\mathcal{L}_{\\text{BLD}}(l, c) = \\| f_{l, c}(x_l) - f_l^{\\text{parent}}(x_l) \\|_2^2$。\n2. **硬件感知剖析与组合搜索：**实测每个候选块在目标 GPU 上的真实延迟、参数量与 KV Cache 占用。求解一个带约束的整数规划问题（MIP），在满足精确预算约束（如目标吞吐量、显存上限或 `batch=N` 延迟）的前提下，最大化总估计质量（最小化累加的块失真得分）。\n3. **端到端恢复蒸馏：**将各层胜出的模块配置拼接成一个完整模型，并运行短暂的全局 logit 蒸馏（`pretraining-logit-distillation`），以恢复跨层交互保真度。\n\n**`miniPuzzle`** 则在搜索时施加约束，要求所选模块在各层之间保持**同构（homogeneous）**形状（从而简化算子编译、张量并行以及 Mamba-2 + Attention 混合架构的部署，如 `Nemotron-H-56B -> 47B`）。\n\n## 精简伪代码实现\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef train_bld_candidate(candidate_block, parent_inputs: torch.Tensor, parent_outputs: torch.Tensor, lr: float = 1e-4):\n    # Train a single replacement variant locally in parallel with zero end-to-end backprop\n    opt = torch.optim.AdamW(candidate_block.parameters(), lr=lr)\n    opt.zero_grad(set_to_none=True)\n    pred = candidate_block(parent_inputs)\n    loss = F.mse_loss(pred.float(), parent_outputs.float())\n    loss.backward()\n    opt.step()\n    return float(loss.detach())\n\ndef greedy_hardware_nas_select(distortion: list[list[float]], cost_ms: list[list[float]], budget_ms: float) -> list[int]:\n    # Placeholder greedy baseline (production Puzzle solves an exact MIP over latency + KV + memory budgets)\n    L = len(distortion)\n    chosen = [min(range(len(cost_ms[l])), key=lambda c: cost_ms[l][c]) for l in range(L)]\n    total_cost = sum(cost_ms[l][chosen[l]] for l in range(L))\n    while True:\n        best_gain, best_move = 0.0, None\n        for l in range(L):\n            cur = chosen[l]\n            for c in range(len(cost_ms[l])):\n                delta_cost = cost_ms[l][c] - cost_ms[l][cur]\n                delta_q = distortion[l][cur] - distortion[l][c]\n                if delta_q > 0 and total_cost + delta_cost <= budget_ms:\n                    ratio = delta_q / max(delta_cost, 1e-6)\n                    if ratio > best_gain:\n                        best_gain, best_move = ratio, (l, c, delta_cost)\n        if best_move is None:\n            break\n        l, c, dc = best_move\n        chosen[l] = c\n        total_cost += dc\n    return chosen\n```\n\n## 超参数旋钮与安全默认值\n\n- **每层候选菜单：**包含完整母块、no-op/跳过、不同宽度剪枝的 FFN（`0.25x, 0.5x, 0.75x`），以及更廉价的注意力变体（缩减 KV/Q 头数或线性/无注意力层）。\n- **硬件优化目标：**务必在实际目标推理 GPU、真实 batch 大小和序列长度下剖析**真实挂钟延迟与 KV Cache 字节数**；理论 FLOPs 对解码瓶颈的预测能力很差。\n- **全局恢复预算：**拼接完成后运行短暂的全局 logit 知识蒸馏，以弥合跨层分布漂移（成本远低于从零预训练）。\n- **异构 vs 同构：**当你的推理运行时（`vLLM` / `TensorRT-LLM`）支持逐层独立配置时，选用 **Puzzle** 以获取最高的服务帕累托效率；当必须保持严格统一的张量形状时，选用 **miniPuzzle**。\n\n## 100 步冒烟测试\n\n- 使用冻结母模型缓存的 `(x_l, y_l)` 对，确认 BLD 候选块迅速收敛（`100` 步局部训练即可将块 MSE 显著压低到远优于随机或朴素剪枝的水平）。\n- 在启动昂贵的全局 KD 恢复*之前*，先在目标硬件上实测拼接模型的延迟，验证满足 `total_cost <= budget_ms`。\n- 检查无约束搜索没有意外删掉关键锚点层（通常是第 `0` 层或最后一层输出层）。\n\n## 权衡、失效模式与规模行为\n\n- **推理引擎摩擦：**完整 **Puzzle** 产出的逐层异构维度可能会让静态张量并行分片和 CUDA Graph 捕获变得复杂（如果推理引擎默认假定所有层形状一致）。\n- **失真的非可加性：**直接把独立的逐层 BLD MSE 得分相加，会忽略相邻两层都被重度压缩时产生的误差累积效应；因此全局 KD 恢复步骤是绝对不可或缺的。\n- **受限于母模型上限：**BLD 无法发掘人工编写的候选菜单之外的全新层类型，也难以突破母模型本身的基础知识边界。\n"
+}

@@ -1,0 +1,19 @@
+{
+  "source_sha": "5e99748d168584a2",
+  "name": "Adafactor（行列分解二阶矩优化器）",
+  "summary": "将 Adam 的 O(m*n) 二阶矩矩阵 V_t 近似为行方差向量 R_t (m) 与列方差向量 C_t (n) 的外积，把优化器显存降至亚线性 O(m+n)，并开创了后来在 NorMuon 中复兴的分解二阶矩思路。",
+  "ai_guide": {
+    "tldr": "把原本要给权重矩阵里“每个元素”单独记账的历史梯度方差，压缩成只记“每一行的均值”和“每一列的均值”，从而砍掉 80% 以上的优化器显存。",
+    "pain_point": "在 Adam 优化器里，模型参数多大，用来记录历史梯度平方（二阶矩）的账本就得有多大，在显存紧张时极其吃内存。这就像管理一个 1000×1000 的大仓库时，给 100 万个货位逐一建详细档案太占空间；Adafactor 改为只记录“1000 条货架行的平均热度”和“1000 条列的平均热度”，用行×列来近似估算任意格子的热度，存储开销瞬间从百万级降到两千级。",
+    "when_to_care": "在 TPU 或单机/少卡显存极度吃紧、优化器状态塞不下 HBM 时非常实用；而在现代多卡 GPU 集群上，通常已被 FSDP/ZeRO 分片的 AdamW 或吸收了其行分解思想的 NorMuon 取代，但理解它对读懂现代省显存优化器至关重要。"
+  },
+  "observations": [
+    {
+      "source_label": "Adafactor: Adaptive Learning Rates with Sublinear Memory Cost（Shazeer & Stern, ICML 2018）",
+      "metric": "optimizer_memory_and_convergence",
+      "delta": "在机器翻译任务上匹配 Adam 困惑度，并顺利扩展至 T5-11B 与 PaLM-540B，同时通过秩-1 行/列二阶矩分解 + 更新裁剪将优化器状态显存减少 >80%",
+      "notes": "Adafactor 的行/列方差分解直接启发了包括 NorMuon 在内的现代低显存自适应优化器。"
+    }
+  ],
+  "body": "## 机制\n\n对于二维权重矩阵 `W ∈ R^{m × n}`，Adam 需要存储 `m × n` 个浮点数来保存 `v_t`。**Adafactor** 通过最小化 I-散度（I-divergence），仅使用一个行向量 `R ∈ R^m` 和一个列向量 `C ∈ R^n` 来求得 `G^2` 的最佳秩-1（rank-1）近似：\n\n```\nR_t = beta2_t * R_{t-1} + (1 - beta2_t) * mean_col(G^2 + eps1)\nC_t = beta2_t * C_{t-1} + (1 - beta2_t) * mean_row(G^2 + eps1)\nV_hat_t = (R_t @ C_t^T) / mean(R_t)\n```\n\n为了在省去一阶动量（或使用低比特动量）的情况下依然稳定，Adafactor 还引入了**更新 RMS 裁剪**（`U <- U / max(1, RMS(U) / d)`，其中 `d = 1.0`）以及**递增的 `beta2_t = 1 - t^(-0.8)`** 调度！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef adafactor_factored_rms(\n    G: torch.Tensor,\n    R: torch.Tensor,\n    C: torch.Tensor,\n    step: int,\n    beta2: float | None = None,\n    eps1: float = 1e-30,\n):\n    # G: [m, n], R: [m], C: [n] in FP32\n    # Default growing schedule from Shazeer & Stern (2018) Alg. 4: beta2_t = 1 - t^(-0.8)\n    beta2_t = (1.0 - max(step, 1) ** -0.8) if beta2 is None else beta2\n    G_sq = G.float().pow(2) + eps1\n    R.mul_(beta2_t).add_(G_sq.mean(dim=1), alpha=1.0 - beta2_t)\n    C.mul_(beta2_t).add_(G_sq.mean(dim=0), alpha=1.0 - beta2_t)\n    v_hat = torch.outer(R, C) / R.mean().clamp(min=eps1)\n    u = G.float() * torch.rsqrt(v_hat)\n    # RMS update clipping prevents sudden spikes when beta1 = 0\n    rms_u = u.pow(2).mean().sqrt()\n    return u / rms_u.clamp(min=1.0)\n```\n\n## 超参数旋钮与安全默认值\n\n- **以 BF16 保留动量 `beta1 = 0.9`（PaLM 配方）：** 原始 Adafactor 去掉了动量（`beta1 = 0`），这在某些 LLM 上引发了后期不稳定；PaLM 保留了一个 BF16 一阶动量缓冲区（`2 bytes/param`）外加分解的 FP32 `R, C`，稳定性大幅提升。\n- **谨慎使用相对步长（relative step size）：** 当与标准 Cosine/`wsd-schedule` LLM 配方对比时，请关闭 Adafactor 自动启用的 `relative_step=True` 启发式规则（`lr ∝ RMS(W) / sqrt(t)`）——显式学习率调度要可预测得多。\n\n## 100 步冒烟测试\n\n- 验证 `R` 和 `C` 始终保持严格为正且有限的 FP32 向量，并监控 `rms_u`：如果在 `>50%` 的步骤中都触发了更新裁剪，说明要么 `eps1` 太小，要么学习率/初始化尺度不匹配。\n\n## 权衡、失效模式与规模表现\n\n- 在 GPU 集群上很大程度上已被 FSDP/ZeRO 分片的 `adamw-decoupled` 以及 `polar-express-and-normuon` 所取代（`NorMuon` 直接在 Muon 之上复兴了 Adafactor 的按行二阶矩分解！）。在优化器 HBM 吃紧的 TPU 或显存受限场景下依然很有价值。"
+}

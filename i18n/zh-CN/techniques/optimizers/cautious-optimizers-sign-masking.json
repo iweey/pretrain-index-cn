@@ -1,0 +1,25 @@
+{
+  "source_sha": "d01a4a91a514dfba",
+  "name": "谨慎优化器（Cautious Optimizers：C-AdamW / C-Lion 符号一致更新掩码）",
+  "summary": "只需一行代码，对任意动量优化器（AdamW、Lion 等）的梯度步更新施加二值符号一致掩码 `I(u * g > 0)`（并按掩码密度重新缩放），仅当动量更新与当前随机梯度同向时才更新该坐标——注意它与谨慎权重衰减（Cautious Weight Decay）不同。",
+  "ai_guide": {
+    "tldr": "更新参数前先核对一下“历史惯性方向”和“眼下新梯度方向”是不是一致：一致就放大步子走，打架就干脆先不动，防止动量惯性冲过头。",
+    "pain_point": "动量优化器能帮模型冲过平坦地带，但缺点是容易“刹不住车”——刚拐过一个陡峭山谷，旧动量还会推着某些参数往反方向（上坡）多跑几步。这就像骑滑板车拐急弯时身体惯性会把你甩出去；谨慎优化器就像给每个轮子装了个防逆行棘轮：只要发现旧动量 `u` 和当前梯度 `g` 符号相反，就立刻把该坐标的更新置零，再把剩下的有效方向按比例补齐步长，不花任何额外显存就能严格保证每步都在下坡。",
+    "when_to_care": "适合批量大小足够大（当前梯度方向噪声低）、且希望零额外显存成本做个轻量化消融实验的场景；但如果你用的是小批量高噪声训练，或者为了写自定义掩码而不得不放弃 PyTorch 内置 `fused=True` AdamW 导致单步变慢，则往往得不偿失。"
+  },
+  "observations": [
+    {
+      "source_label": "Cautious Optimizers: Improving Training with One Line of Code（Liang et al., 2024）",
+      "metric": "val_loss_and_convergence_speed",
+      "delta": "在零额外优化器状态显存的情况下，报告 C-AdamW 相比原版基线加速高达约 1.47 倍，C-Lion 加速约 1.28 倍",
+      "notes": "按 `d / max(sum(mask), 1)` 重新缩放时可严格保持哈密顿/单调下降性质（论文中也写作 `d / (sum(mask) + 1)`；在 LLM 张量尺寸下差异可忽略不计）。"
+    },
+    {
+      "source_label": "Fantastic Pretraining Optimizers and Where to Find Them（Wen et al., 2025）",
+      "metric": "fair_tuned_speedup_vs_adamw",
+      "delta": "在同等预算的超参数调优并在冷却期后评估时，标量符号掩码带来的收益较为温和（相对精调 AdamW 为 <1.1x）",
+      "notes": "建议将其视为低成本的零显存消融项，而非期望它相对精调 AdamW 带来巨幅加速。"
+    }
+  ],
+  "body": "## 问题与动机\n\n动量缓冲区有助于优化器穿过平坦山谷并抵消随机噪声，但动量容易**过冲（overshoot）**：刚经过曲率拐角或陡峭峡谷后，滑动平均 `m_t` 会在 `u_t * g_t < 0` 的坐标上继续推着参数逆着当前梯度 `g_t` **往上坡走**。**谨慎优化器（Cautious Optimizers）**（Liang et al., 2024）用一行代码消除了动量过冲：将与当前梯度 `g_t` 符号相反的更新坐标清零，并对保留下来的坐标重新缩放以维持期望步长幅度。\n\n*（重要区分：`cautious-weight-decay` 是用 `update * weight >= 0` 来掩蔽**权重衰减**；而谨慎优化器是用 `update * grad > 0` 来掩蔽**梯度更新**。两者可以干净地同时使用！）*\n\n## 机制与净室架构\n\n给定基础优化器的更新方向 $u_t$（例如 AdamW 的 $\\hat{m}_t / (\\sqrt{\\hat{v}_t} + \\epsilon)$ 或 Lion 的 `sign(c_t)`）以及当前随机梯度 $g_t$：\n\n$$\n\\phi_t = \\mathbb{I}(u_t \\odot g_t > 0)\n$$\n\n$$\n\\tilde{u}_t = u_t \\odot \\phi_t \\cdot \\frac{d}{\\max(\\|\\phi_t\\|_1,\\; 1)}\n$$\n\n注意内积 $\\langle \\tilde{u}_t, g_t \\rangle \\ge 0$ 在**每一步都严格成立**——即便动量携带着陈旧方向，也能保证相对当前 mini-batch 损失是下降方向！\n\n```python\nimport math\nimport torch\n\n@torch.no_grad()\ndef cautious_adamw_step(\n    param: torch.Tensor,\n    grad: torch.Tensor,\n    m: torch.Tensor,\n    v: torch.Tensor,\n    step: int,\n    lr: float,\n    wd: float = 0.1,\n    beta1: float = 0.9,\n    beta2: float = 0.95,\n    eps: float = 1e-8,\n    min_scale_floor: float = 0.0,  # optional stability guard if mask gets sparse\n):\n    m.mul_(beta1).add_(grad, alpha=1.0 - beta1)\n    v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)\n\n    bc1 = 1.0 - beta1 ** step\n    bc2 = 1.0 - beta2 ** step\n    update = (m / bc1) / ((v.sqrt() / math.sqrt(bc2)).add_(eps))\n\n    # One-line cautious sign-agreement mask + density rescaling\n    mask = (update * grad > 0).to(update.dtype)\n    scale = mask.mean().clamp_min(1.0 / mask.numel())\n    if min_scale_floor > 0.0:\n        scale = scale.clamp_min(min_scale_floor)\n    cautious_update = update * mask / scale\n\n    if wd != 0.0:\n        param.mul_(1.0 - lr * wd)\n    param.add_(cautious_update, alpha=-lr)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **忘记 `1 / mask.mean()` 重新缩放：** 如果不做重缩放，把约 30–50% 的坐标置零会悄悄让有效学习率缩水约 1.5–2×，从而干扰与无掩码 AdamW 的对比！反过来，如果某个极小张量恰好出现 `mask.mean() == 0.01`，除以 `0.01` 就会制造 **100× 尖峰**——务必使用安全下界或逐张量/全局分母保护（`clamp_min(0.1)` 或 `clamp_min(1.0)`）。\n- **小微批方差陷阱：** 如果有效批量非常小或噪声很大，平坦坐标上的 `grad` 符号会随机翻转，导致谨慎掩码追着小批量噪声跑反而*损害*收敛。仅在有效批量足够大时使用。\n- **混淆 C-AdamW 与谨慎权重衰减（CWD）：** 代码评审时务必区分清楚——C-AdamW 是拿 `update` 对比 `grad` 来修改 `update`；CWD 是拿 `update` 对比 `param` 来修改 `wd * param`。\n- **公平调优预期（`2509.02046`）：** 当基线 AdamW 的 `lr`、`beta2` 和 `wd` 同样经过充分调优并在冷却期结束后评估时，应预期温和收益（`<1.1×`），而非夸张的 `1.5×` 加速。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 常见范围 | 耦合与重调说明 |\n|---|---|---|---|\n| `scale_denominator` | `mask.mean().clamp_min(0.1)`（逐张量） | 全局 vs 逐张量 | 逐张量相当于逐层归一化；下界保护可防止极小一维偏置出现 100× 尖峰。 |\n| `lr` / `wd` | 与基础 AdamW/Lion 相同 | 略微调整 LR（`0.8x–1.1x`） | 若与 `cautious-weight-decay` 联用，需微调 LR。 |\n| `apply_to_1d` | 可选（常跳过极小偏置/归一化层） | 仅 2D+ 或全参数 | 极小一维张量的掩码密度估计噪声更大。 |\n\n## 100 步冒烟测试\n\n1. 在第 1–100 步记录每层的 `mask.mean()`：健康的一致率应在 **`~0.55 – 0.85`** 左右（动量通常在一半以上的时间里与当前梯度一致；如果持续低于 `0.3`，说明 LR 过高或批量噪声过大）。\n2. 确认 `torch.isfinite(cautious_update).all()`，并留意极小的一维 LayerNorm 权重是否出现突刺。\n3. 验证优化器显存占用与基线 AdamW 完全一致（`0` 个额外状态张量）。\n\n## 何时不要使用\n\n- **不要**在随机梯度符号不可靠的超小批量高噪声训练中使用 C-AdamW。\n- 如果为了使用它而不得不放弃 PyTorch 的融合内核 `torch.optim.AdamW(fused=True)`，并因额外的未融合 Triton/eager 内核启动带来超过微弱收敛收益的单步耗时开销，请跳过。"
+}

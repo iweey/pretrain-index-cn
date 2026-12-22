@@ -1,0 +1,31 @@
+{
+  "source_sha": "1eb8252c6ba2fe67",
+  "name": "细粒度专家切分与共享专家隔离（DeepSeekMoE）",
+  "summary": "在保持计算量（FLOPs）不变的前提下，将 N 个粗粒度专家切分为 mN 个更小的细粒度专家（每个 Token 激活 mK 个），同时隔离出 K_s 个常驻激活的共享专家来吸收通用知识，使路由专家得以高度专精且消除跨专家知识冗余。",
+  "ai_guide": {
+    "tldr": "把“少数几个全能大专家”拆成“一大群各精一门的小专家”，再配一两个“永远在线的通识助理”，总开销不变但专业化程度暴涨。",
+    "pain_point": "早期 MoE（如 8 选 2）就像一家只有 8 个“全科医生”的医院：每个医生既要看感冒又要做手术（知识混杂），而且 8 个人全都得背同一套基础医学常识（知识冗余）。DeepSeekMoE 把医院改造成 2 位常驻全科接诊员（共享专家，处理所有通用语法与基础常识）加上 64~256 位高度细分的专科医生（细粒度路由专家，每次按需挑 6~8 位会诊），算力账单没涨，诊治水平却大幅跃升。",
+    "when_to_care": "只要你在设计中大规模稀疏 MoE 架构（尤其是多机高速互联集群上的 16B 到 Frontier 级模型），这几乎已经成为当代事实标准模板；但如果在单卡小模型或网络极差、Batch=1 低延迟端侧推理场景下，过高的专家数会带来调度和访存开销。"
+  },
+  "observations": [
+    {
+      "source_label": "DeepSeekMoE (Dai et al., 2024)",
+      "metric": "验证集 Loss 与下游表现（val_loss_and_downstream）",
+      "delta": "在同等总参数量与激活参数量下，组合专家多样性叠加隔离共享专家稳定优于粗粒度 GShard 风格 MoE",
+      "notes": "实验表明 16B DeepSeekMoE 仅用约 40% 的计算量就逼近 LLaMA 2 7B 的模型质量。"
+    },
+    {
+      "source_label": "DeepSeek-V3 技术报告（DeepSeek-V3 Technical Report）",
+      "metric": "生产落地（production_adoption）",
+      "delta": "在 14.8T Token 上扩展至 1 个共享专家 + 256 个路由专家（每 Token 激活 top-8），配合节点限制路由与无辅助损失负载均衡",
+      "notes": "成为前沿稀疏 MoE 的主流架构范式。"
+    },
+    {
+      "source_label": "Kimi K2: Open Agentic Intelligence",
+      "metric": "生产落地（production_adoption）",
+      "delta": "在前沿规模上独立采用了超细粒度路由专家加共享专家隔离设计",
+      "notes": "证实了 DeepSeekMoE 粒度设计原则的跨实验室可复现性。"
+    }
+  ],
+  "body": "## 问题与动机\n\n经典的粗粒度 MoE（例如 GShard、Mixtral：`N = 8` 或 `16` 个专家，每次激活 `K = 2` 个）存在两类结构性低效：\n\n1. **知识混杂（Knowledge hybridity）：** 仅有 `C(8, 2) = 28` 或 `C(16, 2) = 120` 种专家组合，导致每个宽大的 FFN 专家内部不得不塞进截然不同的领域知识。\n2. **知识冗余（Knowledge redundancy）：** 由于每个 Token 都需要通用的语言学基元（语法、标点、常见实体绑定），*每一个*路由专家都在浪费容量重复学习同一批共享特征。\n\n**DeepSeekMoE** 在不增加总参数量或激活 FFN FLOPs 的情况下同时解决了这两个问题：沿中间层维度对专家做细粒度切分，并单独划出常驻激活的**共享专家（shared experts）**，从而让路由专家得以高度专精。\n\n## 机制与干净参考架构\n\n给定一个等价于 `N` 个宽度为 `d_ff` 的标准专家（每 Token 激活 `K` 个）的目标总 FFN 参数预算：\n\n1. **细粒度专家切分（倍率 `m`）：** 将每个粗粒度专家切分为 `m` 个更窄、宽度为 `d_ff / m` 的专家，得到总计 `mN` 个专家，每 Token 激活 `mK` 个。总参数量与激活 FLOPs 保持不变，但路由组合数呈组合爆炸式增长——从 `C(N, K)` 飙升至 `C(mN, mK)`。\n2. **共享专家隔离（`K_s` 个专家）：** 划出 `K_s` 个始终开启的专家（工程上常合并为一个更宽的共享 FFN 以提升 GEMM 效率），无条件处理*每一个* Token，同时将激活的路由专家数缩减为 `mK - K_s`。最终的 MoE 输出为共享 FFN 输出与经路由加权的路由专家输出之和。\n\n在前沿规模（例如 256 个路由专家）下，需配合**节点/分组限制路由（node/group-limited routing）**（先选出得分最高的 `M` 个专家分组/节点，再在这些分组内选取 top-`K` 个专家），从而把 all-to-all 分发的目标限制在至多 `M` 个节点内，避免向整个集群广播。\n\n```python\nimport torch\nimport torch.nn as nn\n\n\nclass SwiGLUExpert(nn.Module):\n    def __init__(self, d_model: int, d_ff: int):\n        super().__init__()\n        self.w_gate_up = nn.Linear(d_model, 2 * d_ff, bias=False)\n        self.w_down = nn.Linear(d_ff, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        g, u = self.w_gate_up(x).chunk(2, dim=-1)\n        return self.w_down(torch.nn.functional.silu(g) * u)\n\n\nclass FineGrainedSharedMoE(nn.Module):\n    \"\"\"Minimal reference (production uses grouped GEMM + DeepEP all-to-all).\"\"\"\n\n    def __init__(self, d_model: int, d_ff_fine: int, n_routed: int = 64, top_k: int = 6, n_shared: int = 2):\n        super().__init__()\n        self.top_k = top_k\n        self.router = nn.Linear(d_model, n_routed, bias=False)\n        self.shared_expert = SwiGLUExpert(d_model, d_ff_fine * n_shared)\n        self.routed_experts = nn.ModuleList([SwiGLUExpert(d_model, d_ff_fine) for _ in range(n_routed)])\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        orig_shape = x.shape\n        flat_x = x.reshape(-1, orig_shape[-1])\n        logits = self.router(flat_x).float()\n        probs = torch.softmax(logits, dim=-1)  # DeepSeek-V3 uses sigmoid + aux-loss-free bias\n        weights, indices = torch.topk(probs, k=self.top_k, dim=-1)\n        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-9)\n\n        routed_out = torch.zeros_like(flat_x)\n        for e_id, expert in enumerate(self.routed_experts):\n            mask = indices == e_id\n            if mask.any():\n                tok_idx, slot_idx = mask.nonzero(as_tuple=True)\n                y = expert(flat_x[tok_idx])\n                routed_out.index_add_(0, tok_idx, (y * weights[tok_idx, slot_idx].unsqueeze(-1)).to(flat_x.dtype))\n\n        return (self.shared_expert(flat_x) + routed_out).reshape(orig_shape)\n```\n\n## 实战陷阱与代码/论文差异\n\n- **将共享专家融合为单个宽 GEMM：** 切勿为 `K_s` 个共享专家启动 `K_s` 次独立的 kernel 调用；应将其拼接为一个中间层宽度为 `K_s * d_ff_fine` 的单一 `SwiGLU` 模块，这样只需付出一次矩阵乘法开销，并可直接将其与路由专家的 all-to-all 分发通信做重叠隐藏。\n- **极端细粒度下的元数据与小 GEMM 税：** 切分过细（例如在 H100 上 `d_ff_fine < 256`）会导致 Tensor Core 吃不饱，除非每个专家分到的批大小足够大并配合分组矩阵乘法（`dropless-moe-megablocks`）。请参考 `moe-granularity-scaling-laws` 以权衡最优粒度与激活 FLOPs。\n- **All-to-all 扇出爆炸：** 如果不加分组/节点限制路由，把 `K` 从 2 提高到 8 会让跨节点网络消息数暴涨高达 4 倍。务必把每个 Token 的目标节点数上限控制在至多 `M` 个（例如 8 个节点中最多去 4 个）。\n- **共享分支与路由分支的尺度失配：** 由于共享专家权重恒为 `1.0`，而路由输出由归一化后和为 `1.0`（或乘以路由缩放系数）的 top-`K` 门控加权，预热（warmup）期间应分别监控两条残差分支的 RMS，确保没有任何一方压倒另一方。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 范围 / 说明 | 作用 |\n| --- | --- | --- | --- |\n| `n_routed`（`mN`） | `64 – 256` | 随总参数量扩展 | 路由专家池总规模 |\n| `top_k`（`mK - K_s`） | `6 – 8` | 通常为 `n_routed` 的 4–12% | 每个 Token 激活的路由专家数 |\n| `n_shared`（`K_s`） | `1 – 2` | 通常占激活 FFN 的 `1/4` 到 `1/8` | 常驻容量，用于吸收通用语法与共享知识 |\n| `d_ff_fine` | `>= 512`（GPU） | 保持 Tensor Core 分块对齐（128 的倍数） | 每个细粒度专家的中间层宽度 |\n| `routed_scaling_factor` | `1.0 – 2.5` | 配合 sigmoid 门控微调 | 平衡路由分支与共享分支的输出范数贡献 |\n\n## 100 步冒烟测试\n\n1. 验证参数量与 FLOPs 与目标粗粒度 MoE 基线在 ±1% 误差内一致。\n2. 在第 10 步和第 100 步记录 `rms(shared_out)` 与 `rms(routed_out)`：任何一条分支都不应比另一条小超过 `10×`。\n3. 测量 Token 分发均衡度（专家负载的 max/mean 比），并在 Nsight/PyTorch trace 中验证共享专家计算确实与路由 all-to-all 分发成功重叠。\n4. 检查路由索引多样性：统计每个批次中唯一激活的专家数（应接近 `n_routed` 的 `100%`）。\n\n## 何时不要使用\n\n- **单卡小模型或对延迟敏感的端侧推理：** 过高的 `n_routed` 会把权重读取分散到大量小矩阵切片上，在 batch size = 1 时严重损害显存带宽利用率，除非所有权重都能常驻高速 SRAM/HBM 并配合高效的 gather 算子。\n- **弱互联集群（无 NVLink / 低速以太网 EP）：** 高 top-`K` 扇出会把 all-to-all 分发拖成单步耗时主瓶颈，除非实施严格的节点数限制。"
+}

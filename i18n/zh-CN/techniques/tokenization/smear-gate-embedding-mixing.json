@@ -1,0 +1,25 @@
+{
+  "source_sha": "783af16740b88c9b",
+  "name": "SmearGate（可学习单 Token 前向词嵌入混合）",
+  "summary": "在查表得到词嵌入后，立即利用前 12-24 维特征与一个可学习标量门控，将前一个 token 的词嵌入按极小比例直接混入当前 token 嵌入中，以几乎零 FLOPs 的代价帮早期 Transformer 注意力头卸下“机械复制 t-1 邻居”的琐碎杂活。",
+  "ai_guide": {
+    "tldr": "刚查完词向量表，就用一个极轻的小开关把“上一个词的向量”顺手抹一点到“当前词”里，省得第一层珍贵的注意力头天天干“回头看上一个词”这种体力活。",
+    "pain_point": "研究人员拆解训练好的 Transformer 时发现，第 0 层里好几个昂贵的注意力头，一辈子啥正事不干，专门盯着紧挨着的前一个词（`t - 1`）做机械搬运，只为了拼出二元词组（bigram）。这好比花高薪请了一群博士生（完整 `O(T^2)` 注意力头），结果天天让他们站在流水线入口抄写上一秒的纸条。SmearGate 只花十几个参数，在进入第 0 层之前就顺手把前一个词的嵌入按门控“涂抹”一点进来，直接把早期注意力头解放出来去干更有价值的长距离语义匹配。",
+    "when_to_care": "当你做中小规模高效训练（如 nanoGPT/nanochat 风格架构优化）想要零成本白嫖收敛速度提升时值得一试；唯一要注意的是在打包文档训练（document packing）时必须按文档边界清零，防止上一篇文档的最后一个词“串味”到下一篇文档开头。"
+  },
+  "observations": [
+    {
+      "source_label": "modded-nanogpt PR #130 (Record #34)",
+      "metric": "steps_to_3_28_val_loss",
+      "delta": "减少 15 步（152.7s 世界纪录，Record #34）；作者注：在控制上一项纪录 3.2781 均值 Loss 后净收益约 5 步",
+      "notes": "在 wte 之后立即利用前 12 维上的小门控与一个可学习标量 lambda（有效权重约 0.07）将前一个 token 的嵌入混入当前位置；随后被 karpathy/nanochat 采纳。"
+    },
+    {
+      "source_label": "karpathy/nanochat (gpt.py 参考实现采纳)",
+      "metric": "architectural_adoption",
+      "delta": "在 nanochat GPT 模型定义中与残差/值嵌入等 speedrun 升级一并采纳",
+      "notes": "简洁独立的 PyTorch 参考实现。"
+    }
+  ],
+  "body": "## 问题与动机\n\n对已训练因果 Transformer 的机理剖析反复揭示：第 0 层中往往有多个注意力头几乎只做一件事——死死关注紧邻的前一个 token（`t - 1`）。纯粹为了实现一个固定的 1-token 位移而耗费完整的 `O(T^2)` query-key-value 投影与 softmax 注意力，不仅白白浪费了稀缺的注意力头容量，还迫使第 1 层必须等上一层才能拼出归纳头（induction）或二元词组（bigram）表征。\n\n**SmearGate** 在词嵌入查表（`wte`）之后立即执行一次极轻量的、内容自适应的 1-token 嵌入混合，让每个位置直接通过门控获取到 `x_{t-1}`，从而把早期注意力头解放出来专注处理更丰富的长程匹配。\n\n## 机制与从零实现架构\n\n给定形状为 `[B, T, d]` 的词嵌入 `x`（紧接在 `wte` 和可选的输入归一化之后）：\n\n1. 利用当前词嵌入的一小段前缀通道（例如前 `k = 12..24` 个通道）计算每个位置的轻量标量门控：`g_t = smear_lambda * sigmoid(x[:, :, :k] @ w_gate)`。\n2. 将 `x` 向右平移一个位置（`x_prev[:, 1:] = x[:, :-1]`，并在序列起始处或文档边界处清零！）。\n3. 在送入第 0 层之前，将 `g_t * x_prev` 加回 `x` 中。\n\n由于仅增加了 `k + 1` 个额外参数（一个切片线性投影加上单个标量 `smear_lambda`），参数量与 FLOPs 开销几乎可以忽略不计（`< 0.001%`）。\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass SmearGate(nn.Module):\n    def __init__(self, gate_dims: int = 24, init_lambda: float = 0.0):\n        super().__init__()\n        self.gate_dims = gate_dims\n        self.gate_proj = nn.Linear(gate_dims, 1, bias=False)\n        nn.init.zeros_(self.gate_proj.weight)\n        self.smear_lambda = nn.Parameter(torch.tensor(init_lambda, dtype=torch.float32))\n\n    def forward(self, x: torch.Tensor, doc_start_mask: torch.Tensor | None = None) -> torch.Tensor:\n        # x: [B, T, d]; doc_start_mask: optional bool [B, T], True at first token of each packed doc\n        gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.gate_proj(x[:, :, : self.gate_dims]))\n        x_prev = torch.zeros_like(x)\n        x_prev[:, 1:, :] = x[:, :-1, :]\n        if doc_start_mask is not None:\n            # Critical for packed sequences: zero out cross-document bleed!\n            x_prev = x_prev.masked_fill(doc_start_mask.unsqueeze(-1), 0.0)\n        return x + gate * x_prev\n```\n\n## 实践避坑指南与代码/论文差异\n\n- **打包批次中的跨文档信息泄漏：** SmearGate 最大的隐蔽 Bug，是在打包预训练中忘记在文档边界（`<bos>` / `cu_seqlens` 起始处）将 `x_prev` 清零。缺少 `doc_start_mask` 会让文档 `A` 的最后一个 token 直接泄漏进文档 `B` 的第 0 个 token，破坏文档内隔离（`document-packing-intra-doc-masking`）。\n- **上下文并行（CP）/ 序列并行（SP）边界光环交换（Halo）：** 在跨 GPU 切分序列的环形/CP 并行下，rank `r` 序列块的第 0 个位置需要获取 rank `r - 1` 的第 `T_chunk - 1` 个 token——即每步一次 1-token 的 halo 通信。遗漏它会悄悄破坏与单卡运行的一致性。\n- **权重衰减与精度：** 将 `smear_lambda` 保持在 FP32 精度，并对 `smear_lambda` 和 `gate_proj` 均免除权重衰减，防止门控被压回零。\n- **前导通道偏置：** 当词嵌入各维度各向同性（标准随机初始化 + RMSNorm）时，只取 `x[:, :, :24]` 效果很好且省去了完整 `d` 维矩阵乘法；如果你的模型使用了有序/结构化的嵌入切片（罕见），则应采样固定间隔索引，或在 `d` 较小时直接用完整 `d` 维。\n- **尚未在 10B+ 前沿规模验证：** 实证收益在 speedrun / 中小规模（`modded-nanogpt` / `nanochat`）上确立得非常扎实；但在更大规模训练上应视作低风险消融选项，而非已证实的前沿定律。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| `gate_dims` | `12 - 24` | 低 | 驱动内容自适应门控的前导词嵌入切片维度 |\n| `init_lambda` | `0.0` | 低 | 保证第 0 步与基线模型严格等价 |\n| `smear_lambda` 数据类型 | `float32`（无 WD） | 中 | 防止微小标量更新在 BF16 下溢或停滞 |\n| `doc_start_mask` | 所有打包训练均启用 | 高 | 阻止跨文档泄漏的必选项 |\n\n## 100 步冒烟测试\n\n- 验证在 `init_lambda = 0.0` 时，第 0 步前向输出在数值误差内与基线模型完全一致。\n- 测试打包序列隔离性：修改打包 batch 中文档 A 的最后一个 token，断言文档 B 的所有 logits **严格不变**。\n- 在前 100–500 步记录 `smear_lambda` 和 `sigmoid(gate)` 均值；确认门控平稳脱离 `0` 且不会爆炸。\n\n## 何时不要使用\n\n- 双向掩码语言模型或编码器栈——除非显式改造位移逻辑（并小心清零掩码位置以确保未来/被遮蔽 token 绝不泄漏）。\n- 已经在词嵌入上直接融合了因果短深度卷积（`Conv1d(k=2..4)`）的架构——此类卷积严格泛化了单 token 门控涂抹。\n"
+}

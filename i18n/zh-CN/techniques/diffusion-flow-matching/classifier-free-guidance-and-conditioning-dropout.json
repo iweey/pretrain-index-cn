@@ -1,0 +1,31 @@
+{
+  "source_sha": "96ceacf2e84221b5",
+  "name": "无分类器引导（CFG）条件丢弃、引导区间与蒸馏（Classifier-Free Guidance Conditioning Dropout & Interval / Distillation）",
+  "summary": "在扩散/流匹配预训练期间以 $p=0.10\\text{-}0.15$ 的概率随机将文本/类别条件丢弃为学得的空嵌入，使单一模型同时学会条件与无条件分数——从而在推理时解锁锐利的 CFG 外推，并衍生出引导区间（Guidance Interval）与 CFG 蒸馏等现代精进方案。",
+  "ai_guide": {
+    "tldr": "训练时故意按 10% 的概率“捂住模型的眼睛”不给提示词，让同一个模型既会按提示画画、也会随便瞎画；推理时把“有提示”和“没提示”的差值放大，就能让生成的画面紧紧贴合你的描述。",
+    "pain_point": "如果只按普通方式做条件扩散训练，模型为了稳妥会取所有合理画面的平均，结果画出来模模糊糊、不太听话。早年还得额外训练一个专门识别带噪图片的分类器来指路，既麻烦又容易带偏，CFG 让模型自己就能充当自己的向导。",
+    "when_to_care": "几乎所有条件图像、视频和音频扩散/流匹配预训练的必备标配——只要你的模型接受文本、类别或参考图条件，训练时就一定要加 10% 左右的条件丢弃（CFG Dropout）。"
+  },
+  "observations": [
+    {
+      "source_label": "Classifier-Free Diffusion Guidance（Ho & Salimans，NeurIPS Workshop 2021 / arXiv 2022）",
+      "metric": "fid_vs_inception_score",
+      "delta": "通过在单一模型中联合训练无条件分支（p_drop=0.1-0.2）与条件分支，彻底省去了独立的带噪图像分类器，大幅压低了 ImageNet FID",
+      "notes": "几乎所有条件图像、视频与音频扩散/流匹配模型的通用预训练基元。"
+    },
+    {
+      "source_label": "Guidance Interval（Kynkäänniemi 等人，NVIDIA，NeurIPS 2024）",
+      "metric": "fid_diversity_tradeoff",
+      "delta": "仅在中等噪声区间内（而非全部时间步）应用 CFG，无需重新训练即消除了 EDM2、DiT-XL 和 SDXL 上的过饱和与多样性崩塌",
+      "notes": "高噪声区附近开 CFG 会扼杀样本多样性；低噪声区附近开 CFG 会引入高频过饱和伪影。"
+    },
+    {
+      "source_label": "REPA（Yu 等人，ICLR 2025）",
+      "metric": "fid_with_guidance_interval",
+      "delta": "将表征对齐的 SiT-XL 与 Kynkäänniemi 等人的引导区间（仅在中等噪声窗口内施加）相结合，将 ImageNet-256 FID 压低至 1.42",
+      "notes": "Guidance Interval 由 Kynkäänniemi 等人（2404.07724）提出；REPA（Yu 等人，2410.06940）在采样时采用了该方法。"
+    }
+  ],
+  "body": "## 机制原理\n\n普通的条件扩散采样会对提示词的所有合理解释取平均，导致画面显得略微模糊或提示对齐度偏弱。**CFG** 在预训练期间以概率 `p_drop ≈ 0.10` 随机将条件 `c` 替换为空条件 `∅`，从而用单一网络 `v_θ(x_t, t, c)` 同时学出条件与无条件速度/分数。在推理时，沿远离无条件分数的方向进行外推：\n\n```\nv_guided = v_θ(x_t, t, ∅) + w * (v_θ(x_t, t, c) - v_θ(x_t, t, ∅))   (w > 1)\n```\n\n**现代前沿改进：**\n- **独立多条件丢弃（SD3 / 视频模型）：** 当模型同时接受多个编码器条件（如 CLIP + T5 + 参考图像）时，对每个编码器*独立*施加丢弃（例如各自 `p = 0.1`），再叠加一次联合全丢弃（`p = 0.1`），这样模型绝不会过度依赖单一编码器，且在推理时支持分别为文本和图像设置独立的 CFG 权重！\n- **引导蒸馏（`Flux.1-dev`）：** 用 CFG dropout 完成预训练后，直接将 `v_guided(x_t, t, c, w)` 蒸馏进一个以标量 `w` 为条件的单次前向网络——省掉第二次无条件前向传播，直接将推理 NFE 减半！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef apply_cfg_dropout(cond_emb: torch.Tensor, null_emb: torch.Tensor, p_drop: float = 0.1) -> torch.Tensor:\n    # cond_emb: [B, L, D], null_emb: [1, L, D] (precomputed empty-string embedding or learned null vector)\n    drop_mask = (torch.rand(cond_emb.size(0), 1, 1, device=cond_emb.device) < p_drop)\n    return torch.where(drop_mask, null_emb.expand_as(cond_emb), cond_emb)\n```\n\n## 超参数旋钮与安全默认值\n\n- **预训练丢弃率 `p_drop`：** **`0.10`**（`10%`）是几乎通用的甜点值（较小数据集上 `0.20` 也有帮助；`< 0.05` 会导致无条件分数训练不足、充满噪声！）。\n- **空嵌入（Null embedding）：** 对于文本条件模型，请把字面上的空字符串 `\"\"` 送入冻结的文本编码器得到嵌入（切勿直接填全零张量，除非显式按全零训练！），以保持 token 统计量处于分布之内。\n\n## 100 步冒烟测试\n\n- 训练 5,000 步后，用完全相同的随机种子分别以 `w = 1.0`（无引导）和 `w = 4.0`（CFG）采样：`w = 4.0` 必须肉眼可见地增强提示遵循度和画面对比度；如果 `w = 4.0` 产出完全一样的图片或直接炸成霓虹色噪点，说明要么训练时没真正丢弃成 `null_emb`，要么引导公式的符号写反了！\n\n## 权衡、失效模式与规模表现\n\n- 除非蒸馏成内嵌引导系数的学生模型（`Flux` 风格），否则每个 ODE 步需要做 2 次前向传播，推理计算量翻倍。\n- **切勿在 `t ≈ 0` 或 `t ≈ 1` 处使用 `w > 1` 的 CFG：** 请使用**引导区间（Guidance Interval）**（严格只在中等噪声窗口内开启 `w > 1`），以避免色彩过饱和烧焦和模式崩塌。"
+}

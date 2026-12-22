@@ -1,0 +1,37 @@
+{
+  "source_sha": "58da8d4ebbb20c7a",
+  "name": "启发式行/文档规则与 URL/域名黑名单过滤（C4、Gopher、FineWeb、FineWeb2）",
+  "summary": "在昂贵的去重或神经质量过滤之前，先通过高速确定性的 URL/域名黑名单以及行级或文档级统计比例（词长、符号/省略号占比、句末标点、停用词出现次数、重复行比例）剥离垃圾信息、成人/SEO 农场与网页样板——并在 FineWeb2 中针对不同语系完成专门适配。",
+  "ai_guide": {
+    "tldr": "在动用昂贵的去重和 AI 裁判之前，先用一套微秒级“体检硬规则”（域名黑名单、字数上下限、符号占比、重复行率）把网页里显而易见的广告、导航栏和乱码秒筛掉。",
+    "pain_point": "原始网页就像刚捞上来的海鲜，夹杂大量泥沙、垃圾袋和破渔网（停放域名、Cookie 弹窗、满屏省略号的 SEO 列表）。如果直接把这些脏东西送去 MinHash 去重或 GPU 打分，既白烧钱又污染结果。但也要防着“一刀切误杀”：早期 C4 规则把不以句号结尾的行全删了，结果把标题、表格、诗歌和代码全切碎了，而且英文词长规则套到中文上会全军覆没——FineWeb 和 FineWeb2 正是把这些规则改温和并按语种量身定制。",
+    "when_to_care": "它是几乎所有网页预训练数据流水线的第一道必经防线；无论你在做 1B 实验还是 15T 语料工程，都要先上这一层，但记住为代码、数学和非拉丁语种（如中日韩、阿拉伯语）配置独立规则集。"
+  },
+  "observations": [
+    {
+      "source_label": "T5 / C4（Raffel 等，2019）",
+      "metric": "clean_web_corpus_creation",
+      "delta": "开创了确定性行级清洗规则（句末标点检查、JS/Cookie 样板移除、敏感词表、最低行数门槛），产出了 750GB 的 C4 基准语料库",
+      "notes": "后来发现其对代码、对话、表格以及非英文文字过于激进。"
+    },
+    {
+      "source_label": "Gopher（Rae 等，2021）",
+      "metric": "downstream_web_quality",
+      "delta": "确立了经典的文档级质量规则（词数 50–100K、平均词长 3–10、符号/词比例 <=0.1、至少 2 个英文停用词、重复行与重复 n-gram 上限）",
+      "notes": "至今仍是开源预训练流水线的默认基线过滤套件。"
+    },
+    {
+      "source_label": "FineWeb（Penedo 等，2024）",
+      "metric": "controlled_downstream_benchmark_avg",
+      "delta": "横跨 96 个 Common Crawl 快照的对照消融实验表明，Gopher + C4 + 自定义 FineWeb 重复度/行标点规则组合显著优于原始提取文本与朴素 C4",
+      "notes": "用更温和的文档级比例取代了脆弱的 C4 句末标点逐行删除规则。"
+    },
+    {
+      "source_label": "FineWeb2（Penedo 等，2025）",
+      "metric": "multilingual_filtering_recall_and_quality",
+      "delta": "按语系重新调优启发式阈值与分词规则，而非照搬英文 Gopher/C4 常数，避免了在 CJK、阿拉伯语及低资源文字上出现灾难性误删",
+      "notes": "同时引入了去重感知的质量重水合（duplication-aware quality rehydration）。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n在把 CPU 周期花在 MinHash 去重或把 GPU 周期花在神经质量打分之前，原始网页爬虫里充斥着大量确定性垃圾：停放域名、成人/赌博 SEO 农场、Cookie 横幅、抓下来的导航菜单、残缺 JavaScript 片段以及通篇由重复样板行构成的页面。启发式规则每篇文档只需微秒级耗时，可在 CPU 上轻松无限并行，并能在输出完全可解释审计日志的前提下大幅压缩下游数据体量。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n现代基于规则的数据清洗按顺序堆叠三道轻量级关卡：\n\n1. **URL 与域名过滤：** 将主机名/路径与精选黑名单（成人、恶意软件、垃圾农场、采集镜像站列表）以及简单词法线索（过多连字符、可疑顶级域名、已知垃圾 URL 子串）进行匹配。\n2. **文档级统计比例（Gopher / FineWeb 风格）：** 为每篇文档计算廉价标量统计——词数上下界、平均词长、以项目符号/省略号结尾的行占比、符号与词比例（`#`、`...`）、不含任何字母的行占比、最高频重复 n-gram 字符占比（2-gram 到 10-gram）以及最少停用词命中数。\n3. **行级清理（FineWeb 改进）：** 剥离界面样板行（`\"all rights reserved\"`、`\"lorem ipsum\"`、Cookie/JS 提示），并仅以温和的*文档级*比例限制短行或无标点行，而不再盲目删除每一行没有句末标点的文本（那样会摧毁标题、项目列表、表格与诗歌）。\n\n```python\nimport re\n\ndef gopher_fineweb_doc_pass(text: str, stopwords: set[str], cfg: dict) -> tuple[bool, str]:\n    lines = text.splitlines()\n    if not lines:\n        return False, \"empty\"\n    words = text.split()\n    n_words = len(words)\n    if n_words < cfg[\"min_words\"] or n_words > cfg[\"max_words\"]:\n        return False, \"word_count\"\n\n    mean_wlen = sum(len(w) for w in words) / n_words\n    if mean_wlen < cfg[\"min_mean_word_len\"] or mean_wlen > cfg[\"max_mean_word_len\"]:\n        return False, \"mean_word_len\"\n\n    # Ratio of hash/ellipsis symbols to words catches scraped UI & SEO soup\n    n_hashes = text.count(\"#\")\n    n_ellipsis = text.count(\"...\") + text.count(\"…\")\n    if (n_hashes + n_ellipsis) / n_words > cfg[\"max_symbol_to_word\"]:\n        return False, \"symbol_ratio\"\n\n    bullet_lines = sum(1 for ln in lines if ln.lstrip().startswith((\"-\", \"*\", \"•\")))\n    if bullet_lines / len(lines) > cfg[\"max_bullet_line_frac\"]:\n        return False, \"bullet_frac\"\n\n    ellipsis_lines = sum(1 for ln in lines if ln.rstrip().endswith((\"...\", \"…\")))\n    if ellipsis_lines / len(lines) > cfg[\"max_ellipsis_line_frac\"]:\n        return False, \"ellipsis_frac\"\n\n    dup_lines = len(lines) - len(set(lines))\n    if dup_lines / len(lines) > cfg[\"max_dup_line_frac\"]:\n        return False, \"dup_lines\"\n\n    alpha_words = sum(1 for w in words if any(ch.isalpha() for ch in w))\n    if alpha_words / n_words < cfg[\"min_alpha_word_frac\"]:\n        return False, \"alpha_frac\"\n\n    sw_hits = sum(1 for w in words if w.lower().strip(\".,!?;:\") in stopwords)\n    if sw_hits < cfg[\"min_stopwords\"]:\n        return False, \"stopwords\"\n\n    return True, \"ok\"\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **C4 句末标点规则会粉碎文档结构：** 删除每一行不以 `.`、`?` 或 `!` 结尾的文本，会悄无声息地绞碎 Markdown 标题、列表项、对话剧本、菜谱、诗歌、表格和内嵌代码段。FineWeb 明确证明，用更温和的文档级标点比例取代硬性行删除，能同时提升数据保留率与下游准确率。\n- **照搬英文常数会灾难性地破坏多语种语料：** 空格切分 `.split()`、`mean_word_len in [3, 10]` 以及 ASCII 标点检查会直接团灭正常的中文、日文、泰文和阿拉伯文文档（FineWeb2）。务必接入分语种分词器、对应语言的句末标点集合（如 `。`、`।`、`؟`）以及分语种的阈值分位数。\n- **操作先后顺序会改变去重结果：** 在 MinHash *之前*剥离样板行，能让同一博客上的两篇不同文章不再因为共享页脚/侧边栏而发生错误碰撞——同时提升召回率与真实去重精度。\n- **代码与数学必须走独立通道：** 绝不要把源代码、LaTeX 或 Markdown 表格送入散文类的 `symbol_to_word` 或 `stopword` 闸门；在散文启发式规则运行前，先将它们分流至专用提取器。\n- **记录每条规则的丢弃计数：** 单条正则里的一个 Bug（例如灾难性回溯或范围过宽的黑名单关键词）可能会静默删掉你 30% 最优质的领域数据；务必为每个分片输出拒绝原因直方图。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| `min_words` / `max_words` | `50 - 100,000`（英文散文） | 中 | 对无空格语言需改用对应文字系统的分词器调整 |\n| `max_symbol_to_word` | `<= 0.1`（仅限散文） | 高 | 对代码/数学/Markdown 表格流必须彻底禁用 |\n| `max_bullet_line_frac` | `<= 0.9` | 低 | 放行合理的大纲列表，同时过滤纯导航菜单抓页 |\n| `max_dup_line_frac` | `<= 0.3` | 中 | 捕获重复模板行与异常抓取表格 |\n| `min_stopwords` | `>= 2`（语种匹配词表） | 高 | 廉价的二次语种与正常散文校验 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 在随机抽取的 `10,000` 篇爬取文档切片上运行整套过滤器，打印**丢弃原因漏斗**（`reason -> % dropped`）。\n- 从前 3 大拒绝规则中各人工抽检 20 篇*被丢弃*文档，确认误杀率（特别是代码片段、表格与少数方言）处于可接受范围。\n- 在小型已知干净的黄金测试集（维基百科、arXiv 正文、StackExchange 回答）上运行完全相同的套件，验证召回率超过 `95%`。\n\n## 何时不要使用（When NOT to Use）\n\n- 直接将散文类 Gopher/C4 规则套用于源代码仓库、结构化 JSON/CSV 表格或符号数学语料。\n- 用硬性敏感词/黑名单删除去替代经过校准的毒性标注（`pii-toxicity-and-opt-out-filtering`），否则极易静默清除医学、法律和方言文本。\n"
+}

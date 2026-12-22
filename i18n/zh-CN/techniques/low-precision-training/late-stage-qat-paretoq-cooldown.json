@@ -1,0 +1,31 @@
+{
+  "source_sha": "1986dd5c0edfe509",
+  "name": "后期量化感知训练与全精度/QAT 算力最优分配（ParetoQ / Gemma 3）",
+  "summary": "将绝大部分预训练算力投入全精度预训练（FPT），随后再接一段有针对性的量化感知训练（QAT）冷却（cooldown）阶段——并可选用未量化模型的 logits 进行蒸馏（如 Gemma 3）。ParetoQ 统一了 1-bit 到 4-bit 区间，证明 FPT+QAT 的算力划分在精度-比特前沿上全面优于纯训练后量化（PTQ）和从零开始的三值（ternary）QAT。",
+  "ai_guide": {
+    "tldr": "先用高精度（如 BF16）把模型绝大部分训练跑完，最后只花 5%–15% 的算力打开模拟低比特量化再微调（冷却），就能以极低成本得到几乎不掉点的超低比特部署模型。",
+    "pain_point": "直接把练好的大模型硬压缩到 INT4 甚至 2-bit（PTQ）容易“智商骤降”，而从头用低比特模拟训练（From-scratch QAT）既拖慢全程速度又把模型锁死在单一比特宽度。这就像学绘画：与其从零开始只用四色蜡笔艰难临摹一整年（从头 QAT），或画完高清油画后粗暴套个四色滤镜（PTQ），不如先用全套颜料把构图和光影练到炉火纯青，最后花一周专门按四色印刷标准做精修校准，既省时又保真。",
+    "when_to_care": "当你计划把模型以 INT4、FP4、2-bit 甚至 1.58-bit 部署到端侧或低成本推理集群，同时又希望保留一份通用的高精度主权重用于衍生不同压缩版本时，强烈建议在预训练冷却阶段采用该方案。"
+  },
+  "observations": [
+    {
+      "source_label": "ParetoQ (Meta AI, 2025)",
+      "metric": "精度-比特宽度的帕累托前沿（accuracy_vs_bitwidth_pareto_frontier）",
+      "delta": "统一了 1-bit 至 4-bit 的 QAT 缩放定律，表明最优的全精度-QAT 算力分配与改进的量化方案全面超越此前的低比特配方",
+      "notes": "研究表明，当配合恰当的缩放策略与后期 QAT 算力分配时，2-bit 量化在“每比特精度”上能够处于比极端 1-bit/1.58-bit 配置更优的帕累托前沿点。"
+    },
+    {
+      "source_label": "Gemma 3 Technical Report",
+      "metric": "推理显存与质量保持（serving_memory_and_quality_retention）",
+      "delta": "生产级 QAT 权重显著缩小了显存占用，同时在短暂的 QAT 后训练中通过 logit 概率蒸馏高度保留了全精度 BF16 的基准评测质量",
+      "notes": "在 QAT 期间使用未量化模型的输出概率分布作为目标，而非仅依赖硬性的下一 token 交叉熵标签。"
+    },
+    {
+      "source_label": "facebookresearch/ParetoQ 官方代码库",
+      "metric": "开源实现（open_source_implementation）",
+      "delta": "提供了 ParetoQ 伪量化（fake-quantization）模块与训练配方的 PyTorch 参考实现",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n面向低比特推理部署（`INT4`、`FP4`、`2-bit` 或 `1.58-bit` 三值权重）的团队，过去往往面临僵化的二选一困境：\n1. **训练后量化（Post-Training Quantization, PTQ）**：成本极低、无需重新训练，但在 `<= 4` bit 时会出现令人痛心的质量退化——尤其在高度过训练的小模型上更为明显（参见 `precision-aware-scaling-laws`）。\n2. **从零开始的 QAT**（`bitnet-158-qat-from-scratch`）：从第 0 步起就学习对量化友好的权重，但迫使每一个训练步都承担伪量化（fake-quantization）开销，阻碍了标准 BF16/FP8 预训练的灵活性，并将整次训练永久锁死在单一比特宽度上。\n\n**后期 QAT（Late-Stage QAT）**（以及 **ParetoQ** 刻画的算力最优划分与 **Gemma 3** 落地的生产方案）化解了这一两难：将绝大部分 FLOPs 投入高速的全精度预训练（`BF16`/`FP8`），随后分支进入一段有针对性的 **QAT 阶段**（通常在冷却/退火阶段期间或紧随其后），并可选用未量化教师检查点（teacher checkpoint）的 KL 蒸馏加以引导。\n\n## 机制与净室架构\n\n1. **算力划分**：用 `~85–95%+` 的 token 进行全精度训练（`FPT`），产出一个高质量、可复用的主检查点。\n2. **量化感知伪量化封装（Quantization-Aware Fake-Quant Wrapper）**：在线性层权重（以及可选的激活值/KV cache）上插入可微分的直通估计器（Straight-Through Estimator, STE）伪量化，采用与目标推理部署一致的格式（例如分组对称 `INT4`、`2-bit` 拉伸弹性网格或 `1.58-bit` 三值）。保留 FP32/BF16 影子权重（shadow weights）以保证梯度平滑累积。\n3. **过渡与蒸馏**：不要突然切换到纯硬标签交叉熵（CE）损失，而是针对冻结的未量化父模型的输出概率分布进行**蒸馏**（`KL(p_teacher || p_qat)` 或 `CE + KL` 组合）。这保留了稀有/非 argmax token 上的“暗知识（dark knowledge）”，防止离散量化冲击引发灾难性遗忘。\n4. **学习率调度**：针对 QAT 步长做短暂的重新预热（re-warm，或运行温和的恒定-衰减冷却），同时直接用父检查点的统计信息初始化可学习的裁剪阈值/缩放因子（scales）。\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\ndef ste_round(x: torch.Tensor) -> torch.Tensor:\n    return (torch.round(x) - x).detach() + x\n\ndef fake_quant_per_group(w: torch.Tensor, bits: int = 4, group_size: int = 128) -> torch.Tensor:\n    \"\"\"Clean-room symmetric per-group fake quantization with STE.\"\"\"\n    orig_shape = w.shape\n    qmax = (1 << (bits - 1)) - 1  # e.g., 7 for INT4, 1 for 2-bit ternary-like\n    wg = w.reshape(-1, group_size)\n    scale = wg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax\n    w_q = ste_round(wg / scale).clamp(-qmax, qmax) * scale\n    return w_q.reshape(orig_shape)\n\ndef qat_distill_loss(\n    student_logits: torch.Tensor,\n    teacher_logits: torch.Tensor,\n    targets: torch.Tensor,\n    kl_weight: float = 1.0,\n    ce_weight: float = 0.0,\n    temp: float = 1.0,\n) -> torch.Tensor:\n    \"\"\"Gemma-3-style logit probability distillation during late-stage QAT.\"\"\"\n    loss = 0.0\n    if kl_weight > 0:\n        # Flatten [B, T, V] -> [B*T, V] so reduction=\"batchmean\" divides by B*T (matching F.cross_entropy)\n        vocab = student_logits.size(-1)\n        p_t = F.softmax(teacher_logits.detach().view(-1, vocab).float() / temp, dim=-1)\n        log_p_s = F.log_softmax(student_logits.view(-1, vocab).float() / temp, dim=-1)\n        kl = F.kl_div(log_p_s, p_t, reduction=\"batchmean\") * (temp ** 2)\n        loss = loss + kl_weight * kl\n    if ce_weight > 0:\n        loss = loss + ce_weight * F.cross_entropy(student_logits.view(-1, student_logits.size(-1)), targets.view(-1))\n    return loss\n```\n\n## 工程踩坑与代码/论文差异\n\n- **冷开启伪量化引发的相变冲击**：在高学习率或残留旧 Adam 动量的情况下，直接从 BF16 跳入低比特伪量化（`<= 3`-bit）会摧毁已预训练好的表征。应在 QAT 第 1 步*之前*温和地重新初始化/预热优化器矩估计，并根据实时权重统计信息初始化量化缩放因子。\n- **推理内核对齐**：只有当伪量化方案（分组大小 `group_size`、对称 vs 非对称、零点 `zero-point`、激活裁剪、KV-cache 精度）与目标推理内核逐比特严格一致时，QAT *才*能带来真实的推理加速。若 QAT 使用 `group_size = 128` 而推理内核使用 `32` 或按通道（per-channel）量化，大部分 QAT 收益都会白白流失。\n- **不要忽视 embedding / `lm_head` / 归一化层**：在 `<= 4` bit 下过于激进地量化输出投影层（`lm_head`）或归一化层，会造成远超 MLP/注意力投影层的 logit 漂移。\n- **ParetoQ 关于极端比特宽度的洞见**：在 3-bit 以下，朴素的均匀整数（uniform INT）量化会陷入停滞——三值/拉伸网格以及妥善调优的 `FPT` 与 `QAT` 算力比例，远比一味拉长 QAT 步数更重要。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 备注 |\n|---|---|---|\n| `fpt_qat_split` | `85%–95% FPT / 5%–15% QAT` | 超低比特（`1–2` bit）需要比 `INT4` 更大的 QAT 算力占比 |\n| `bits` / `group_size` | `4-bit`, `g=128`（或与推理内核对齐） | 若内核支持，`2-bit` 在 ParetoQ 前沿上表现极强 |\n| `distill_loss` | 软教师 KL（Gemma 3 风格） | 纯 KL 或 `KL + CE` 可显著抑制量化退化 |\n| `qat_peak_lr` | 低于主预训练峰值 LR | 通常为主预训练峰值的 `0.1×–0.3×`，搭配短暂 warmup + 衰减 |\n| `optimizer_reset` | 重置或软预热 Adam `m_t`/`v_t` | 防止 QAT 前的陈旧梯度导致初始步长过大 |\n\n## 100 步冒烟测试\n\n- 加载父检查点后、尚未执行任何梯度更新前，立即验证第 0 步的伪量化验证集 loss 是否与你的 PTQ 基线一致——这能立刻抓出分组大小/维度 reshape 相关的 bug。\n- 运行 100–200 步 QAT，确认 loss 陡降到显著低于 PTQ 基线的水平，并平滑地向 BF16 教师模型的交叉熵收敛，且不会因零缩放因子分组（zero-scale groups）出现 NaN 梯度。\n\n## 何时不要使用\n\n- 如果你的目标部署精度本身就是纯 BF16 或 FP8，且 PTQ 已经没有任何可测量的精度损失。\n- 如果你追求的是低比特 Tensor Core 带来的*预训练*加速（QAT 使用伪量化模拟，单步速度实际上比 BF16 略*慢*；若需训练期加速，请改用 `mxfp8-microscaling-pretraining` 或 `nvfp4-fp4-pretraining`）。\n- 当在 GPU 显存中维护教师模型 logits 的代价过高，且你既没有预缓存的 top-K 教师 logits，也没有高效的在线教师分片方案时（对于 `>= 4`-bit，退回到纯 CE 损失依然可行，只是恢复成本略高）。"
+}

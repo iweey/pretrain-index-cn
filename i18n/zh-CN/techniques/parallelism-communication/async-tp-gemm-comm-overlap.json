@@ -1,0 +1,31 @@
+{
+  "source_sha": "a1d7113a6f22e1cc",
+  "name": "异步张量并行与细粒度 GEMM-通信重叠（Async TP / Flux / Domino / Triton-distributed）",
+  "summary": "通过将矩阵分解为微块（micro-tile）并将远程 NVLink/对称内存传输直接融合进 GEMM 的序言/尾声（Flux、Triton-distributed），或采用按批次切分的微块流水线（Domino），打破 Megatron TP/SP 集合通信（All-Gather、Reduce-Scatter）与线性层 GEMM 之间的串行阻塞。",
+  "ai_guide": {
+    "tldr": "以前是多张显卡等数据全传完再做矩阵乘法，现在改成长出一小块数据就立刻算一小块，边传输边计算，把通信等待时间几乎完全藏起来。",
+    "pain_point": "在做张量并行（TP）时，显卡们算完一步就得停下来互相传数据（All-Gather 或 Reduce-Scatter），传完才能接着算，即使 NVLink 再快也会浪费 15%–35% 的时间干等。就像建筑队砌墙：传统做法是必须等卡车把整车砖全部卸完码好才开始砌；Async TP 则是卡车卸下一筐砖，泥瓦匠立刻拿去砌，同时工人继续卸下一筐，搬运和砌墙彻底重叠。",
+    "when_to_care": "当你在单机 8 卡 H100/B200 等高带宽 NVLink 集群上使用 TP=4 或 TP=8，尤其是开启 FP8 训练（计算变快导致通信瓶颈更突出）、发现 MFU 偏低且 Profiler 里通信占比高时，就该考虑启用 Async TP。"
+  },
+  "observations": [
+    {
+      "source_label": "FLUX（Chang et al., 字节跳动, MLSys 2025 / arXiv 2024）",
+      "metric": "TP 通信重叠与加速比（tp_comm_overlap_and_speedup）",
+      "delta": "通过 NVLink/NVSHMEM 将 GEMM 与集合通信算子分解为细粒度 Tile 级融合核函数，将绝大部分 TP All-Gather 和 Reduce-Scatter 延迟隐藏在 Tensor Core 计算之后",
+      "notes": "报告称，在 H100/A100 集群上且 TP 保持在高带宽 NVLink 域内时，相比 Megatron-LM 同步 TP 取得了显著的端到端训练和 prefill 加速。"
+    },
+    {
+      "source_label": "Domino（Wang et al., 微软研究院, 2024）",
+      "metric": "通信重叠效率（comm_overlap_efficiency）",
+      "delta": "通过通用的批次无关张量切分消除了阻塞性的 TP 通信停顿，且无需手写定制化的单体融合 CUDA GEMM 核函数",
+      "notes": "跨架构维护成本低于融合 CUTLASS 核函数，但若微块（micro-chunk）切得过小，单个 GEMM 的算术强度会略有下降。"
+    },
+    {
+      "source_label": "Triton-distributed（字节跳动 Seed, 2025）",
+      "metric": "可编程性与重叠效率（programmability_and_overlap）",
+      "delta": "直接在 Triton 中暴露 OpenSHMEM/NVSHMEM 对称内存原语，以少得多的核函数代码量达到了与手调 CUTLASS/FLUX 相当的重叠加速效果",
+      "notes": "支持在 Hopper 和 Blackwell GPU 上由编译器驱动融合远程 Tile 拉取与归约散播（scatter reduction）。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准的 Megatron 张量并行结合序列并行（`TP+SP`）是**串行**执行的：每张卡必须等待跨所有 `TP` GPU 的输入激活 `X` 完成 `All-Gather`，才能启动列并行（column-parallel）GEMM；并必须等待行并行（row-parallel）GEMM 全部算完，才能发起输出张量的 `Reduce-Scatter`。即便在 900 GB/s 的 NVLink 4.0 互联上，当 `TP=8` 或使用高吞吐 FP8 GEMM（计算耗时比互联延迟缩减得更快）时，这些串行通信气泡仍会吞噬 15%–35% 的单步训练时间。\n\n利用独立 CUDA 流（stream）实现的朴素粗粒度重叠会在 GPU SM 调度上互相争抢资源，并且每层前后仍然存在整张量级别的同步边界。**Async TP** 通过将张量切分为微块（micro-tile），在同一个核函数或微块流水线*内部*实现传输与计算的交叠，从而消除了这些同步屏障。\n\n## 核心机制与洁净室架构\n\n2024–2026 年的技术栈中，两种互补设计占据主导地位：\n\n1. **核函数融合的对称内存重叠（FLUX / Triton-distributed）：**\n   - **All-Gather + GEMM（列并行）：** 在所有 `TP` 对等节点可见的 CUDA/NVSHMEM 对称内存中分配输入缓冲区。将 GEMM 沿 `M`（token 维）切分为 `K_tiles = TP`（或更细粒度）的块。Rank `r` 立即计算自己的*本地*块，同时后台 DMA/TMA/拷贝引擎流按环形顺序将远程对等块 `(r+1) % TP, ...` 拉入环形缓冲区，并通过轻量级按块标志位（自旋等待屏障）发出到达信号，使 Tensor Core 在数据落地的瞬间即可消费该块。\n   - **GEMM + Reduce-Scatter（行并行）：** 将上述模式反转。调整分块执行顺序（swizzle），使每张卡优先计算发往对等节点 `p` 的数据块，并将部分和块直接写入对等节点 `p` 的对称暂存区（或通过融合尾声/原子归约就地归约），从而省去一次独立的全局 `Reduce-Scatter` 核函数启动。\n2. **流级通用张量切分（Domino）：** 将输入批次维度切分为 2–4 个微块，纯靠框架算子加异步 NCCL 流交错调度 `[Chunk 0 通信] -> [Chunk 0 计算 || Chunk 1 通信] -> ...`，以微小的 GEMM 效率折损换取完整的可移植性。\n\n```python\ndef async_ag_gemm_column_parallel(local_x, local_w, tp_group, symm_buf, flags):\n    \"\"\"Conceptual tile-level All-Gather + GEMM overlap (FLUX / Triton-distributed style).\"\"\"\n    rank, world = tp_group.rank(), tp_group.size()\n    m_local = local_x.size(0)\n    out = torch.empty((world * m_local, local_w.size(0)), device=local_x.device, dtype=local_x.dtype)\n\n    # Launch asynchronous peer-to-peer DMA copies in ring order (skipping local rank)\n    for step in range(1, world):\n        src = (rank + step) % world\n        copy_stream_put_async(symm_buf[src], remote_ptr=(src, local_x), signal=flags[src])\n\n    # 1. Compute local tile IMMEDIATELY with zero network wait\n    out[rank * m_local : (rank + 1) * m_local] = local_x @ local_w.T\n\n    # 2. Consume remote tiles in arrival order as copy signals flip\n    for step in range(1, world):\n        src = (rank + step) % world\n        wait_signal_on_gpu(flags[src])  # device-side spin/acquire barrier, no host sync\n        out[src * m_local : (src + 1) * m_local] = symm_buf[src] @ local_w.T\n\n    reset_signals(flags)\n    return out\n```\n\n## 工程踩坑与代码/论文差异\n\n- **SM 划分坍塌（SM Partitioning Collapse）：** 朴素的异步重叠在峰值 GEMM 期间会抢占计算 SM 来跑拷贝核函数，导致 Tensor Core 占用率下降 10%–20%。在 Hopper/Blackwell 架构上，应优先使用硬件 TMA/拷贝引擎（`cudaMemcpyAsync` / `nvlink` CE）或显式调优 `num_comm_sms`，不要浪费 16 个以上 SM 去轮询网络队列。\n- **FP8 动态缩放的复杂性：** 在 FP8 行并行 GEMM + `Reduce-Scatter` 中，部分和（partial sums）要么在最终舍入前以 **BF16/FP32** 累加和传输，要么携带同步后的分块缩放因子（block scales）——在归约前过早对部分和做量化，会在 `TP=8` 间放大舍入误差。\n- **非确定性风险：** 融合尾声的原子归约或按对等节点到达顺序进行的累加，可能会在不同训练步之间改变浮点求和顺序；应验证 loss 一致性，并在排查 Loss Spike 时关闭异步非确定性归约（参见 `batch-invariant-deterministic-kernels`）。\n- **NVSwitch / P2P 拓扑依赖：** 在仅支持 PCIe 的 GPU 或未正确配置 GPUDirect/NVSHMEM 轨（rail）的跨节点 InfiniBand 上运行对称内存 TP，会静默回退到缓慢的主机中转拷贝，或直接死锁在屏障等待处。\n- **变长序列与动态形状：** 对称内存环形缓冲区需要按最坏情况预分配容量，且要求 `M % TP == 0` 的严格形状对齐；动态未填充（unpadded）形状会破坏分块索引，除非进行 padding 或路由到 eager 回退路径。\n\n## 关键旋钮与超参数\n\n| 旋钮（Knob） | 典型范围 | 作用与调优法则 |\n|---|---|---|\n| `tp_comm_overlap_splits` | `2 – 8` | 沿 `M` 轴切分的块/微块数量。过小会残留通信气泡；过大则会降低单个分块的算术强度。 |\n| `num_comm_sms` | `0 (CE)` 或 `2 – 8` | 为环形信号同步保留最少数量的 SM；确保总 GEMM TFLOPs 维持在独立 cuBLAS 的 90% 以上。 |\n| `use_symmetric_memory` | `True`（NVLink） | 通过 `torch.distributed._symmetric_memory` 或 NVSHMEM 启用直接 P2P 读写。 |\n| `partial_reduce_dtype` | `bf16` / `fp32` | 绝对不要在未经缩放的原始 FP8 下执行 `Reduce-Scatter` 求和。 |\n| `min_tokens_for_overlap` | `1024 – 4096` | 当每个微批次的 token 数低于此阈值时，核函数启动与屏障同步开销会超过重叠带来的收益。 |\n\n## 100 步冒烟测试\n\n1. 在目标 `(B, S, d)` 形状与 `TP=8` 配置下，对单个 Transformer 块（`qkv` + `proj` + `fc1` + `fc2`）对比同步 TP 与异步 TP 的基准性能。确认**同时满足**：单步时间缩短（在 `TP=8` H100/B200 上墙钟时间提升 `>= 10%`）以及数值等价（前向与梯度在 BF16 下 `max_abs_diff < 1e-2`，FP32 下 `< 1e-4`）。\n2. 在开启 `TORCH_USE_CUDA_DSA=1` 或连续屏障压力测试下运行 50 步检查，确认跨连续微批次不存在陈旧标志位竞态条件（stale-flag race conditions）。\n3. 与 `CUDA Graphs` 联用时验证无卡死现象（对称缓冲区在每次图重放之间必须保持静态显存地址）。\n\n## 何时不要使用\n\n- **不要**在单卡或 `TP=1` / `TP=2` 训练中部署核函数融合的 Async TP，此时 FSDP2 的通信通常已经能很好地隐藏在反向计算之后。\n- 在缺乏 NVLink 对称内存支持的硬件上（例如消费级 PCIe 显卡或异构云实例），应避免定制 FLUX/NVSHMEM 核函数——改用 Domino 风格的流切分或降低 `TP` 并行度。\n- 如果正在调试隐蔽的静默数值损坏，或需要严格的按位确定性（bitwise determinism），除非使用确定性有序归约，否则不要开启此技术。"
+}

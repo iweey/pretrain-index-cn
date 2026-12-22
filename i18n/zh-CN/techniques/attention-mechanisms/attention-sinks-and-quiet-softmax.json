@@ -1,0 +1,31 @@
+{
+  "source_sha": "0c6d29f39f7a112a",
+  "name": "注意力汇聚、StreamingLLM 与静默 Softmax（Attention Sinks / softmax1 / 可学习 Sink 偏置）",
+  "summary": "标准 softmax 强制注意力权重之和必须等于 1，迫使注意力头把闲置的概率质量倾倒到序列开头的 Token（即“注意力汇聚 / attention sinks”）上。通过在分母中添加常数 1（softmax1）或每个头独立的可学习分母 sink logit（如 OpenAI gpt-oss-120b/20b 所用），可以让注意力头干净地“弃权”，避免污染 Token 范数或在流式推理中导致困惑度爆炸。",
+  "ai_guide": {
+    "tldr": "给注意力机制增加一个“什么都不看”的合法弃权按钮，防止模型被迫把多余注意力全堆到第一个词上。",
+    "pain_point": "标准 softmax 就像规定你手里有 100 元预算且必须一分不剩地花给前面出现过的词。哪怕当前词根本不需要参考任何上文，模型也得找个“冤大头”把钱花掉，于是自然把第一个词（如 <BOS>）当成垃圾桶。结果一旦做长文本滑动窗口把第一个词踢出缓存，整个模型的打分基准就会崩塌；同时这个“垃圾桶词”的激活值会被撑得极大，让模型量化和稳定训练变得困难。",
+    "when_to_care": "当你训练或部署超长上下文、流式对话（Sliding Window）、或者对模型做 FP8/INT8/FP4 低精度量化时非常关键。若直接用现成模型做流式推理，可采用 StreamingLLM 保留前几个初始 Token；若是自己从头预训练带滑动窗口的大模型且具备自定义 Kernel 能力，推荐采用可学习 per-head sink logit。"
+  },
+  "observations": [
+    {
+      "source_label": "StreamingLLM (Xiao et al., 2023)",
+      "metric": "streaming_sliding_window_perplexity",
+      "delta": "在滑动窗口旁保留最初的几个“sink”汇聚 Token，成功防止了驱逐旧 KV Cache 条目时出现的困惑度爆炸",
+      "notes": "表明未经修改的预训练 LLM 无论语义内容如何，都会自发地将不成比例的注意力质量分配给第 0 号 Token。"
+    },
+    {
+      "source_label": "Attention Is Off By One (Evan Miller, 2023)",
+      "metric": "idle_attention_mass_and_outliers",
+      "delta": "用 softmax1（在分母中加 1）替代标准 softmax，提供了一个显式的零值弃权槽位，并显著减少了极端的激活离群值（outliers）",
+      "notes": ""
+    },
+    {
+      "source_label": "gpt-oss-120b & gpt-oss-20b Model Card (OpenAI, 2025)",
+      "metric": "frontier_production_adoption",
+      "delta": "在 1:1 交替的稠密注意力层与局部带状滑动窗口（W = 128）GQA 层中，直接在 softmax 分母部署了可学习的 per-head 注意力 sink logits",
+      "notes": "证明在训练带有滑动窗口的前沿 MoE 模型时，可学习 sink logits 比固定常数 1 更受青睐。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准缩放点积注意力在因果键 `j <= i` 上计算 `softmax(q_i^T K_j / sqrt(d))`，这强制每个注意力头的权重之和严格等于 `1.0`——即便当前 Token 根本没有需要检索的相关上下文。由于注意力头在标准 softmax 下无法输出全零的注意力分布，预训练 Transformer 会自发地将序列中最早的 Token（通常是 `<BOS>` 或开头的标点符号）改造成存放闲置概率质量的“垃圾桶”（即“注意力汇聚”，attention sinks）。\n\n这会导致两个具体的故障：\n1. **流式 / 滑动窗口崩塌：** 在长上下文推理或滑动窗口注意力（sliding-window attention）中，将最初的 sink Token 移出缓存会拿掉分母锚点，引发剧烈的熵偏移与灾难性的困惑度爆炸。\n2. **巨型激活值与量化阵痛：** 将巨大的汇聚概率锚定到第 0 号 Token 上，会催生隐藏状态中极大的离群通道（参见 `massive-activations-outlier-kurtosis`），使 FP8/INT8/FP4 低精度量化和训练稳定性变得更加棘手。\n\n## 核心机制与净室架构\n\n有三种密切相关的方法可以缓解汇聚压力：\n1. **StreamingLLM Sink 保留（推理/训练启发式方案）：** 在滑动窗口 `W` 之外永久固定缓存中最初的 `s_init` 个 KV 槽位（通常为 1–4 个 Token）——无需重新训练。\n2. **静默 Softmax（Quiet Softmax，`softmax1`）：** 在 softmax 分母中追加一个固定常数 `1 = exp(0)`，使每个头可以将任意比例的概率质量路由到一个隐式的零值向量：\n   `w_j = exp(z_j) / (1 + sum_k exp(z_k))`。\n3. **可学习 Per-Head Sink Logit（前沿形态，如 `gpt-oss`）：** 为每个注意力头引入一个可学习标量 `s_h`，作为与零值向量配对的虚拟键 logit：\n   `w_j = exp(z_j) / (exp(s_h) + sum_k exp(z_k))`。\n   等价地，在在线 FlashAttention 的 log-sum-exp 形式中，只需将运行最大值初始化为 `m = s_h`、运行归一化因子初始化为 `l = 1.0`（同时输出累加器为 `o = 0`）。\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass QuietSinkAttention(nn.Module):\n    \"\"\"Reference attention with either fixed softmax1 (s_h=0) or learned per-head sink logit.\"\"\"\n    def __init__(self, num_heads: int, learned_sink: bool = True, init_sink: float = 0.0):\n        super().__init__()\n        self.learned_sink = learned_sink\n        if learned_sink:\n            # FP32 scalar per head; one parameter per head adds negligible memory\n            self.sink_logits = nn.Parameter(torch.full((num_heads,), init_sink, dtype=torch.float32))\n        else:\n            self.register_buffer(\"sink_logits\", torch.zeros(num_heads, dtype=torch.float32))\n\n    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_causal: bool = True):\n        # q, k, v: [B, H, T, D]\n        scale = q.shape[-1] ** -0.5\n        logits = torch.matmul(q, k.transpose(-2, -1)).float() * scale  # [B, H, T, T]\n        if is_causal:\n            t = q.shape[-2]\n            causal = torch.ones((t, t), dtype=torch.bool, device=q.device).triu(diagonal=1)\n            logits = logits.masked_fill(causal, float(\"-inf\"))\n\n        # Append virtual sink column [B, H, T, 1] with zero value contribution\n        sink = self.sink_logits.view(1, -1, 1, 1).expand(q.shape[0], -1, q.shape[2], 1)\n        logits_with_sink = torch.cat([logits, sink], dim=-1)\n        probs = F.softmax(logits_with_sink, dim=-1)[..., :-1]  # Drop sink mass (maps to v=0)\n        return torch.matmul(probs.to(v.dtype), v)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **Kernel 兼容性与隐形吞吐悬崖：** 标准 cuDNN/FlashAttention-2 内核并未暴露 sink-logit 参数。如果天真地物化整个 `[B, H, T, T]` 张量来拼接 sink logit，会彻底摧毁 FlashAttention 的 `O(T)` HBM 显存节省优势。在生产环境中，必须通过融合 Triton Kernel（在在线 softmax 中初始化 `m_i = sink_h, l_i = 1.0`），或者借助 FlashAttention/FlexAttention/推理引擎（vLLM/SGLang）原生支持的 `sink` 参数来实现。\n- **训练/推理分母失配：** 如果训练时使用了可学习 sink logits，务必核实推理引擎确实以 FP32 读取并应用了 `sink_logits`。丢弃该参数或将其强行置零会悄无声息地改变每个注意力头的输出幅值，彻底破坏长上下文精度。\n- **权重衰减隐患：** 绝对不要对 `sink_logits` 施加权重衰减（weight decay）；将 sink 偏置向 `0.0` 衰减会武断地把弃权阈值锁定在 `exp(0) = 1`。\n- **BF16/FP32 累加精度：** 必须严格在 FP32 下计算 `max(m_i, sink_h)` 与 `exp(sink_h - m_i)`。当某个头学到强负值 sink logit（始终关注）或强正值 sink logit（几乎总是弃权）时，BF16 减法会导致梯度直接下溢归零。\n- **与 `gated-attention` 的交互：** 两种机制都允许注意力头抑制输出。Per-head sink logits 成本低得多（每个头仅 1 个标量），且对分母稳定性更干净；而输出侧 sigmoid 门控则提供了依赖输入的 `O(D)` 表达能力。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型值 | 取值范围 | 说明 |\n| --- | --- | --- | --- |\n| Sink 模式 | 可学习 per-head logit | 固定 `0`（`softmax1`）vs 可学习 `s_h` | 固定 `softmax1` 零参数；可学习 `s_h` 允许不同层/头特化 |\n| `init_sink` | `0.0` | `-2.0` 到 `+2.0` | `0.0` 在第 0 步等价于 `softmax1`；过正会抑制早期梯度 |\n| `sink_logits` 权重衰减 | `0.0` | 始终为 `0.0` | 与 RMSNorm 增益及偏置一同豁免权重衰减 |\n| StreamingLLM `s_init` | `4` 个 Token | `1` 到 `16` | 适用于未带 sink logits 的现成预训练检查点 |\n| Sink 精度 | `fp32` | `fp32` | 参数存储与在线 softmax LSE 累加均需保持 FP32 |\n\n## 100 步冒烟测试\n\n1. **参考实现精确对齐：** 在随机 `(q, k, v, sink_logits)`（包含极端值 `sink_h = -20, 0, +20`）上，将你的融合 Triton/CUDA Kernel 与上述 FP32 `torch.cat` 参考实现进行比对；前向输出与 `d_sink` 梯度必须在 `< 1e-3`（BF16）/ `< 1e-5`（FP32）误差内一致。\n2. **概率质量检查：** 在第 100 步记录每层/每头的 `sink_mass = 1 - probs.sum(dim=-1)`。健康的注意力头会呈现多样化的弃权率（部分接近 `0`，句法/闲置头在 `0.1-0.8`），而不是全部饱和在 `0.0` 或 `1.0`。\n3. **Token-0 注意力占比：** 验证在相同 100 步内，第 0 号 Token 的注意力占比相较于原生 softmax 基线大幅下降。\n\n## 何时不要使用\n\n- 使用开箱即用、未经修改的 FlashAttention 库的短上下文训练任务，此时引入自定义 Kernel 会带来不可接受的工程爆炸半径——保留显式 `<BOS>` Token 或采用 `gated-attention` 更为简单。\n- 已经用标准 softmax 完成预训练、且仅需要流式推理的检查点：应直接使用 StreamingLLM 的 sink-token 缓存策略，切勿在未做继续预训练的情况下盲目在推理期注入 `softmax1`。"
+}

@@ -1,0 +1,19 @@
+{
+  "source_sha": "0531ebca74cdfed4",
+  "name": "ANVIL 双轨正交化优化器（快慢双动量 + 慢轨门控谨慎权重衰减）",
+  "summary": "在 modded-nanogpt 中发现的 2026 前沿速通优化器，作为 Muon/NorMuon 的继任者：将动量拆分为耦合的快、慢双轨，应用重新推导的正交化映射，并严格基于慢轨对谨慎权重衰减（Cautious Weight Decay）进行门控，助力 8xH100 上 GPT-2 达到 3.28 Loss 的训练时间压进 40 秒以内。",
+  "ai_guide": {
+    "tldr": "Muon 家族的“双轨升级版”：同时维护一快一慢两股动量流来融合更新，并只让稳重的“慢动量”来决定要不要对权重做衰减，避免被单步噪声带偏。",
+    "pain_point": "传统 Muon 只有一个动量速度，调快了容易抖、调慢了转弯慢；而普通谨慎权重衰减（CWD）是看当前这一步的瞬时方向来决定要不要收缩权重，单步小批次噪声很容易让开关频繁乱跳。这就像调温空调如果只看每秒钟的风口瞬时温度，压缩机会疯狂反复启停；ANVIL 把快慢两条轨道分开，让快轨响应局部变化，让平稳的慢轨专门负责权重衰减的“开关”，从而又快又稳。",
+    "when_to_care": "目前在 124M GPT-2 极限速通（8xH100 <40 秒）上表现惊艳，非常适合关注前沿优化器演进、做代理规模到大规模迁移实验的研究者；但在 7B–100B+ 万亿 Token 级别尚未公开验证，生产级超大集群采用前需要先做充分的缩放实验。"
+  },
+  "observations": [
+    {
+      "source_label": "modded-nanogpt 2026 速通纪录（8xH100 上 <40 秒）",
+      "metric": "wall_clock_to_3.28_val_loss",
+      "delta": "在受控的 8xH100 速通纪录中超越 NorMuon + Polar Express，助力达到 3.28 FineWeb 验证 Loss 的总耗时压至 40 秒以内、消耗 Token 低于 330M",
+      "notes": "尚未在 7B–100B+ 多万亿 Token 规模下公开消融（untested-at-scale）；是极具价值的“小规模代理向大规模迁移”测试候选方案！"
+    }
+  ],
+  "body": "## 机制\n\n`muon-optimizer` 和 `polar-express-and-normuon` 仅使用单一动量衰减系数 `beta`，迫使优化器在“快速响应局部曲率”和“平滑平均长程方向”之间做单一时间尺度的妥协。**ANVIL**（诞生于 2026 年 `modded-nanogpt` 社区速通竞赛）引入了三项紧密耦合的升级：\n1. **双轨动量（快 + 慢）：** 同时追踪一条快速响应的梯度轨（`beta_fast`，捕捉迅速的局部变化）和一条缓慢平滑的轨（`beta_slow`，捕捉持久的低频下降方向），再将两者混合生成矩阵更新。\n2. **重新推导的正交化映射：** 针对双轨更新特有的奇异值分布，专门精调了低精度 BF16 极分解多项式系数（`Polar Express` 谱系）。\n3. **慢轨门控谨慎权重衰减（Slow-Rail-Gated Cautious Weight Decay）：** 不再依据带噪的瞬时更新步（`u_t * w >= 0`）来门控 `cautious-weight-decay`，而是基于**慢动量轨**（`m_slow * w >= 0`）来控制权重收缩，从而防止瞬时小批次符号翻转错误地频繁开关权重衰减！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef twin_rail_cautious_wd_sketch(param, g, m_fast, m_slow, orth_fn, lr, wd, b_fast=0.85, b_slow=0.97, mix=0.5):\n    m_fast.mul_(b_fast).add_(g, alpha=1.0 - b_fast)\n    m_slow.mul_(b_slow).add_(g, alpha=1.0 - b_slow)\n    blended = mix * m_fast + (1.0 - mix) * m_slow\n    u = orth_fn(blended)\n    # Gate cautious weight decay on the low-noise SLOW rail rather than instantaneous step!\n    mask = (m_slow * param >= 0).to(param.dtype)\n    param.add_(param * mask, alpha=-lr * wd)\n    param.add_(u, alpha=-lr)\n```\n\n## 超参数旋钮与安全默认值\n\n- 严格将 ANVIL 仅用于**二维隐藏层权重矩阵**（与 Muon 相同）；词嵌入、`lm_head` 和一维参数继续保留 `adamw-decoupled`（或稀疏按行 Adam）。\n- 在 `>= 1B` 规模进行测试时，请搭配 Moonlight 的长宽比 RMS 缩放（`0.2 * sqrt(max(rows, cols))`）以及 `qk-norm` / `qk-clip-muonclip`。\n\n## 100 步冒烟测试\n\n- 在 `124M–300M` 代理模型上对比“双轨慢门控 CWD”与“单轨 CWD”：监控慢轨掩码的符号翻转频率（相邻步之间应比瞬时 CWD 平滑得多），并确认 BF16 正交化全程零 NaN。\n\n## 权衡、失效模式与规模表现\n\n- **显存权衡：** 维护两条动量轨（`m_fast`、`m_slow`）需要 `2×` 于 Muon 的动量状态（在二维矩阵上与 AdamW 的双状态显存占用持平，但仍无需二阶矩方差计算）。\n- **规模验证状态（`untested-at-scale`）：** 已在竞争白热化的 `124M / 330M-token` 速通中得到验证，但尚未在 `10B–100B+ / 10T` 规模公开验证——是自主研究智能体开展迁移实验的理想开放课题！"
+}

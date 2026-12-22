@@ -1,0 +1,25 @@
+{
+  "source_sha": "40009ee6f8d2dff6",
+  "name": "长程多模态调控基因组学预训练（AlphaGenome 与 AlphaGenome 2）（Long-Range Multi-Modal Regulatory Genomics Pre-training）",
+  "summary": "从长达 1 Mb 的 DNA 序列输入出发，以最高单碱基对分辨率同时预测数千条功能基因组学轨道（基因表达、染色质可及性、组蛋白修饰、转录因子结合、接触图谱与剪接），在 26 项变异效应评测中有 25 项持平或超越专有基线（AlphaGenome, Nature 2026），并在 AlphaGenome 2 中进一步扩展至单细胞类型级别的变异效应预测。",
+  "ai_guide": {
+    "tldr": "给模型看长达 100 万个碱基的 DNA 序列，让它一次前向传播就以“单个字母（1 bp）”的精度，同时预测基因表达、剪接、染色质折叠等上千项细胞调控信号，精准判断基因突变会不会致病。",
+    "pain_point": "以前的基因组“序列到功能”模型一直有个鱼与熊掌不可兼得的痛点：要么视野太窄，看不到远在几十万个碱基之外的“远端增强子”；要么像素太糊，把单个碱基突变导致的剪接错误给平均糊掉了。AlphaGenome 就像给生物学家装了一台“既能鸟瞰整座城市（1 Mb 视野）、又能放大看清每一块砖头裂纹（1 bp 分辨率）”的超级卫星相机，一次扫描就能看懂非编码区突变如何在所有分子环节引发连锁反应。",
+    "when_to_care": "当你研究人类或小鼠非编码区基因突变致病机制、调控元件设计或跨细胞类型功能基因组预测时极具价值；但若目标是非模式生物（缺乏大量实验测序轨道标注）或全生命域从头序列生成，则更适合使用无监督 DNA 语言模型（如 Evo 2）。"
+  },
+  "observations": [
+    {
+      "source_label": "AlphaGenome（Nature 649，2026 年 1 月）",
+      "metric": "variant_effect_prediction_benchmarks",
+      "delta": "输入 1 Mb DNA 序列，以最高单碱基对分辨率预测涵盖基因表达、染色质可及性、组蛋白修饰、转录因子结合、染色质接触图谱与剪接在内的数千条功能基因组轨道；在 26 项变异效应评测中有 25 项追平或超越最强外部模型",
+      "notes": "在人类与小鼠基因组上训练；精准重现了 TAL1 致癌基因附近临床相关变异的作用机制。"
+    },
+    {
+      "source_label": "AlphaGenome 2 发布公告（Google DeepMind，2026）",
+      "metric": "cell_type_specific_variant_effect_prediction",
+      "delta": "将组织级别的调控变异效应预测扩展至数百种特定人类细胞类型，架起了单细胞生物学与人类遗传学之间的桥梁",
+      "notes": "后续官方博客公告；文中未披露具体的训练算力与架构细节。"
+    }
+  ],
+  "body": "## 机制\n\n纯粹的自监督 DNA 语言模型（`genomics-long-context-dna-pretraining`，例如 Evo 2）是在跨物种进化多样性上学习通用的序列似然。而**多模态序列到功能调控预训练（`AlphaGenome`）**则以 **1 Mb（`1,000,000 bp`）原始 DNA 序列**为输入，在**数千条实验测得的功能基因组学轨道**上直接对统一模型进行监督训练，输出最高可达**单碱基对（`1 bp`）分辨率**：\n\n- **多模态输出头：** 同时预测基因表达量、转录起始位点、染色质可及性、组蛋白修饰、转录因子结合、三维染色质接触图谱、剪接位点使用率以及剪接连接坐标与强度。\n- **打破长度与分辨率的权衡：** 同时捕捉跨越 `1 Mb` 的远端调控元件与精确到 `1 bp` 的剪接/基序（motif）扰动，使得单次前向传播即可跨所有分子机制一致地对非编码变异效应进行打分。\n- **细胞类型维度扩展（`AlphaGenome 2`）：** 将预测粒度从粗放的组织级别推进至数百种特定人类细胞类型，打通了人类细胞图谱（Human Cell Atlas）式的单细胞生物学与人类疾病遗传学。\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef multi_resolution_variant_effect(\n    wt_tracks: dict[str, torch.Tensor],\n    mut_tracks: dict[str, torch.Tensor],\n) -> dict[str, torch.Tensor]:\n    \"\"\"Compute per-modality regulatory variant effect delta (mean log-fold change across tracks).\"\"\"\n    scores = {}\n    for mod in wt_tracks:\n        wt = wt_tracks[mod].float().clamp_min(1e-6)\n        mut = mut_tracks[mod].float().clamp_min(1e-6)\n        scores[mod] = (torch.log(mut) - torch.log(wt)).abs().mean(dim=-1)\n    return scores\n```\n\n## 超参数旋钮与安全默认值\n\n- **多分辨率联合监督：** 在训练中同时保持细粒度 `1-bp` 信号轨道（转录起始、剪接、转录因子足迹）与较粗粒度/二维输出（接触图谱）处于激活状态，使梯度能够在不同基因组尺度间共享表征。\n- **物种划分与同源性防泄漏：** 当在人类和小鼠基因组上联合训练时，必须严格在留出的独立基因组区域/基因座上进行评测，防止序列同源性泄漏虚高变异效应指标。\n- **对数尺度差值稳定性：** 在计算对数倍数（log-fold）变异打分之前，务必将预测轨道速率截断在极小正数 epsilon 以上，避免稀疏基因组轨道中出现 `log(0)` 无穷大。\n\n## 100 步冒烟测试\n\n- 验证**野生型恒等不变性**：将 `(wt_tracks, wt_tracks)` 传入 `multi_resolution_variant_effect`，每个模态都必须精确返回 `0.0`。\n- 在 `1-Mb` 窗口内抽查一个已知的剪接位点或启动子基序扰动，确认变异效应能量集中在被扰动的基因座及相关下游基因周围，而不是在整个序列上均匀饱和。\n\n## 权衡、失效模式与规模表现\n\n- **实验测序覆盖度限制：** 不同于可在 `>100k` 个物种上训练的无监督 DNA 语言模型，有监督的序列到功能预训练受限于拥有丰富功能基因组学实验数据的物种、组织和细胞类型（例如人类与小鼠）。\n- **信息披露边界：** `AlphaGenome 2` 的闭源模型精确训练超参数未在其发布博客中详细披露；引用内部架构数值前请以原始论文为准。\n"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "f1bff1522c851b1f",
+  "name": "上下文先验拟合表格基础模型（TabPFN v2 / TabPFN-2.5）",
+  "summary": "用离线纯合成结构因果模型（SCM）先验生成的数百万个数据集预训练的 Transformer，替代针对每个数据集单独训练和调参的 GBDT，在单次前向传播中近似贝叶斯后验预测推理（TabPFN Nature 2025，并在 TabPFN-2.5 中将表格容量扩展约 20 倍至 50K–100K 行与 2K 列特征）。",
+  "ai_guide": {
+    "tldr": "不用在真实表格上从头训练 XGBoost，而是把整个“训练表+测试行”一次性塞进预训练好的大模型，一次前向推理直接吐出精准预测。",
+    "pain_point": "每张业务或科研表格的列名、量纲、缺失值全都不一样，过去每来一张新表，算法工程师都得重新训练 XGBoost/LightGBM 并花几小时做网格搜参。TabPFN 就像培养了一位刷过几百万道模拟数学题的超级解题大师——遇到现实中的新表格时，它根本不需要重新“回炉重造”（跑训练循环），只需扫一眼这张表的示例行（上下文），瞬间就能按贝叶斯推理给出新样本的答案。",
+    "when_to_care": "当你手头有中小规模结构化表格数据（数百到数十万行，如医疗、科研、风控、实验数据），希望在几秒钟内免调参达到甚至超越重度调优的 GBDT/AutoML 效果时，TabPFN v2 / 2.5 / 3 是极佳的首选基线。"
+  },
+  "observations": [
+    {
+      "source_label": "TabPFN v2（Hollmann 等，Prior Labs / 弗莱堡大学，Nature 2025）",
+      "metric": "small_tabular_auc_and_rmse_vs_tuned_gbdt",
+      "delta": "在中小规模真实世界表格基准（最高约 10K 行、500 列特征）上，仅凭单次上下文前向传播就在几秒内超越了经过重度调优的 XGBoost、LightGBM、CatBoost 和 AutoML 基线",
+      "notes": "证明仅靠纯合成结构因果模型先验的预训练，就能出人意料地泛化到高度异构的真实科研、医疗和商业表格中。"
+    },
+    {
+      "source_label": "TabPFN-2.5（Prior Labs，2025）",
+      "metric": "scaled_tabular_context_and_accuracy",
+      "delta": "将上下文先验拟合表格预测扩展至约 20 倍更大的表格规模（50K–100K 行与 2,000 列特征），且不牺牲零调参单次前向推理的精度",
+      "notes": "通过架构扩展以及蒸馏/高效部署方案，突破了初代模型的表格尺寸上限。"
+    },
+    {
+      "source_label": "TabPFN-3 技术报告（Grinsztajn 等，Prior Labs，2026）",
+      "metric": "tabarena_elo_and_speedup",
+      "delta": "通过压缩 KV 缓存与行分块技术，在单张 H100 上将推理规模扩展至 1M 训练行与 200 列特征（比 TabPFN-2.5 快高达 20 倍，SHAP 解释快高达 120 倍）；测试时计算扩展（TabPFN-3-Plus Thinking）在 TabArena 上领先所有非 TabPFN 模型超过 200 Elo（在最大子集上高出 +420 Elo），并以 10 倍速度击败 AutoGluon 1.5 extreme",
+      "notes": "同时在 RelBenchV1（关系型数据）、TabSTAR（表格-文本）刷新 SOTA，并凭借 TabPFN-TS-3 在 fev-bench 位列第二。"
+    }
+  ],
+  "body": "## 问题与动机\n\n与共享统一词表或像素网格的文本、图像不同，每一份表格数据集都拥有完全任意的列名、混合的数值/类别/缺失值类型以及偏斜的数值量纲。因此，梯度提升决策树（XGBoost、CatBoost、LightGBM）统治了表格机器学习数十年，但面对每一个新任务都必须进行**逐数据集重新训练和昂贵的超参数搜索**。\n\n**先验拟合网络（Prior-Fitted Networks，`TabPFN v2`、`TabPFN-2.5`）**开创了一种截然不同的预训练范式：\n- **预训练阶段零真实数据集！** 相反，定义一个丰富的**结构因果模型（Structural Causal Models, SCMs）生成先验**（随机有向无环图 DAG、非线性边函数、缺失机制、类别不平衡、重尾噪声）。\n- 采样**数百万个合成的 `(X_train, y_train, X_test, y_test)` 任务片段**。\n- 预训练一个**置换不变的二维 Transformer**，通过标准交叉熵或回归柱状分布损失来预测 `P(y_test | X_test, X_train, y_train)`——从而在单次前向传播中学会**摊销贝叶斯后验预测分布（amortized Bayesian Posterior Predictive Distribution, PPD）推理**！\n\n## 机制与洁净室架构\n\n1. **合成 SCM 先验引擎（离线预训练）：** 采样一个随机因果 DAG，赋予节点随机激活函数（ReLU、正弦、决策树、多项式、类别离散化），采样相关输入噪声与缺失掩码，任选部分特征节点作为 `X`、目标节点作为 `y`，并随机划分为上下文 `(X_train, y_train)` 与查询 `(X_test, y_test)`。\n2. **对称二维单元格注意力架构（TabPFN v2+）：**\n   - 将整张表格表示为一个二维张量 **`H ∈ R^{N_rows × N_cols × D}`**（将 `y_train` 作为额外目标列拼接，而 `y_test` 处加以掩码！）。\n   - 沿行与列方向均**不使用位置编码（Zero positional encodings）**——从数学上保证严格的**样本顺序与特征顺序置换不变性**！\n   - 每个模块内交替执行两种分解注意力：\n     1. **特征维注意力（跨 `N_cols`）：** 让每一行理解其内部各特征之间的交互关系。\n     2. **样本维注意力（跨 `N_rows`）：** *关键掩码规则：* **训练行只关注训练行**，**测试行也只关注训练行**（绝不允许测试行之间相互关注而导致直推式泄漏，且计算复杂度控制在 `O(N_train^2 + N_test * N_train)`！）。\n3. **后验预测目标：** 在 `X_test` 的预测上使用交叉熵（分类）或离散分段常数的**黎曼柱状分布（Riemann bar distribution）** logits（回归，原生刻画偏态/多峰不确定性！）进行训练。\n4. **推理（零训练循环！）：** 将一张全新的真实世界表格直接输入冻结的网络（通常还会结合随机列置换、特征缩放与幂变换/分位数变换做集成），立即读取校准良好的预测结果！\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass TabPFNBlock(nn.Module):\n    \"\"\"Minimal TabPFN v2-style alternating 2D cell attention block (zero positional encoding!).\"\"\"\n    def __init__(self, d_model: int, n_heads: int):\n        super().__init__()\n        self.feat_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)\n        self.row_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)\n        self.norm1 = nn.LayerNorm(d_model)\n        self.norm2 = nn.LayerNorm(d_model)\n        self.norm3 = nn.LayerNorm(d_model)\n        self.mlp = nn.Sequential(nn.Linear(d_model, d_model * 4), nn.GELU(), nn.Linear(d_model * 4, d_model))\n\n    def forward(self, h: torch.Tensor, n_train: int) -> torch.Tensor:\n        # h: [N_rows, N_cols, D] (first `n_train` rows are labeled context; remaining are queries)\n        N, C, D = h.shape\n        # 1. Cross-feature attention within each row\n        hf = self.norm1(h)\n        h = h + self.feat_attn(hf, hf, hf, need_weights=False)[0]\n\n        # 2. Cross-sample attention within each column (train & test attend ONLY to train rows!)\n        hr = self.norm2(h).transpose(0, 1)                              # [C, N_rows, D]\n        kv_train = hr[:, :n_train, :]                                   # strictly labeled context!\n        h_row = self.row_attn(hr, kv_train, kv_train, need_weights=False)[0].transpose(0, 1)\n        h = h + h_row\n\n        # 3. Pointwise MLP\n        return h + self.mlp(self.norm3(h))\n```\n\n## 工程踩坑与论文/代码差异\n\n- **严防测试行间注意力泄漏：** 允许测试行互相 attend 会破坏独立同分布（i.i.d.）的单行推理性质（导致预测结果随测试 batch 大小而变化！），并让合成训练器在查询批次统计量上“作弊”。务必在样本维注意力中将 `K, V` 严格限定在 **`[:n_train]`**！\n- **行/列规模上限（`O(N_train^2)`）：** 即便经历了 `TabPFN-2.5`（50K–100K 行、2K 特征）和 `TabPFN-3`（通过压缩 KV 缓存与行分块在单张 H100 上达到 **1M 行 × 200 特征**），超宽表或数百万行的流式生产表仍然需要配合子采样/Bagging，或将预测结果蒸馏到高速决策树/MLP 中。\n- **时间漂移与自由文本 ID 引发的先验失配：** TabPFN 的合成 SCM 先验假设 `(train, test)` 行来自近似可交换的表格特征分布。带有剧烈非平稳漂移的原始时间戳、长自然语言文本列或数百万高基数 ID 仍需先做预处理（滚动滞后特征、目标编码/文本嵌入）或与 GBDT 融合。\n- **禁用位置编码 + 随机特征置换集成：** 添加标准 1D 正弦位置编码会直接破坏置换不变性！推理时，在多组随机列置换和抗离群值变换（`power` / `quantile`）上取平均，能稳定且显著地提升精度与概率校准度。\n\n## 关键超参数\n\n| 超参数 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `pos_encoding` | **无（None）** | 保持严格的行置换与列置换不变性。 |\n| `sample_attn_kv` | 严格 `[:n_train]` | 防止测试行间泄漏，并支持面向线上服务的 KV 缓存复用！ |\n| `regression_head` | 黎曼柱状分布（Riemann bar distribution） | 原生学习任意偏斜/多峰预测不确定性。 |\n| `inference_ensembling` | 多置换 + 特征变换集成 | 在小型/含噪真实表格上带来巨大的免费精度增益。 |\n| `scale_ceiling` | `≤10K`（v2）/ `50K–100K`（v2.5）/ `1M x 200`（v3） | 超出上限时采用子采样/集成或蒸馏为快速 GBDT。 |\n\n## 100 步冒烟测试\n\n1. **严格置换不变性检查：** 同时打乱 `[:n_train]` 的行顺序与所有特征列的顺序；验证查询预测 `P(y_test)` 保持完全一致（`float32` 下 `max_abs_diff < 1e-5`）！\n2. **测试行独立性检查：** 分别在 `[train; x_test_1]` 与 `[train; x_test_1; x_test_2]` 上运行推理，断言 `x_test_1` 的预测结果**逐比特完全一致**（证明零测试行间泄漏）。\n3. **合成线性/XOR 先验健全性测试：** 在简单的线性/XOR SCM 任务片段上预训练 100 步内，查询交叉熵必须显著下降至远低于均匀分布基线 `ln(num_classes)`。\n\n## 何时不要使用\n\n- **超大规模百万行、超低延迟（<1 ms CPU）的实时在线打分流水线：** GBDT 或轻量级蒸馏 MLP 在原始服务延迟和海量行扩展性上依然具备压倒性优势。\n- **当丰富的序列时间自相关性是核心信号时：** 除非精心构造了滞后特征，否则应优先使用专用的时间序列预测基础模型（`time-series-foundation-pretraining`）。"
+}

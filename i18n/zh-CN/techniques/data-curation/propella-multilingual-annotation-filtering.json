@@ -1,0 +1,19 @@
+{
+  "source_sha": "a9f9e095ebd028e7",
+  "name": "多属性结构化文档标注（propella-1）",
+  "summary": "用小型多语种 LLM（0.6B–4B）取代脆弱的单标量质量分类器，对文档输出受 Schema 约束的 JSON 标注，覆盖 57 种语言、6 大类别下的 18 项属性，从而在数十亿文档规模下实现可解释的多维语料过滤与组合式成分审计。",
+  "ai_guide": {
+    "tldr": "别再只给每篇网页打一个糊涂总分了：用专门蒸馏出的 0.6B–4B 多语种小模型，一次性给每篇文章贴上 18 项结构化 JSON“体检标签”（语种、推理深度、受众、安全性等），以后换配方只需像查数据库一样自由组合筛选。",
+    "pain_point": "传统 FineWeb-Edu 分类器就像只给每本书盖一个“1到5分”的印章，把文风、推理深度、专业度、是否安全全揉成了一个黑盒数字——每次你想改配比（比如想要高推理深度的德语技术帖，同时踢掉不安全内容），都得重新训分类器、全网重跑一遍。propella-1 相当于花一次功夫给几十亿篇文章办好详尽的“多维身份证”，后面无论训 1B 还是 70B、怎么调退火配方，写几行过滤条件就能秒切数据集。",
+    "when_to_care": "当你维护一个需要长期服务多次训练、多语种（特别是 50+ 非英语语种）以及多种配比实验的共享预训练数据湖时，一次性产出结构化多属性标注的摊销收益极高。"
+  },
+  "observations": [
+    {
+      "source_label": "propella-1：大规模多属性文档标注（Idahl 等，2026）",
+      "metric": "reference_llm_agreement_and_corpus_audit",
+      "delta": "其 4B 标注器在 57 种语言的 18 项 Schema 约束属性上，与前沿商用参考 LLM 的一致性高于体量大得多的通用模型，并公开发布了超过 30 亿篇文档的标注结果",
+      "notes": "揭示了主流开源预训练语料在质量、推理深度和内容组成上的巨大差异——这些差异在单标量分数中会被彻底掩盖。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n单标量质量过滤（`model-based-quality-filtering`）把截然不同的文档属性——技术严谨性、受众层级、安全合规性、地域范围与推理深度——全部揉进了一个不透明的单一分数里。**多属性文档标注（Multi-Property Document Annotation，`propella-1`）**将前沿参考 LLM 标注器的能力蒸馏进小巧高速的 **0.6B、1.7B 和 4B 多语种 LLM** 中，输出受 Schema 约束的 JSON 记录，覆盖 **57 种语言**、**6 大类别**下的 **18 项属性**（`core content` 核心内容、`classification` 分类、`quality & value` 质量与价值、`audience & purpose` 受众与目的、`safety & compliance` 安全与合规，以及 `geographic relevance` 地域相关性）。\n\n由于标注结果只需计算一次并随每篇去重后的文档一同存储（例如覆盖 `FineWeb-2`、`FinePDFs`、`HPLT 3.0` 和 `Nemotron-CC`），数据配比流水线便可以通过声明式结构化谓词自由切片、审计并重新平衡训练配方，而不必为每一次新实验重跑原始文本打分。\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\ndef filter_by_propella_schema(\n    docs: list[dict],\n    min_quality: int = 3,\n    allowed_langs: tuple[str, ...] = (\"en\", \"de\", \"ja\"),\n    block_unsafe: bool = True,\n) -> list[dict]:\n    kept = []\n    for d in docs:\n        ann = d[\"annotation\"]\n        if ann[\"language\"] not in allowed_langs:\n            continue\n        if block_unsafe and ann.get(\"safety_flag\", False):\n            continue\n        if ann[\"quality_score\"] >= min_quality and ann[\"reasoning_depth\"] >= 1:\n            kept.append(d)\n    return kept\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **标注器尺寸（`0.6B` / `1.7B` / `4B`）：** 在以吞吐为主的大规模语料初筛中使用 `0.6B`–`1.7B`；将 `4B` 留给高价值分片、多语种长尾语种或最看重与参考 LLM 一致性的退火冷却池。\n- **Schema 约束解码（Schema-constrained decoding）：** 在标注推理时强制开启语法/JSON 约束解码，确保绝不会出现非法字段名或缺失字段静默破坏下游过滤器。\n- **务必在去重之后运行：** 始终放在 `minhash-and-exact-deduplication` 之后执行，避免把 LLM 标注 FLOPs 浪费在重复样板页面上。\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 跨越目标高资源与低资源语种分层抽样 100 篇文档进行标注；在扩展到数百万文档之前，验证 100% JSON Schema 合法性、零截断输出以及符合预期的属性分布。\n- 核查过滤谓词是否妥善保留了代码、数学和对话切片，而不是无意间丢弃了非百科体裁文本。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- **单文档标注成本高于 fastText/编码器评分器：** 小型自回归 LLM 的速度显著慢于 CPU `fastText` 或 100M 编码器分类器；应把这次一次性标注成本摊销到多个模型尺寸、多轮消融实验和退火调度中。\n- **标注 Schema 漂移：** 将阈值硬编码在某一版标注器上后，升级 Schema 或更换模型尺寸会导致领域比例发生偏移；替换现有数据配比前务必对比各项属性的分布直方图。\n"
+}

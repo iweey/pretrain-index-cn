@@ -1,0 +1,25 @@
+{
+  "source_sha": "e8a360b65b329a4d",
+  "name": "面向视觉的判别式自蒸馏（DINOv2 与 DINOv3 Gram 锚定）",
+  "summary": "结合全局图像级 DINO 自蒸馏、块级掩码 iBOT 蒸馏、Sinkhorn-Knopp 教师中心化、KoLeo 特征均匀性正则化以及 DINOv3 Gram 锚定，在零文本标签下将通用稠密视觉特征预训练扩展至 ViT-7B 规模。",
+  "ai_guide": {
+    "tldr": "不用一句文字标注，靠“学生看残缺小图、慢速动量老师看完整大图”的自蒸馏机制，加上四重防塌缩数学护栏，练出地表最强 3D 几何与稠密空间感知的通用视觉底座。",
+    "pain_point": "CLIP 虽然懂文字，但看物体 3D 深度、像素级边界和局部对应关系很粗糙；而传统无标注训练很容易把特征训塌缩，到了 7B 超大规模还会出现“整图分类越来越准、局部像素边界却越来越糊”的怪病。DINOv2 靠全局+局部双任务、Sinkhorn 均衡和 KoLeo 均匀散布练出极强空间特征；DINOv3 又加上 Gram 锚定把局部块相似度锁住，让 7B 大视觉模型越训越清晰。",
+    "when_to_care": "需要最顶级的通用空间/几何视觉特征（深度估计、语义分割、3D 点对应、机器人视觉），或作为扩散模型表征对齐（REPA，加速扩散训练 17 倍）的冻结视觉教师时。"
+  },
+  "observations": [
+    {
+      "source_label": "DINOv2: Learning Robust Visual Features without Supervision（Oquab 等，Meta FAIR）",
+      "metric": "frozen_linear_probe_and_dense_depth_seg",
+      "delta": "在 ImageNet 线性探测上追平或超越弱监督 CLIP，同时在稠密像素任务（ADE20K 分割、NYUv2 深度估计、3D 对应）上压倒性领先 CLIP 与 MAE",
+      "notes": "证明自动化去重数据筛选（LVD-142M）+ Sinkhorn-Knopp + KoLeo 正则器 + 独立的 DINO/iBOT 头部是突破 1B 规模的关键。"
+    },
+    {
+      "source_label": "DINOv3（Siméoni 等，Meta FAIR）",
+      "metric": "long_horizon_dense_feature_preservation",
+      "delta": "发现在 7B 规模下进行超长程自蒸馏时，即便全局分类准确率持续上升，稠密空间 Patch 特征图仍会退化；通过 Gram 锚定（将学生 Patch 的 Gram 矩阵 X_S X_S^T 对齐到早期 Gram 教师快照）彻底解决了该问题",
+      "notes": "2025 年重大视觉发现：Gram 锚定可在数十亿参数扩展过程中无限期保持锐利的几何 Patch 相似度图。"
+    }
+  ],
+  "body": "## 机制\n\n学生 ViT 接收多裁剪增强视图（全局 + 局部裁剪 + 掩码 Patch），并预测一个 **EMA 教师 ViT**（不向教师回传梯度！）的 Softmax 原型分布。四重数学防护机制使 DINOv2/v3 能够在不发生表征塌缩的前提下干净地扩展：\n1. **图像级（`DINO`）+ 块级（`iBOT`）联合目标：** `[CLS]` 跨视图对齐，同时被遮挡的学生 Patch Token 预测未遮挡教师的 Patch 原型（在 `>= 1B` 规模下必须使用**解绑（untied）**的原型头！）。\n2. **Sinkhorn-Knopp 教师中心化：** 将教师原型分配归一化为均衡传输矩阵（防止所有图像塌缩到单个原型上）。\n3. **KoLeo 均匀性正则器：** 最大化每个批次内 L2 归一化 `[CLS]` 向量之间的最近邻距离（`L_KoLeo = -(1/B) sum log(min_{j != i} ||x_i - x_j||_2)`），使特征均匀散布在超球面上。\n4. **DINOv3 Gram 锚定（后期稠密修复——参见专门条目 `dinov3-gram-anchoring`）：** 在 `7B` / 超长程训练中，全局 `[CLS]` 训练会逐渐模糊空间 Patch 边界。将学生归一化 Patch 相似度 Gram 矩阵 `X_S X_S^T` 锚定到早期清晰 EMA 教师快照上（`||X_S X_S^T - X_G X_G^T||_F^2`），即可恢复剃刀般锐利的稠密分割/深度图！\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef koleo_loss(cls_tokens: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:\n    # cls_tokens: [B, D] — encourages uniform hyperspherical spread (prevents feature collapse)\n    x = F.normalize(cls_tokens.float(), p=2, dim=-1)\n    dots = x @ x.T\n    dots.fill_diagonal_(-1.0)\n    nearest_idx = dots.argmax(dim=-1)\n    dist = (x - x[nearest_idx]).norm(p=2, dim=-1).clamp(min=eps)\n    return -torch.log(dist).mean()\n\ndef gram_anchoring_loss(student_patches: torch.Tensor, gram_teacher_patches: torch.Tensor) -> torch.Tensor:\n    # student_patches, gram_teacher_patches: [B, P, D] L2-normalized patch tokens\n    S = F.normalize(student_patches.float(), p=2, dim=-1)\n    G = F.normalize(gram_teacher_patches.float().detach(), p=2, dim=-1)\n    return F.mse_loss(S @ S.transpose(-1, -2), G @ G.transpose(-1, -2))\n```\n\n## 超参数旋钮与安全默认值\n\n- **EMA 教师动量：** 从 `0.994 → 1.0` 的余弦调度（必须保持高位，确保教师目标平滑演进）。\n- **LayerScale（`init = 1e-5`）：** 深层 DINOv2/v3 ViT 防止早期注意力/残差爆炸的必备机制。\n- **高分辨率适配阶段：** 主体训练步数在 `224–256px` 完成，再运行一段简短的 `518px` 高分辨率冷却（在 DINOv3 中同时配合 Gram 锚定！）。\n\n## 100 步冒烟测试\n\n- 监控教师原型熵（应保持在 `log(K_prototypes)` 附近）与最近邻余弦相似度（`KoLeo` 可防止所有嵌入塌缩到 `cos ≈ 1.0`）；同时每隔几千步运行一次低成本的冻结 k-NN 线性探测。\n\n## 权衡、失效模式与规模表现\n\n- DINOv2/v3 特征是空间/几何视觉主干的**黄金标准**（同时还作为 `repa-representation-alignment-diffusion` 中的冻结对齐目标，实现**17 倍扩散训练加速！**），但它们天生缺乏内置文本对齐，需搭配 VLM 投影器或 `clip-and-siglip-contrastive-pretraining` 使用。"
+}

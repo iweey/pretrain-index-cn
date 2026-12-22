@@ -1,0 +1,31 @@
+{
+  "source_sha": "d2388b9fbccf50c3",
+  "name": "基于冗余流水线与容错进程组的无检查点弹性训练（Bamboo、Oobleck 与 TorchFT）",
+  "summary": "在不崩溃任务、不回滚到磁盘检查点的情况下在线吸收节点故障与抢占式实例回收：Bamboo 将冗余层计算塞入流水线气泡中，Oobleck 利用带 f+1 副本的预规划流水线模板，而 PyTorch TorchFT 通过 Lighthouse 协调器在每一步动态重建健康的 HSDP/LocalSGD 副本组。",
+  "ai_guide": {
+    "tldr": "不用每次挂掉一台机器就让全场几千张卡集体停工重读硬盘存档，而是让存活副本在训练飞行途中直接绕开坏节点继续跑，等新机器补位后直接从健康邻居内存里热同步状态跟上队伍。",
+    "pain_point": "传统分布式训练是“一颗老鼠屎坏了一锅粥”：4096 张卡里哪怕只挂 1 张（或云端竞价实例被回收），整个 NCCL 通信组瞬间集体崩盘，白白丢掉上次存档后的进度，还得干等重启和重读几 TB 权重，动辄浪费 10%–30% 算力。无检查点容错就像多引擎客机：坏了一台引擎其余照飞不误，换上新引擎后在空中无缝接力。",
+    "when_to_care": "当你运行多副本（HSDP/DDP/多流水线副本）的大规模训练、尤其是跑在频繁抢占的云端 Spot 实例或高故障率集群上时非常适用；但切记它不能替代持久化定期存档，仍需搭配异步检查点以防全机房断电等关联性故障。"
+  },
+  "observations": [
+    {
+      "source_label": "Bamboo (Thorpe et al., NSDI 2023)",
+      "metric": "spot_preemption_goodput_and_cost",
+      "delta": "将冗余流水线层计算嵌入现有的空闲 PP 气泡中，在不发生全局检查点回滚的前提下挺过频繁的云端抢占式实例回收，大幅降低了单 epoch 训练成本",
+      "notes": "权衡：每个流水线阶段需在 HBM 中多保留一份冗余层副本，且在故障罕见时会付出少量额外 FLOPs。"
+    },
+    {
+      "source_label": "Oobleck (Jang et al., University of Michigan, SOSP 2023)",
+      "metric": "failover_time_and_throughput",
+      "delta": "利用预计算的异构流水线模板与 f+1 副本集，在最多 f 个节点同时故障时保证瞬时故障切换，避免了昂贵的任务重启与检查点重载",
+      "notes": "通过利用存活的数据并行副本，消除了 Bamboo 的空闲冗余计算开销。"
+    },
+    {
+      "source_label": "PyTorch TorchFT (Meta PyTorch, 2024–2025)",
+      "metric": "per_step_fault_tolerance",
+      "delta": "通过轻量级 Lighthouse 服务器协调独立副本组，在数秒内检测出失联节点，并仅在健康副本间执行 All-Reduce，全程零任务崩溃",
+      "notes": "在原生 PyTorch 训练循环中直接支持容错 HSDP（副本级恢复）与热备节点重新加入。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准的大规模训练遵循**全局停机重启（fail-stop global restart）**语义：当 4,096 张 GPU 中的 1 张宕机（或在云端竞价实例上被抢占）时，NCCL 会把*其余 4,095 张健康 GPU 全部拉下水*，丢弃自上次检查点以来的所有训练步，苦等调度器替换机器，再从存储重读数 TB 的权重。在低 MTBF（`1–2 小时`）环境下，反复重启会烧掉 **10%–30% 的总 GPU 小时**！\n\n**无检查点弹性训练（Checkpoint-less elastic training）**让存活副本在**飞行途中持续运行**——几秒内绕过故障节点完成重配置，并让新补位的机器直接经由 RDMA 从健康同伴处追平状态。\n\n## 机制与洁净室架构\n\n三种互补的容错设计模式：\n\n1. **冗余流水线气泡（Bamboo）：** 每个流水线阶段 `r` 在 HBM 中保留下一阶段 `(r + 1)` 的权重副本，并利用空闲的流水线气泡槽位运行 `(r + 1)` 的冗余前向计算。如果节点 `(r + 1)` 在步中突然消失，节点 `r` 立刻提供它已经算好的冗余激活/梯度，使流水线无缝继续！\n2. **预规划流水线模板（Oobleck）：** 预先计算一组异构流水线配置（混搭快/慢阶段切分），并确保跨 DP 流水线存在 **`f + 1` 份副本状态**。当 `k <= f` 个节点崩溃时，存活 GPU 瞬时切换至预验证好的模板——重新达到最优负载均衡，同时*无需*付出 Bamboo 的每步冗余计算开销。\n3. **容错 HSDP 与逐布仲裁（PyTorch TorchFT）：**\n   - 将 `N` 张 GPU 划分为 `R` 个独立的**副本组（replica groups）**（例如每个副本组是一个 8-GPU 或 64-GPU 的 `FSDP2` 孤岛）。\n   - 一个极轻量的无状态 **Lighthouse** 服务器运行健康检查，并在每一步之前追踪存活仲裁组（quorum）。\n   - 在 `torchft.Manager` 内部包裹 `All-Reduce` 与优化器步：如果副本 `j` 在*步中*故障，TorchFT **仅中止跨副本通信组**，剔除副本 `j`，在剩余 `R - 1` 个健康副本间同步梯度并继续推进！当副本 `j` 重启归队时，它直接从健康同伴处**热注水在线权重 + 优化器状态**（经由 RDMA/TCP 传输 `state_dict`）——全程从不暂停健康 GPU！\n\n```python\n# Conceptual PyTorch TorchFT per-step fault-tolerant replica training loop\n# (See meta-pytorch/torchft Manager & ProcessGroupBabyNCCL / Gloo)\ndef ft_train_step(manager, model, optimizer, batch):\n    # 1. Establish quorum of healthy replica groups BEFORE collectives\n    manager.start_quorum()\n    optimizer.zero_grad()\n\n    loss = model(batch)\n    loss.backward()\n\n    # 2. Fault-tolerant gradient All-Reduce across live replicas ONLY;\n    #    aborts cleanly if a peer dies instead of hanging the whole cluster!\n    manager.allreduce_gradients(model.parameters())\n\n    if manager.should_commit():\n        # Commit optimizer step identically across all surviving replicas\n        optimizer.step()\n    # If replica lost quorum mid-step, skip commit & re-sync weights from a healthy peer on next quorum\n```\n\n## 实战踩坑与代码/论文差异\n\n- **掉线导致的有效 Batch Size 与学习率漂移：** 4 个副本里掉线 1 个会使该步的全局 batch size 骤减 25%！如果你仅用简单均值梯度平均而不做缩放、跳过或补偿，有效学习率/噪声尺度会发生突变——且每步 token 计数丧失严格确定性（`stateful-dataloader-resumption-bugs`）。务必精确追踪全局 `tokens_seen`，并用 `min_replica_quorum` 防止过小的高噪声步（如仅剩 `1/8` 副本）。\n- **NCCL 拆组卡死：** 当某个节点静默断网时，标准 NCCL 集合通信会干等 `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC`（默认长达 10–30 分钟！）才抛异常。TorchFT 依赖**可快速中止的短看门狗（`ProcessGroupBabyNCCL` / Gloo 控制面）**与紧凑超时（`5–30s`）。\n- **副本间静默状态分叉（脑裂）：** 如果一个副本执行了优化器步，而另一个副本遇到瞬时错误跳过了该步（“脑裂 / split-brain”），两个副本就会悄无声息地训出两个不同的模型！在调用 `optimizer.step()` *之前*，务必在 Lighthouse 控制面上强制执行严格的**两阶段提交（`should_commit()`）**。\n- **冗余的 HBM 显存代价：** Bamboo 需要在每张 GPU 上存储 `2×` 阶段参数；对于贴近 HBM 上限运行的前沿模型，基于副本的恢复方案（`Oobleck` / `TorchFT HSDP`）可以避免本地阶段参数显存翻倍。\n- **依然必须保留持久化检查点：** 如果全集群断电或软件 Bug 同时击杀*所有*副本，纯无检查点训练会丢光全部进度，因此务必搭配周期性的 `async-checkpointing-and-elastic-recovery`。\n\n## 旋钮与超参数\n\n| 旋钮 | 典型范围 | 效果与调参规则 |\n|---|---|---|\n| `min_quorum_size` | `>= 0.5 * num_replicas` | 若过多副本同时消失则阻止提交（防止高噪声步与脑裂）。 |\n| `replica_group_size` | `8 – 64` GPUs（`FSDP` 分片） | 故障爆炸半径为 1 个副本组；组越小故障代价越低，但跨副本同步越多。 |\n| `heartbeat_timeout` | `10s – 30s` | 足够短以实现快速切换；足够宽以避免因 GC/NCCL 抖动产生误驱逐。 |\n| `use_local_sgd`（TorchFT） | `H = 1`（同步）或 `H > 1`（异步） | 与 LocalSGD/DiLoCo 搭配可大幅降低跨副本同步频率。 |\n| `durable_backup_interval` | `1000 – 5000` 步 | 抵御全集群同时崩溃或软件 Bug 的安全兜底网。 |\n\n## 100 步冒烟测试\n\n1. 用 TorchFT + Lighthouse 启动 3 个副本组（`min_quorum_size=2`）。\n2. 在第 30 步 `kill -9` 杀掉 Replica 2。验证 Replica 0 和 1 检测到失联、重建仲裁组、**零崩溃**提交第 31+ 步，且无 NaN 产生。\n3. 在第 45 步重启 Replica 2；验证它直接从 Replica 0 拉取在线 `model + optimizer` 状态，并在第 46+ 步以完全一致的参数校验和（副本间 `torch.equal` 或差异 `< 1e-6`！）无缝重新入组。\n\n## 何时不要使用\n\n- 绝**不要**对单副本运行（无 DP 冗余的全集群纯 `PP`）使用无检查点恢复——此时不存在持有完整模型状态的存活同伴。\n- 在故障间隔长达数小时的稳定专用 H100/B200 集群上，避免使用 Bamboo 的冗余层 FLOPs，此时快速的 P2P DRAM 恢复（`in-memory-p2p-and-unified-checkpointing`）在稳态下零计算浪费。"
+}

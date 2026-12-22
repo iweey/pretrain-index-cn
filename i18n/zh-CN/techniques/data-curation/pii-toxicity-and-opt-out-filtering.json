@@ -1,0 +1,31 @@
+{
+  "source_sha": "8e93f27923ecdab3",
+  "name": "网络规模 PII 脱敏、毒性过滤与创作者退出（Opt-Out）流水线",
+  "summary": "在万亿 Token 规模下落地隐私、安全与许可合规：使用高吞吐线性时间正则 PII 脱敏（替代缓慢的神经 NER）、密钥/凭据扫描与代码仓库退出注册表（StarCoder 2 / The Stack v2），以及轻量级 fastText 毒性/NSFW 分类器（以元数据打标而非粗暴关键词删文）。",
+  "ai_guide": {
+    "tldr": "处理万亿级网页与代码时，用“退出名单硬拦 + 线性正则打码隐私/密钥 + 轻量模型打毒性标签”三步走，既保证隐私和版权合规、不被慢吞吞的 NER 拖垮，也不会误杀医学和代码文档。",
+    "pain_point": "网页和 GitHub 里到处散落着邮箱、手机号、真实私钥，以及作者声明“别拿我代码训 AI”的仓库；但跑神经 NER 处理 30T Token 慢得遥遥无期，而拿脏话词表一刀切删文又会把乳腺癌科普、网络安全教程和少数群体方言全删光。成熟做法像机场分层安检：先对照退出名单直接拒收，再用防卡死的线性正则把手机号/私钥涂黑成占位符（同时放过 127.0.0.1 和软件版本号），最后给敏感内容贴上概率标签，留到配比阶段按需过滤。",
+    "when_to_care": "任何准备公开发布模型、商业化部署或使用公开网页/开源代码库进行规模化预训练的团队，都必须把合规退出注册、PII/密钥脱敏和可逆毒性打标作为数据流水线的标配环节。"
+  },
+  "observations": [
+    {
+      "source_label": "Dolma（Soldaini 等，ACL 2024）",
+      "metric": "throughput_and_pii_coverage",
+      "delta": "用高速预编译正则 PII 脱敏（邮箱、手机号、IP 地址）与 fastText NSFW/仇恨言论分类器取代缓慢的神经 NER（如 Presidio），以极低成本完成了 3T Token 处理",
+      "notes": "详细记录了精确率/召回率权衡并发布了完整开源工具包。"
+    },
+    {
+      "source_label": "StarCoder 2 与 The Stack v2（Lozhkov 等，2024）",
+      "metric": "compliance_and_secret_removal",
+      "delta": "在仓库级代码语料中集成了创作者退出注册表（Am I in The Stack）以及自动化密钥/API Key 检测与 PII 掩码机制",
+      "notes": "为公开代码预训练建立了可审计的数据溯源体系。"
+    },
+    {
+      "source_label": "RedPajama（Weber 等，NeurIPS 2024）",
+      "metric": "metadata_driven_filtering",
+      "delta": "将毒性、安全与质量信号作为可复用的文档级元数据注释随语料分发，而非将不可逆的硬删除写死在基础语料库中",
+      "notes": "让下游研究者无需重跑原始爬虫即可自由标定过滤阈值。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n公开网页爬虫与源代码仓库中夹杂着敏感个人身份信息（PII：邮箱、电话、住址、社保号）、在线云凭据/API 密钥、已依法申请退出的域名/仓库，以及极端毒性或 CSAM/恶意软件内容。若把原始敏感字符串直接送入预训练，会带来逐字记忆背诵、隐私/监管合规风险以及安全隐患——然而朴素的粗暴过滤（例如对 30T Token 跑全量神经 NER，或只要文档包含敏感词就整篇删除）要么慢出好几个数量级，要么悄无声息地删掉合法的教育、医疗、网络安全及少数方言文本。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n生产级流水线将**合规准入闸门**、**行内脱敏**与**元数据打分**彻底解耦：\n\n1. **退出（Opt-Out）与溯源闸门（硬丢弃）：** 对照带版本号的退出注册表、`robots.txt`/许可证清单以及已移除记录的哈希列表过滤 URL、域名与 Git 仓库 ID——同时保留不可变审计追踪，将每篇留存文档与其快照版本精确关联。\n2. **线性时间正则 PII 与密钥脱敏：** 将邮箱、手机号、IPv4/IPv6 地址、信用卡号（配合 Luhn 校验大幅降低误报）以及高熵 API 密钥/PEM 密钥块替换为统一的类型化占位符（例如 `<EMAIL>`、`<IP_ADDRESS>`、`<SECRET_KEY>`）。除非单篇文档的 PII 密度超过阈值（如泄漏的 CSV 联系人表），否则不轻易丢弃整篇文档。\n3. **轻量分类器打标（软元数据）：** 运行 fastText/线性 NSFW、毒性与垃圾分类器，并将连续概率分数作为文档级元数据附加上去（RedPajama-V2 风格），而非立即物理删除原始分片。\n\n```python\nimport re\n\n# Linear-time patterns (in production use Rust `regex` or Google `re2` to guarantee O(n))\nPII_PATTERNS = [\n    (\"EMAIL\", re.compile(r\"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b\")),\n    (\"IPV4\", re.compile(r\"\\b(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\b\")),\n    (\"PEM_KEY\", re.compile(r\"-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----\")),\n]\n\ndef scrub_pii_document(\n    text: str,\n    max_replacements: int = 10,\n    placeholder_fmt: str = \"|||{kind}|||\",\n) -> tuple[str | None, dict[str, int]]:\n    counts: dict[str, int] = {}\n    total = 0\n    for kind, pattern in PII_PATTERNS:\n        text, n = pattern.subn(placeholder_fmt.format(kind=kind), text)\n        counts[kind] = n\n        total += n\n    # Drop extreme PII-dump documents (e.g. raw contact tables / leaked logs)\n    if total > max_replacements:\n        return None, counts\n    return text, counts\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **代码与散文中的占位符 Token 污染：** 如果脱敏占位符（例如 `EMAIL_ADDRESS`）不够罕见或结构不清晰——或者把 `1.2.3.4` 软件版本号（如 `v2.1.0.3` / semver！）误当成 IPv4 地址替换掉——就会教会模型在技术文档和更新日志里输出 `<IP_ADDRESS>`。务必校验每段八位组范围（`0–255`），并豁免常见示例/环回地址（`example.com`、`127.0.0.1`、`0.0.0.0`）。\n- **关键词毒性黑名单会系统性引入语料偏见：** 硬性关键词黑名单会把非裔美国英语、LGBTQ+ 讨论、乳腺癌医学文章与网络安全分析报告同真正的恶意内容一并删光。应优先采用以元数据分数保存的校准多标签分类器，并在医疗/安全/方言测试集上抽检误报率。\n- **正则回溯拒绝服务（ReDoS）：** 一行畸形的压缩 JS 代码或 500 KB 的 base64 字符串就足以让 Python 的回溯式 `re` 引擎在分布式 worker 上无限期卡死。务必采用非回溯引擎（`re2` / Rust `regex`）并强制单文档超时限制。\n- **代码测试中的密钥误报：** 单元测试里常包含虚拟测试密钥（如 `AKIAIOSFODNN7EXAMPLE`）和十六进制哈希；应结合前缀 + 信息熵 + 长度启发式规则，并将已知 RFC/AWS 官方文档测试夹具加入白名单。\n- **不可复现的退出溯源：** 日后重建分片时若未锁定退出注册表的快照版本，会破坏消融实验及持续预训练回放缓冲区的严格可复现性。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 正则引擎 | `re2` 或 Rust `regex`（线性时间） | 高 | 防止在病态网页文本上导致分布式 worker 挂死 |\n| 触发丢弃的最大 PII 命中数 | 每篇文档 `5 - 15` 次替换 | 中 | 剔除原始通讯录泄漏表，同时保住仅含作者邮箱的正常文章 |\n| 版本号 / 环回地址豁免 | 跳过 `127.0.0.1`、`0.0.0.0`、`example.com` | 中 | 避免破坏网络教程与代码文档 |\n| 毒性处理方式 | 先打元数据标签；在配比阶段按校准阈值过滤 | 高 | 保留可逆性并保护专业领域文档 |\n| 退出清单 | 锁定快照的 SHA / 注册表 ID | 高 | 合规审计与回放一致性的硬性要求 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 在 1,000 篇混合散文与代码文档（涵盖 RFC 文档、Python 网络教程、含 semver 版本号的更新日志以及人工构造的假凭据）上运行 PII 脱敏，逐条人工检查替换 diff。\n- 在病态的 1 MB 重复字符串基准上验证 **0** 个 worker 挂起（确认正则是真正线性时间引擎）。\n- 检视毒性分类器得分最高的前 50 篇含合法专业术语（医疗、法律、方言）的文档，在配比前调好校准阈值。\n\n## 何时不要使用（When NOT to Use）\n\n- 在合成代码/DevOps 基准中对 RFC-1918 内网虚拟地址（`10.0.0.1`、`192.168.1.1`）执行激进 IP 脱敏——这些地址本身属于合法配置语义（应改用白名单而非一刀切替换 IP）。\n- 指望仅靠预训练过滤来提供面向终端用户的安全保证——预训练清洗能降低风险与记忆背诵，但绝不能替代后训练安全对齐与在线推理护栏。\n"
+}

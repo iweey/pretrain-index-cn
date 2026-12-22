@@ -1,0 +1,19 @@
+{
+  "source_sha": "257d3df4b3c8c63d",
+  "name": "原生稀疏注意力（Native Sparse Attention / NSA — 硬件对齐的可训练三分支稀疏机制）",
+  "summary": "在从头预训练阶段用三条并行门控分支——粗粒度块压缩、动态 top-n 细粒度块选择与局部滑动窗口——取代完整的二次方注意力，并与 GPU GQA 计算瓦片形状深度对齐，在 64K 任务上以大幅加速击败全注意力。",
+  "ai_guide": {
+    "tldr": "把长文本阅读拆成“全局摘要 + 精准挑重点块 + 近处细读窗口”三条并行通道，用可学习开关融合结果，并专门按 GPU 算力块形状打包，从头预训练就学会稀疏阅读。",
+    "pain_point": "平时模型用全注意力训完、等推理时才临时丢弃旧 KV Cache，效果往往惨跌；而随手丢掉零散 Token 又会让 GPU 访存严重碎片化，比全注意力还慢。DeepSeek NSA 从预训练第一天起就同时开三条路（看大纲、翻重点段、看眼前 512 字），并强制同一个 GQA 小组里的所有 Query 头共同看选中的块，让 GPU 的 Tensor Core 吃得饱饱的，64K 长度下解码快了 11.6 倍。",
+    "when_to_care": "当你计划从头预训练支持 64K+ 原生长上下文的模型、且有能力编写或集成块稀疏 Triton/CUDA 反向传播 Kernel 时很有参考价值；若是 4K 短文本或追求更低工程复杂度，标准 FlashAttention 或滑动窗口混合注意力更合适（DeepSeek 后续也进一步演进到了 DSA 与 CSA/HCA）。"
+  },
+  "observations": [
+    {
+      "source_label": "Native Sparse Attention (Yuan et al., DeepSeek-AI, ACL 2025 Best Paper)",
+      "metric": "accuracy_and_64k_kernel_speedup",
+      "delta": "在通用、推理与 64K 大海捞针基准上追平或超越完整 softmax 注意力，同时在 64K 上下文下实现高达 9x 前向、6x 反向与 11.6x 解码注意力加速",
+      "notes": "消融实验证明全部三条并行分支（压缩 + 选择 + 滑动窗口）缺一不可；去掉任意一条都会损害检索能力或局部句法表现。"
+    }
+  ],
+  "body": "## 核心机制\n\n事后仅在推理期驱逐 KV 的方法会损害质量，因为模型从未在稀疏模式下接受过训练；与此同时，朴素的非结构化 Token 级稀疏注意力会遭遇严重的 GPU 显存碎片化，跑得甚至比 FlashAttention *更慢*！\n\n**DeepSeek 原生稀疏注意力（NSA）**将可训练稀疏性与 GPU Tensor Core 块形状协同设计，通过可学习的逐头门控 `g_c, g_s, g_w ∈ (0, 1)` 融合**三条并行注意力分支**：\n1. **粗粒度压缩分支（Coarse Compression Branch，`o_cmp`）：** 通过轻量级可学习 MLP 加上块内位置编码，将重叠的历史 Token 块（块大小 `l = 32`，步幅 `d = 16`）压缩为紧凑的摘要 KV 块，用于把握全局主旨。\n2. **细粒度块选择分支（Fine-Grained Block Selection Branch，`o_slc`）：** 复用压缩分支的注意力分数，动态选出得分最高的 **top-`n` 个连续块**（例如 `n = 16` 个大小为 `l' = 64` 的块），并在其上运行精确的稠密块级 FlashAttention！**硬件对齐技巧：** 让一个 GQA 小组内的**全部 `G` 个 Query 头**共享所选块索引，从而使加载进 SRAM 的每个 KV 块都能实现极高的 Tensor Core 计算密度！\n3. **滑动窗口分支（Sliding Window Branch，`o_win`）：** 对最近的 `w = 512` 个 Token 执行精确局部注意力，避免压缩/选择路径被琐碎的局部句法干扰。\n\n## 极简净室伪代码\n\n```python\n# Conceptual 3-branch gated NSA fusion (requires custom Triton/CUDA block-sparse kernel for real speedups)\ndef nsa_combine(o_cmp, o_slc, o_win, gate_logits):\n    # gate_logits: [B, S, H, 3] projected from hidden state x\n    g = torch.sigmoid(gate_logits)\n    return g[..., 0:1] * o_cmp + g[..., 1:2] * o_slc + g[..., 2:3] * o_win\n```\n\n## 超参数旋钮与安全默认值\n\n- **NSA 经验证几何参数：** 压缩块 `l = 32`，步幅 `d = 16`，选择块 `l' = 64`，选中块数 `top-n = 16`（始终强制保留第 0 块及最近的 2 个局部块），滑动窗口 `w = 512`。\n- **GQA 组共享是硬件提速的硬性要求：** 一个 GQA 组内（`G >= 16`）的所有 Query 头必须关注*同一批*选中的 KV 块，这样 Triton Kernel 才能把 `G` 个查询打包到 Tensor Core 上去匹配单次拉取的 KV 块！\n\n## 100 步冒烟测试\n\n- 验证**端到端梯度流**确实能传回压缩 MLP 与门控权重（各层的 `g_cmp, g_slc, g_win` 都应维持 `> 0.05` 的非退化权重占比），并在 `S = 32K–64K` 下对比 FlashAttention-2/3 实测前向+反向墙钟时间以确认真实加速（在 `S <= 4K` 时，全量 FlashAttention 依然更快！）。\n\n## 权衡、失效模式与尺度表现\n\n- 仅在**长上下文（`S >= 16K–64K`）**下才能兑现墙钟训练加速；在 `4K` 短序列上，全量 FlashAttention-3 更简单且更快。\n- 需要专门的块稀疏 Triton/CUDA 反向传播内核（相比 `sliding-window-and-hybrid-local-global-attention`，工程爆炸半径不可小觑）。\n- **证据提示：** 公开的受控实验结果来自单一实验室的 27B-A3B MoE 训练（260B Token）；DeepSeek 在后续前沿代际中已用 `deepseek-sparse-attention-dsa` 与 `compressed-hybrid-attention-csa-hca` 迭代取代了 NSA。"
+}

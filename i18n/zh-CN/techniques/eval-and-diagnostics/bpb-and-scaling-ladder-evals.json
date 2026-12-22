@@ -1,0 +1,25 @@
+{
+  "source_sha": "861f493866fb80a7",
+  "name": "分词器无关的每字节比特数（BPB）与连续早期信号缩放阶梯评测（OLMES / CORE）",
+  "summary": "采用分词器无关的每字节比特数（Bits-Per-Byte, BPB）搭配精选早期信号基准套件（OLMES / FineTasks / DCLM CORE）上的连续似然/边际指标来评估预训练进展，使 150M–1B 代理小模型实验能够干净可靠地预测 70B 模型的下游排名。",
+  "ai_guide": {
+    "tldr": "用“每个原始字节耗费多少比特（BPB）”替代受词表影响的 token loss，并追踪正确答案的连续概率变化而不是看 0/1 做对率，让小模型实验也能提前准确预判大模型谁更强。",
+    "pain_point": "直接比两个不同分词器模型的 per-token loss，就像拿“每页错别字数”去比大字版和小字版课本，根本不公平；而拿 MMLU 选择题准确率去测 300M 小模型，大家全都像蒙题一样卡在 25%，完全看不出谁的数据或优化器更好。BPB 统一换算成“每字节难度”，连续似然则像把“及格/不及格”换成精确百分制，细微进步一目了然。",
+    "when_to_care": "只要你在做预训练数据配比、词表替换、架构或优化器消融实验（尤其是用 150M–1B 小模型为 7B–70B+ 正式训练探路时），从第一天就应该把多领域 BPB 和 OLMES/CORE 连续指标设为默认验收标尺。"
+  },
+  "observations": [
+    {
+      "source_label": "OLMES: A Standard for Language Model Evaluations (Gu et al., AllenAI, NAACL 2025)",
+      "metric": "small_to_large_rank_correlation",
+      "delta": "标准化了完形填空式（CF）与多选式（MCF）提示词以及长度归一化对数似然，下探至 1B 模型仍能提供平滑、低方差的评估信号（而朴素 MCQ 准确率在此规模下停滞在随机猜测水平）",
+      "notes": "揭示了提示词格式、选项归一化方式或答案措辞的细微变动，就可能让基座模型的基准排名剧烈波动超过 10 个百分点！"
+    },
+    {
+      "source_label": "DataComp-LM CORE & FineWeb Early-Signal Tasks (Li et al. / Penedo et al., NeurIPS 2024)",
+      "metric": "signal_to_noise_ratio",
+      "delta": "将 22 项任务相对于随机猜测基线居中化（CORE）并追踪连续答案 BPB，在 400M–1.7B 规模上获得了平滑单调的曲线，且与 7B+ 规模的 MMLU/推理表现高度相关",
+      "notes": "剔除高方差噪声基准（其随机种子噪声甚至大于真实方法差异）后，在数百次数据消融实验中有效避免了假阳性结论。"
+    }
+  ],
+  "body": "## 机制原理\n\n两大经典评测陷阱经常毁掉自动化调优与科研消融实验：\n1. **分词器“苹果比橘子”陷阱：** 跨不同分词器（例如 50K 对比 128K BPE，或 `byte-latent-and-dynamic-patching`）直接比较逐 token 交叉熵 `L_tok` 在数学上是无效的。务必将其归一化为**每字节比特数（Bits-Per-Byte, BPB）**：\n   ```\n   BPB = (total_nll_nats / ln(2)) / total_utf8_bytes\n   ```\n2. **小规模下的涌现阶跃盲区：** 在 `150M–1B` 参数规模下，MMLU 或 GSM8K 等离散准确率指标几乎平贴在随机猜测水平（`25%` 或 `0%`），完全掩盖了新优化器或新数据配比究竟有没有真正胜出！通过衡量**正确答案补全 token 上的连续 Bits-Per-Byte**（外加 OLMES 完形填空式对数似然边际 `log P(correct) - max log P(wrong)`），即便在 `150M` 参数规模也能观测到平滑、单调、低方差的缩放规律！\n\n## 极简洁净室伪代码\n\n```python\nimport math\n\ndef compute_bpb(total_nll_nats: float, total_utf8_bytes: int) -> float:\n    # Exact tokenizer-invariant metric across BPE-32K, BPE-128K, Unigram, and raw byte models\n    return (total_nll_nats / math.log(2.0)) / max(1, total_utf8_bytes)\n```\n\n## 超参数旋钮与安全默认值\n\n- **始终运行多领域留出集 BPB：** 至少追踪 5 个干净且去污染的验证切片（`general_web`、`code`、`math`、`academic/books`、`long_context`）——绝不要仅凭单一网页验证分片（例如原始 C4）来爬山优化，因为 `model-based-quality-filtering` 可能会抬高原始 C4 的 BPB，同时却大幅提升每一项真实下游能力！\n- **随机种子方差基线：** 在基线配置上一次性跑 2–3 个随机种子以测量精确的噪声基底（`±σ`）；除非满足 `|Δ| > 2σ`，否则拒绝宣称“胜出”！\n\n## 100 步冒烟测试\n\n- 验证你的 BPB 计算是将原始 token NLL 求和后除以被评测文本的精确 UTF-8 字节长度（字节计数中排除 `<BOS>`/`<PAD>` 特殊 token），并确认两个权重完全相同但 batch size 不同的模型计算出的 BPB 在小数点后 4 位完全一致。\n\n## 权衡、失效模式与规模行为\n\n- 在同一架构家族内，连续似然/BPB 与下游准确率高度相关；但一旦模型规模跨过 `~1B–3B`，务必搭配代码/数学上的**真实贪心解码 / pass@k 生成评测**，以免隐蔽的重复生成或格式错误绕过纯似然检查。"
+}

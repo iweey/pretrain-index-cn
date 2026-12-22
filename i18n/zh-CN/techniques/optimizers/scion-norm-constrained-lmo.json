@@ -1,0 +1,25 @@
+{
+  "source_sha": "914bdbdce90126ec",
+  "name": "Scion（范数约束线性最小化预言机随机条件梯度优化器）",
+  "summary": "将神经网络训练表述为基于逐层匹配线性最小化预言机（LMO）的 Frank-Wolfe / 随机条件梯度下降，在算子范数/谱范数/无穷范数球内更新参数，省去 Adam 的二阶矩缓冲区，并实现跨宽度与跨深度的零样本超参数迁移。",
+  "ai_guide": {
+    "tldr": "用经典的 Frank-Wolfe 约束优化理论把 SignSGD 和 Muon 统一进一套框架：给每种网络层量身划定一个“权重安全球”，每步直接在球边界上找最优方向并凸组合更新，自带权重衰减、省掉一半显存，还能从小模型零重调直接迁移学习率到大模型。",
+    "pain_point": "传统优化器把词嵌入、隐藏层矩阵和输出头混为一谈，放大模型宽度或深度时还得费劲重调学习率；而原版 Muon 虽然用了谱正交化，却缺少自带的权重边界约束。这就像给不同工种的工人发同样的尺子，还没划定活动范围；Scion 给隐藏矩阵配“谱范数球”（对应 Newton-Schulz）、给词嵌入/输出头配“行 RMS 或符号球”，并用 `(1-lr)*W + lr*LMO` 的凸组合把权重牢牢留在安全球里，天生自带范数控制和跨尺度超参迁移能力。",
+    "when_to_care": "如果你想深入理解 Muon、SignSGD 与 μP 跨宽度迁移背后的统一数学框架，或在中小规模模型上追求低显存（单动量）与零样本超参迁移，Scion 极具启发性和实用价值；但注意在 1B+ 规模的公平调优基准中，矩阵 LMO 相对精调 AdamW 的加速会收窄至约 1.1x，且在复杂 MoE/SSM 架构上需仔细为每个特殊模块指定范数半径。"
+  },
+  "observations": [
+    {
+      "source_label": "Training Deep Learning Models with Norm-Constrained LMOs（Pethick et al., 2025）",
+      "metric": "hp_transfer_and_val_loss_vs_adamw",
+      "delta": "仅使用每个参数单个动量缓冲区（无需 Adam 二阶矩 `v`），即可在跨宽度/跨深度零样本 LR 迁移下持平或超越 AdamW 与 Muon",
+      "notes": "在匹配各层输入/输出几何结构的原则性 Frank-Wolfe / LMO 框架下，统一了 SignSGD、谱方法/Muon 和归一化 SGD。"
+    },
+    {
+      "source_label": "Fantastic Pretraining Optimizers and Where to Find Them（Wen et al., 2025）",
+      "metric": "speedup_vs_tuned_adamw_across_scale",
+      "delta": "确认矩阵级 LMO 优化器优于标量方法，但其相比精调 AdamW 的相对加速随着规模扩大从 0.1B 时的约 1.4x 收窄至 1.2B 时的约 1.1x",
+      "notes": "在 1x–8x Chinchilla Token 比例下于冷却期后干净评估。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准优化器对词嵌入、隐藏二维权重矩阵和输出 logits 一视同仁，依赖 AdamW 的二阶矩 $v_t$ 来做逐元素步长自适应——但跨宽度和深度缩放时仍需精细重调超参（`mup-and-completep`）。与此同时，`muon-optimizer` 对隐藏层施加了谱正交化，但并未显式约束总参数范数的增长（除非手动添加解耦权重衰减，否则会导致无界权重漂移）。\n\n**Scion** 在**随机条件梯度（Frank-Wolfe）**框架下统一了这些思想：每个参数组都被约束在与该层数学角色相匹配的范数球内（谱范数、行 RMS 或 $\\ell_\\infty$），从而同时获得**自动范数控制、零二阶矩显存以及强大的零样本 LR 迁移能力**。\n\n## 机制与净室架构\n\n给定动量缓冲区 $M_t = (1 - \\alpha) M_{t-1} + \\alpha G_t$ 和步长 $\\eta_t$：\n\n$$\n\\Delta_t = \\mathrm{LMO}_{\\|\\cdot\\|}(M_t) = \\arg\\min_{\\|D\\| \\le r} \\langle M_t, D \\rangle\n$$\n\n$$\nW_{t+1} = (1 - \\eta_t) W_t + \\eta_t \\Delta_t \\quad \\text{(constrained Scion)}\n$$\n\n等价地，令 $W_{t+1} = W_t + \\eta_t \\Delta_t$ 即得到无约束 LMO / Scion-unconstrained，在不带隐式权重衰减项的情况下还原出 Muon + SignSGD。\n\n按层定制的线性最小化预言机（LMOs）：\n- **隐藏二维线性层（`RMS -> RMS` 谱范数球）：** 通过 Newton-Schulz 迭代计算 $\\Delta = -r \\cdot \\sqrt{d_{\\text{out}} / d_{\\text{in}}} \\cdot \\text{orth}(M)$（与 Muon 的核心原语相同！）。\n- **输入词嵌入 / 输出 `lm_head`：** 采用符号/逐行归一化或 `max`/`l1`-to-`RMS` LMO，使单个 Token 行保持有界的输出 logit 幅度。\n\n```python\nimport torch\n\n@torch.no_grad()\ndef scion_hidden_step(\n    W: torch.Tensor,               # [d_out, d_in]\n    M: torch.Tensor,               # [d_out, d_in] momentum EMA\n    G: torch.Tensor,               # [d_out, d_in] gradient\n    newton_schulz_fn,              # returns approximate polar factor U V^T\n    lr: float = 0.02,\n    alpha: float = 0.1,            # momentum smoothing (1 - beta1)\n    radius: float = 1.0,           # norm ball radius r\n    constrained: bool = True,      # True = Frank-Wolfe convex combination (implicit WD)\n):\n    M.mul_(1.0 - alpha).add_(G, alpha=alpha)\n    d_out, d_in = W.shape\n    scale = radius * (d_out / d_in) ** 0.5\n    lmo_dir = -newton_schulz_fn(M) * scale\n    if constrained:\n        # Built-in norm constraint: ||W||_op stays bounded by radius without separate WD!\n        W.mul_(1.0 - lr).add_(lmo_dir, alpha=lr)\n    else:\n        W.add_(lmo_dir, alpha=lr)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **约束版 Scion 已内置权重衰减：** 在约束模式 `W <- (1 - lr) W + lr * LMO` 中，`(1 - lr)` **本身就是**直接绑定在 `lr` 和 `radius` 上的解耦权重衰减。除非有意缩小有效半径，否则切勿在约束版 Scion 之上重复叠加 AdamW 风格的 WD。\n- **词嵌入 / `lm_head` 错配范数：** 直接对庞大的 `[V, D]` 词嵌入矩阵应用隐藏层谱 Newton-Schulz 会摧毁罕见 Token 行并打爆计算量。词嵌入和 LM Head 请使用列/行级 RMS 或符号 LMO。\n- **动量参数化写法差异：** Scion 通常写作 `M = (1 - alpha) M + alpha G`（其中 `alpha = 0.1` 对应 `beta1 = 0.9`）。如果误传 `alpha = 0.9`，平滑行为就会完全颠倒！\n- **大规模下矩阵优化器优势收窄（`2509.02046`）：** Wen 等人证实 Scion/Muon/SOAP 比标量变体更具扩展性，但随着模型规模跨过 `1B`，相比精调 AdamW 的相对 FLOP 加速会向 `~1.1x` 收窄。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 常见范围 | 耦合与重调说明 |\n|---|---|---|---|\n| `radius`（`r`） | `1.0 – 50.0`（取决于层范数选择及约束/无约束模式） | 在极小规模按层类型调一次即可 | 在约束版 Scion 中，`radius` 决定了 `W` 的稳态算子范数上界。 |\n| `lr`（$\\eta_t$） | 在 `RMS->RMS` 缩放下可跨宽度直接迁移 | `1e-3 – 5e-2`（衰减至 `0`） | 线性或余弦衰减 `lr` 至 `0` 与 D2Z/WSD 理论契合。 |\n| `alpha` | `0.1`（`beta1 = 0.9`） | `0.05 – 0.2` | 较小的 `alpha` 可平滑带噪梯度；配合无偏差校正使用。 |\n\n## 100 步冒烟测试\n\n1. 在约束模式下监控隐藏权重的算子范数/Frobenius 范数：范数必须单调逼近 `radius * sqrt(...)` 并平稳进入平台期（绝不向上发散）。\n2. 将完全相同的 `lr` 和 `radius` 从 `width=256` 代理模型迁移到 `width=1024` 模型运行 100 步：初始 Loss 斜率与层激活 RMS 应紧密追踪（偏移 `<10%`）。\n3. 验证 `M` 全程有限，且 Newton-Schulz 输入绝不会触发零范数除法。\n\n## 何时不要使用\n\n- 在未针对每个特殊模块（MoE 路由器、SSM 状态投影、LayerNorm/RMSNorm 缩放因子）逐一验证 LMO 范数分配之前，**不要**贸然从 FSDP/TP 集群上已调优好的分布式 `muon-optimizer` / `dion-and-dion2-distributed-orthonormalized` 技术栈切换过来。\n- 当项目严格要求与现有 AdamW 检查点状态或标准 `torch.optim` 融合内核完全兼容时应避免使用。"
+}

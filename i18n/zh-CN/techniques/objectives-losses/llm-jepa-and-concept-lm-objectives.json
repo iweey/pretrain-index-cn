@@ -1,0 +1,25 @@
+{
+  "source_sha": "099e52307f977864",
+  "name": "文本领域潜空间预测与概念级目标（LLM-JEPA 与 LCM）",
+  "summary": "将表征空间预测从视觉拓展到语言领域：LLM-JEPA 将下一 Token 交叉熵与成对文本视图间的联合嵌入空间预测损失相结合以抵抗过拟合，而大概念模型（LCM）则直接在句子级 SONAR 向量空间中进行预测。",
+  "ai_guide": {
+    "tldr": "不再只逼着模型逐字猜下一个词，而是让它在更抽象的“语义/概念向量空间”里预测整段话或下一句话的意思，帮模型跳出咬文嚼字、抓住深层语义。",
+    "pain_point": "传统的下一 Token 预测就像让作家每次只盯着下一个标点或虚词写书，模型花大量精力去猜表面措辞，容易过拟合字面形式而忽视高层语义逻辑。受视觉界 JEPA 启发，LLM-JEPA 在保留逐字预测的同时，加了一道“脑内概念对齐考题”（比如看自然语言描述，在隐空间里直接预测对应代码/SQL 的语义向量）；而 Meta 的 LCM 更进一步，直接把每句话压缩成一个“跨 200 种语言的通用概念向量”，只在概念层面构思下一句。",
+    "when_to_care": "当你拥有天然的成对多视图数据（如问题-代码、文档-摘要、自然语言-SQL）并希望提升抗过拟合和语义泛化时，可以尝试 LLM-JEPA；做跨语言摘要与高层规划研究可关注 LCM。但如果是代码生成、精确算术或 JSON 工具调用等要求逐字符精准的场景，千万别用纯概念模型替代 Token 级交叉熵。"
+  },
+  "observations": [
+    {
+      "source_label": "LLM-JEPA: Large Language Models Meet Joint Embedding Predictive Architectures (Huang, LeCun & Balestriero, 2025)",
+      "metric": "下游任务精度与过拟合表现（downstream_task_accuracy_and_overfitting）",
+      "delta": "在 GSM8K、Spider、RottenTomatoes 和 NL-RX 上稳定超越标准下一 Token CE 目标，并展现出更强的抗过拟合鲁棒性",
+      "notes": "将 CE 损失与跨成对视图（如文本/代码或描述/结构化查询）的嵌入空间 JEPA 预测目标相结合，借助双锚定机制避免了表征坍缩。"
+    },
+    {
+      "source_label": "Large Concept Models: Language Modeling in a Sentence Representation Space (Meta FAIR, 2024)",
+      "metric": "多语言摘要与规划（multilingual_summarization_and_planning）",
+      "delta": "句子级 SONAR 嵌入预测（MSE、扩散及量化变体）取得了很强的层级连贯性与零样本跨语言迁移能力，但在精确语法/代码保真度上落后于 Token 级 LLM",
+      "notes": "运行于覆盖 200+ 种语言的冻结 SONAR 句子编码器之上。"
+    }
+  ],
+  "body": "## 问题与动机\n\n下一 Token 交叉熵迫使语言模型在离散词表空间内，将同等建模压力分配给表面措辞、标点符号和深层语义结构。在视觉领域，联合嵌入预测架构（`jepa-latent-predictive-pretraining`）证明，预测**抽象潜空间表征**比像素重建能学出更强的语义表征，且抗过拟合能力强得多。**LLM-JEPA** 将这种双重潜空间预测归纳偏置直接引入 Transformer LLM，与下一 Token 交叉熵并行训练；而**大概念模型（Large Concept Models, LCM）** 则更进一步，完全在句子级嵌入空间（SONAR 概念）中进行建模。\n\n## 机制与干净参考架构\n\n- **LLM-JEPA（Token + 潜空间混合）：** 给定一对语义配对视图 $(x, y)$（例如文本与代码，或自然语言与结构化 SQL/逻辑），让二者都经过共享 LLM 骨干（或附带预测器 Token `[PRED]`）提取末层汇总表征 $e_x, e_y \\in \\mathbb{R}^D$。将下一 Token 交叉熵与从 $e_x$ 预测 $e_y$ 的余弦/L2 距离损失联合训练（使用 stop-gradient / 预测器 Token 防止平凡坍缩）：\n\n$$\n\\mathcal{L}_{\\text{LLM-JEPA}} = \\mathcal{L}_{\\text{CE}}(x, y) + \\lambda_{\\text{jepa}} \\cdot \\big(1 - \\cos(\\text{Pred}(e_x),\\; \\text{sg}(e_y))\\big)\n$$\n\n- **LCM（纯概念空间）：** 将文档切分为句子 $s_1, \\dots, s_K$，用冻结的多语言 **SONAR** 编码器将每句嵌入为 $c_k \\in \\mathbb{R}^{1024}$，并训练因果 Transformer 使用 MSE 回归、条件扩散或 RVQ 量化 Token 预测来预测 $c_{k+1}$——仅在推理时通过冻结的 SONAR 解码器还原为文本。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef llm_jepa_dual_loss(\n    ce_loss: torch.Tensor,         # scalar standard next-token CE loss\n    rep_context: torch.Tensor,     # [B, D] predictor output on view A + [PRED] tokens\n    rep_target: torch.Tensor,      # [B, D] last-token embedding on view B\n    jepa_lambda: float = 0.5,\n    mode: str = \"cosine\",          # \"cosine\" | \"mse\"\n):\n    target_sg = rep_target.detach().float()\n    pred_f = rep_context.float()\n    if mode == \"cosine\":\n        jepa_loss = (1.0 - F.cosine_similarity(pred_f, target_sg, dim=-1)).mean()\n    else:\n        # Sum over D (not mean) so unit-norm squared L2 = 2 * (1 - cos) matches cosine scale\n        diff = F.normalize(pred_f, dim=-1) - F.normalize(target_sg, dim=-1)\n        jepa_loss = diff.pow(2).sum(dim=-1).mean()\n    return ce_loss + jepa_lambda * jepa_loss\n```\n\n## 实战陷阱与代码/论文差异\n\n- **缺乏锚定时的表征坍缩：** 去掉 `ce_loss`（或删掉 `rep_target` 上的 `.detach()`）会导致 `rep_context` 和 `rep_target` 迅速坍缩成常向量并让 `jepa_loss -> 0`。在 LLM-JEPA 中务必保持 CE 激活；在纯概念模型（LCM）中则需采用方差-协方差正则化或扩散目标。\n- **LLM-JEPA 的双倍前向计算量：** 朴素地分别对 `x` 和 `y` 跑两次前向会给每个批次增加约 50–100% 的计算开销。在序列预算允许时，应尽量将视图打包，或在单次带掩码的前向中把预测器 Token 拼在视图 `x` 之后一起算。\n- **冻结句子编码器的天花板（LCM）：** LCM 无法修复被冻结的 SONAR 瓶颈抹除掉的细节（精确变量名、罕见数字、代码语法、排版格式），这一短板会在代码和精确抽取基准上立刻暴露。\n- **损失尺度调参（`jepa_lambda`）：** 余弦距离落在 `[0, 2]` 区间，而初始 CE 约在 `~10` 并衰减到 `~1.5–2.5`。务必监控 CE 分支与 JEPA 分支的梯度范数比值，避免潜空间项在前期喧宾夺主或在后期完全消失。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 典型范围 | 耦合 / 调参说明 |\n|---|---|---|---|\n| `jepa_lambda` | `0.5`（余弦） | `0.1 – 2.0` | 在 MSE 与余弦损失间切换或引入 EMA 目标权重时需重新调参。 |\n| `num_pred_tokens` | `1 – 4` 个可学习 `[PRED]` Token | `0 – 8` | 在 LLM-JEPA 中用于将预测隐藏状态与标准下一 Token logits 解耦。 |\n| `mode` | `\"cosine\"` | `\"cosine\"`, `\"mse\"`, `\"diffusion\"` | 扩散目标（LCM）比确定性 MSE 更能保留多峰的未来概念分布。 |\n\n## 100 步冒烟测试\n\n1. 监控跨批次维度的**表征标准差/方差**（`rep_target.std(dim=0).mean()`）：如果它在 `jepa_loss -> 0` 的同时跌到第 0 步方差的 `0.1x` 以下，说明目标编码器正在坍缩。\n2. 验证梯度流：`jepa_loss.backward()` 必须在 `rep_context` 的预测器/骨干路径产生非零梯度，且流经 `target_sg` 的梯度**严格为零**。\n3. 确认前 100 步内 CE Loss 紧贴未加 JEPA 的基线曲线（无剧烈尖峰或提前停滞）。\n\n## 何时不要使用\n\n- **切勿**在代码生成、精确数学/算术或工具调用 JSON 格式化等要求单字符保真度的场景中，用纯概念级 MSE（LCM）取代下一 Token 交叉熵。\n- 在算力极度紧张的预训练中避免盲目启用 LLM-JEPA，除非你手头拥有高质量成对视图数据，且经验证多花的前向 FLOPs 收益高于直接把同等算力拿去多训更多 Token。"
+}

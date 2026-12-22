@@ -1,0 +1,19 @@
+{
+  "source_sha": "9fadd99fdae2bc20",
+  "name": "角色与音色可控的全双工对话语音模型（PersonaPlex）",
+  "summary": "通过混合系统提示（文本角色指令 + 语音克隆参考音频样本）将全双工流式语音-语音模型从单一固定助手人设中解放出来，并利用开源 LLM 与 TTS 模型生成的大规模合成配对提示/对话数据进行训练。",
+  "ai_guide": {
+    "tldr": "给像 Moshi 这样的实时全双工语音模型加上“文字人设卡 + 几秒声音样片”，让它无需重新训练就能随时切换音色和职业身份，同时照样保持毫秒级低延迟和自然打断。",
+    "pain_point": "第一代全双工语音模型就像只会演同一个角色的配音演员——说话反应飞快，但声音和性格焊死在权重里改不了；想自定义客服人设就只能退回慢吞吞的 ASR→LLM→TTS 流水线。PersonaPlex 相当于在开聊前先递给演员一份“剧本角色设定 + 一段声音模仿样带”，并提前算好 KV Cache，开麦瞬间就能入戏。",
+    "when_to_care": "当你正在落地需要多角色、多音色定制（如不同品牌客服、虚拟伴侣、教育助教）的实时全双工语音产品，既不想放弃 <200ms 延迟与打断体验，又需要高角色遵循度时，可以直接参考这一方案。"
+  },
+  "observations": [
+    {
+      "source_label": "PersonaPlex：全双工对话语音模型的音色与角色控制（Roy 等，NVIDIA，2026）",
+      "metric": "role_adherence_speaker_similarity_and_latency",
+      "delta": "在扩展版多角色 Full-Duplex-Bench 上，在角色遵循度、说话人相似度、对话延迟与自然度方面全面超越了先前的双工语音模型及混合 LLM 语音系统",
+      "notes": "使用开源 LLM 与 TTS 模型生成的大规模合成配对提示和用户-助手对话数据进行训练。"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n先前的全双工流式模型（`full-duplex-streaming-speech-moshi`）虽然消除了轮次切换延迟（约 `160–200 ms`），却把部署后的系统锁死在了**单一固定音色和单一固定人设**上。**`PersonaPlex`** 通过**混合系统提示（hybrid system prompts）**解锁了可控的真实场景全双工对话：\n\n1. **文本角色条件化（Text role conditioning）：** 在实时音频帧开始之前，将自然语言人设指令（语气、规则政策、领域角色，例如客服专员）作为文本前缀流注入模型。\n2. **语音音色克隆前缀（Speech voice-cloning prefix）：** 将角色文本与一段经由同一流式神经音频编解码器编码的短参考音频配对，无需针对每个音色重新训练即可锚定音色与韵律。\n3. **合成配对提示/对话语料（Synthetic paired prompt/dialogue corpus）：** 由于真实的立体声双通道对话很少附带多样化的角色指令和配对参考音频，利用开源 LLM 和 TTS 模型生成大规模的配对 `(role_prompt, voice_sample, multi-stream_conversation)` 训练对话片段。\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\ndef build_hybrid_duplex_prompt(\n    role_text_ids: list[int],\n    voice_codec_frames: list[list[int]],\n    role_sep_id: int = 1,\n    voice_sep_id: int = 2,\n) -> dict:\n    \"\"\"PersonaPlex-style hybrid prompt combining text role instructions with voice-clone audio prefix.\"\"\"\n    return {\n        \"text_prefix\": [role_sep_id, *role_text_ids],\n        \"voice_prefix_frames\": voice_codec_frames,\n        \"voice_marker\": voice_sep_id,\n        \"num_voice_frames\": len(voice_codec_frames),\n    }\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **语音提示多样性：** 在合成 TTS 生成阶段采样高度多样化的说话人音色、口音与语速，确保音色条件化能够泛化到未见过的注册参考音频，而不会漂移回训练集里背下来的固定说话人。\n- **角色遵循评测：** 不能只测通用助手闲聊，应使用多角色场景（例如扩展版 `Full-Duplex-Bench` 中的客服任务），**同时**衡量角色保真度与自然插话（barge-in）延迟。\n- **提示长度 vs. 延迟：** 在用户开口前预先计算混合 `(role_text, voice_prefix)` 提示词的 KV 状态，从而让实时对话延迟保持在与无提示双工基线相当的水平。\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 针对完全相同的用户音频，向同一个检查点喂入两组截然不同的 `(role_prompt, voice_sample)` 配对；验证模型展现出清晰区分的说话人相似度、符合提示词的文本/语音行为，且音色注册参考片段的内容不会串音泄漏到生成的回复中。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- **合成 TTS 伪影：** 质量不佳或过于干净呆板的 TTS 对话合成，会削弱相比真实立体声人类对话的自然附和（backchannels）、笑声及重叠韵律；应当将真实人类对话数据与合成的角色条件化对话混合训练。\n- **声音克隆安全：** 在低延迟语音模型中支持任意音频样本条件化，必须在部署阶段配套严格的授权同意校验与防伪造（anti-spoofing）安全护栏。\n"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "de021a40171bc131",
+  "name": "面向无主权重 BF16 训练的 Kahan 求和补偿更新",
+  "summary": "通过在纯 BF16 训练中维护一个确定性的低阶 BF16 补偿缓冲区，每当微小优化器更新本会被 BF16 的 7 位尾数吞噬时便将舍入误差累积下来，从而消除 FP32 主权重。无需随机舍入的伪随机数开销即可追平 FP32 主权重的收敛效果。",
+  "ai_guide": {
+    "tldr": "给每个 BF16 权重配一个专属“零钱存钱罐（补偿缓冲区）”，每次更新太小被四舍五入抹掉的零头都原封不动攒进罐子里，凑够一刻度就自动进位，不靠随机数也能用纯 BF16 训出 FP32 主权重的精度。",
+    "pain_point": "纯 BF16 权重的小数刻度太粗，训练后期学习率一降，每次梯度更新都不到半个最小刻度，直接四舍五入全被抹成 0（“权重卡死”）。除了花钱存 FP32 主权重，或者掷骰子做随机舍入（引入随机噪声与 PRNG 开销）之外，Kahan 求和提供了最工整的第三条路：把每次更新时被 BF16 丢掉的精确尾数误差记在一张 BF16 补偿表里，下一次更新时先连本带利加回去。就像记账只精确到“元”但旁边放个“角分零钱罐”，每次多出的几毛钱全扔进罐子，攒满一块钱就进账，完全确定、可复现，配合 BF16 动量还能省掉约 37–46% 的非激活显存！",
+    "when_to_care": "当你用 `optimi` 或自定义优化器跑纯 BF16 权重 + BF16 动量训练以大幅节省显存、同时又想要严格确定性（不希望引入随机舍入方差）时，Kahan 求和是极佳选择；不过如果你的 Megatron/FSDP 框架本身就需要存 FP32 主权重，就没必要多此一举。"
+  },
+  "observations": [
+    {
+      "source_label": "Zamirai 等（Revisiting BFloat16 Training）",
+      "metric": "相对 FP32 主权重的收敛对等性（convergence_parity_vs_fp32_master_weights）",
+      "delta": "通过确定性地累积被丢弃的更新精度，在不依赖随机舍入的情况下于纯 BF16 训练中完全恢复了 FP32 主权重精度",
+      "notes": "表明当更新幅值跌破权重的半个 ULP 时，就近舍入 BF16 会彻底停滞；Kahan 求和以确定性方式保住了微小更新。"
+    },
+    {
+      "source_label": "optimi Kahan Summation 文档与代码库",
+      "metric": "非激活显存节省（non_activation_memory_savings）",
+      "delta": "在保持收敛性的同时，相比标准混合精度（FP32 主权重 + FP32 优化器状态）实现了约 37–46% 的非激活显存缩减",
+      "notes": "采用纯 BF16 参数、BF16 梯度、BF16 动量与 BF16 Kahan 补偿缓冲区（步内中间更新算术在 FP32 中执行）。"
+    },
+    {
+      "source_label": "pytorch/ao 工具套件",
+      "metric": "生态采纳度（ecosystem_adoption）",
+      "delta": "将包含纯 BF16 模式在内的低精度优化器与训练工具标准化",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\nBF16 拥有与 FP32 一致的 8 位指数（避免了溢出/下溢），但仅有 **7 位尾数**（相对间隔约 `~1/128`，舍入阈值约 `~|w|/256`）。在标准的就近偶舍入（round-to-nearest-even）下，只要优化器更新 `Δw` 满足 `|Δw| < |w| / 256`——这在后期学习率冷却、小步长权重衰减以及较大权重上屡见不鲜——加法 `w + Δw` 就会悄悄舍入回原来的 `w`（“权重卡死 / weight sticking”）。\n\n传统做法是维护一整份 **FP32 主权重副本**（`4 字节/参数`）外加一份 BF16 前向副本（`2 字节/参数`，未计优化器状态前已达 `6 字节/参数`）。随机舍入（`bf16-master-weights-stochastic-rounding`）移除了主权重副本，却引入了 PRNG 开销以及非确定性的梯度累积方差。**Kahan 求和（Kahan summation）**则通过将被丢弃的舍入残差存入一个 BF16 补偿缓冲区 `c`，*确定性地*消除了 FP32 主权重副本。\n\n## 机制与净室架构\n\n为每个原生以 BF16 存储的参数张量 `w` 分配一个零初始化的同形状 BF16 补偿缓冲区 `c`。在每次优化器更新步中：\n1. 在 **FP32** 中计算目标参数增量 `u`（包含解耦权重衰减）。\n2. 加上此前存下的残差：`y = u + c.float()`（在 FP32 中执行）。\n3. 计算舍入到 BF16 后的新参数：`t_fp32 = w.float() + y`，`w_new = t_fp32.to(torch.bfloat16)`。\n4. 将本次类型转换丢弃的精确舍入误差捕获回补偿缓冲区：`c_new = (t_fp32 - w_new.float()).to(torch.bfloat16)`。\n\n在连续多步单次更新 `u` 都小于 BF16 ULP 的情况下，`c` 会稳步累积缺失的亚 ULP 增量，直到 `y` 跨过舍入阈值并推动 `w` 翻转 1 个 ULP——借由 `(w, c)` 二元组恢复出约 ~15 位的等效尾数精度，既零随机数开销，也不改变存储权重的原生格式。\n\n```python\nimport torch\n\n@torch.no_grad()\ndef kahan_bf16_apply_update(\n    w_bf16: torch.Tensor,\n    comp_bf16: torch.Tensor,\n    update_fp32: torch.Tensor,\n) -> None:\n    \"\"\"Deterministic Kahan-compensated update for pure BF16 parameters.\n\n    Args:\n        w_bf16: Model parameter stored in bfloat16 (updated in-place).\n        comp_bf16: Zero-initialized compensation buffer in bfloat16 (updated in-place).\n        update_fp32: Intended signed delta (e.g., -lr * step - lr * wd * w) in float32.\n    \"\"\"\n    # Accumulate pending rounding error into the new update in FP32\n    total_delta = update_fp32 + comp_bf16.float()\n    w_fp32 = w_bf16.float()\n    w_next_fp32 = w_fp32 + total_delta\n    w_next_bf16 = w_next_fp32.to(torch.bfloat16)\n\n    # Save exact rounding residual (note sign: target minus rounded value)\n    comp_next = (w_next_fp32 - w_next_bf16.float()).to(torch.bfloat16)\n\n    w_bf16.copy_(w_next_bf16)\n    comp_bf16.copy_(comp_next)\n```\n\n## 实战踩坑与代码/论文差异\n\n- **显存账本误区**：*切勿*指望仅靠 `w_bf16 + comp_bf16`（`4 字节/参数`）本身就能比 FP32 主权重（`4 字节/参数`）更省显存！真正的显存节省（`optimi` 中约 `~37–46%` 非激活显存）来自**两项**组合改动：（a）省掉了伴随 FP32 主权重额外保留的那份 `2 字节/参数` 的 BF16 影子副本；（b）把优化器动量（`m_t`、`v_t`）也改存为 BF16 而非 FP32，仅在更新步内部使用 FP32 算术。\n- **补偿项符号约定 Bug**：把经典取反形式 `comp = (t - w) - y` 与直接正向残差 `comp = w_next_fp32 - w_next_bf16`（下一步直接加回的正向残差）搞混，会反转舍入残差 `c` 的符号（把累积的舍入误差倒减回去而非补回来），导致训练卡死或失稳！务必用 10,000 步极小 `1e-5` 更新对照 FP64 累加跑单元测试。\n- **检查点序列化要求**：如果在学习率冷却期保存/恢复检查点时丢弃了 `comp_bf16`，就会静默损失已积攒的亚 ULP 增量（高学习率时影响较小，余弦衰减尾声则很明显）。务必把 `comp_bf16` 持久化进优化器的 `state_dict`。\n- **不要在提升至 FP32 前施加解耦权重衰减**：直接在 BF16 上执行 `w.mul_(1 - lr * wd)` 会在每一步满足 `lr * wd < 1/256` 时把权重衰减彻底吞掉；必须在 Kahan 步骤*之前*将权重衰减合入 `update_fp32`。\n- **前向/反向权重精度不变**：Kahan 求和只修复优化器更新丢失——不改变 `Fprop`/`Bprop` 中的梯度精度。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型默认值 | 安全范围 / 说明 |\n|---|---|---|\n| `param_dtype` | `bfloat16` | 原生模型权重；无独立 FP32 主权重副本 |\n| `comp_dtype` | `bfloat16` | 与 `param_dtype` 一致；`(w, c)` 组合跨越约 ~15 位尾数精度 |\n| `moment_dtype` | `bfloat16`（`optimi`）或 `float32` | 若出现小 `eps` 不稳定则将 `v_t` 保持 `float32` |\n| `step_compute_dtype` | `float32` | `m_t`/`v_t` 更新、WD 与 `comp` 累加的强制要求 |\n| `kahan_sum` | `True`（小 `lr` 或 BF16 参数时） | 全程开启均安全；无需额外调参 |\n\n## 100 步冒烟测试\n\n- **微型单元测试（必做）：** 初始化 `w = torch.ones(1024, dtype=torch.bfloat16)`，连续施加 `10_000` 步 `update = -1e-4`。朴素 BF16 会死卡在 `1.0000`；Kahan 补偿 BF16 最终应落在 `~0.0000`（误差在 1 个 BF16 ULP 以内）。\n- **训练冒烟测试：** 用相同随机种子将纯 BF16 + Kahan 与混合精度 FP32 主权重对比跑 200 步；确认 Loss 差值 `< 0.1%`、权重衰减范数轨迹吻合，且融合后单步耗时开销 `< 2%`。\n\n## 何时不要使用\n\n- 当你为了兼容期望 FP32 参数状态的框架（例如标准 Megatron/FSDP FP32 主权重流水线）而本就在磁盘/HBM 上保存了 FP32 主权重时。\n- 在 `fp8`/`fp4` 权重更新或存在剧烈动态范围跃变的参数上（注意对于正常的 `w_next_fp32 - w_next_bf16`，其幅值严格受限于 `w_next` 的 0.5 ULP，无需额外重置/截断，但极低比特更新并不适用此法）。\n- 当随机舍入已原生融合在硬件中（如专用加速器）且不需要确定性复现时。\n"
+}

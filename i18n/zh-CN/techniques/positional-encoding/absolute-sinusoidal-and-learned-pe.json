@@ -1,0 +1,25 @@
+{
+  "source_sha": "76b5e9826416a6c7",
+  "name": "绝对正弦与可学习位置编码（Absolute Sinusoidal & Learned Positional Embeddings）",
+  "summary": "奠基性的 Transformer 位置编码：在第 0 层之前，将固定几何频率的正弦波（Vaswani et al. 2017）或可训练的逐位置查找向量（BERT、GPT-2/3）直接加到 token 嵌入上。实现简单、计算快速，但受限于 max_pos 上限且长度外推能力远弱于 RoPE。",
+  "ai_guide": {
+    "tldr": "为了让本身分不清词序的 Transformer 知道“谁在第几个位置”，直接在每个词向量上加上一串代表绝对编号（第 0 号、第 1 号……）的固定波浪编码或可学习查表向量。",
+    "pain_point": "自注意力机制天生像把词全倒进麻袋里混在一起看，如果不标序号，“猫追狗”和“狗追猫”在模型眼里一模一样。早期 Transformer、BERT 和 GPT-2/3 的做法最直接：给每个座位贴上固定的门牌号（Sinusoidal 像不同快慢的钟表指针组合，Learned PE 像学出来的座位专属卡片），一进门就贴在词向量上。缺点很明显——如果你只印了 2048 张门牌（max_len），遇到第 2049 个词就彻底傻眼（越界报错或外推崩盘）。",
+    "when_to_care": "在理解 Transformer 发展史、做消融实验基线，或者训练分辨率固定不变的视觉 ViT、音频频谱编码器和 DiT 扩散模型时依然会用到；但现代大语言模型预训练基本已全面升级为 RoPE 或混合 NoPE/iRoPE。"
+  },
+  "observations": [
+    {
+      "source_label": "Attention Is All You Need（Vaswani et al., 2017）",
+      "metric": "WMT BLEU 与收敛性（wmt_bleu_and_convergence）",
+      "delta": "在 65M–213M 参数、512 序列长度下，固定正弦位置编码在 WMT 翻译质量上追平了可学习位置嵌入，且零额外参数开销",
+      "notes": ""
+    },
+    {
+      "source_label": "BERT: Pre-training of Deep Bidirectional Transformers（Devlin et al., 2018）",
+      "metric": "GLUE 与 MLM 普及度（glue_and_mlm_adoption）",
+      "delta": "在 110M–340M 参数、512 序列长度下将可学习绝对位置嵌入（wpe）确立为 BERT、GPT-2 与 GPT-3 时代预训练的标准配置，直至后来被相对偏置与 RoPE 在长度泛化上取代",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n自注意力在数学上是**置换等变（permutation-equivariant）**的：若缺少位置信号，Transformer 会把每一条输入序列都看作无序的词袋。最初的 2017 年 Transformer 以及 BERT、GPT-1/2/3 以最简洁的方式解决了这个问题——在第 0 层之前，直接将一个按位置索引的向量 `p_t` 加到词嵌入上：`x_t = e_t + p_t`。\n\n尽管在前沿文本 LLM 中已被 `rope-and-context-extension` 取代，绝对位置编码仍然是消融对比表中的经典基线，并且至今仍广泛用于固定网格的 ViT 图像编码器、音频频谱主干以及扩散 Transformer（DiT）图块网格中。\n\n## 核心机制与洁净室架构\n\n- **固定正弦位置编码（Fixed Sinusoidal PE）：** 对位置 `t` 及偶/奇通道对 `(2i, 2i+1)`：\n  `PE(t, 2i) = sin(t / base^{2i / d})`，`PE(t, 2i+1) = cos(t / base^{2i / d})`，其中 `base = 10000`。\n  尽管理论上线性变换可以将 `PE(t)` 映射到 `PE(t + k)`，但在实践中后续非线性 FFN 层和 LayerNorm 会扭曲这种相位关系。\n- **可学习绝对位置编码（Learned Absolute PE，`wpe`）：** 一个嵌入查找表 `nn.Embedding(max_seq_len, d_model)`，采用标准权重初始化（GPT-2/3 中为 `std = 0.02`）并端到端训练。\n\n```python\nimport math\nimport torch\nimport torch.nn as nn\n\nclass SinusoidalPE(nn.Module):\n    def __init__(self, d_model: int, max_len: int = 8192, base: float = 10000.0):\n        super().__init__()\n        pos = torch.arange(max_len, dtype=torch.float32).unsqueeze(1)          # [L, 1]\n        div = torch.exp(\n            torch.arange(0, d_model, 2, dtype=torch.float32) * (-math.log(base) / d_model)\n        )\n        pe = torch.zeros(max_len, d_model, dtype=torch.float32)\n        pe[:, 0::2] = torch.sin(pos * div)\n        pe[:, 1::2] = torch.cos(pos * div)\n        self.register_buffer(\"pe\", pe.unsqueeze(0), persistent=False)          # [1, L, D]\n\n    def forward(self, position_ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:\n        # position_ids: [B, T] -> [B, T, D]\n        return self.pe[0, position_ids].to(dtype)\n\nclass LearnedAbsolutePE(nn.Module):\n    def __init__(self, d_model: int, max_len: int = 2048, init_std: float = 0.02):\n        super().__init__()\n        self.wpe = nn.Embedding(max_len, d_model)\n        nn.init.normal_(self.wpe.weight, mean=0.0, std=init_std)\n\n    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:\n        return self.wpe(position_ids)\n```\n\n## 工程踩坑与代码/论文差异\n\n- **零填充 / 硬性长度上限：** 一旦 `T > max_len`，可学习 `wpe` 会直接抛出索引越界异常；后续想扩展上下文，必须随机初始化新行或对嵌入做插值（例如针对 2D ViT 图块的双三次插值），并配合大量的继续预训练。\n- **与词嵌入的尺度失配（`sqrt(d)`）：** 在 Vaswani et al.（2017）中，词嵌入在加上单位幅值 `[-1, 1]` 的正弦编码之前先乘以了 `sqrt(d_model)`。如果你采用 GPT-2 风格的小尺度词嵌入（`init_std = 0.02`）*却没有*做缩放，直接盲目叠加原始单位幅值正弦波，第 0 步时**位置信号的响度会比词嵌入高出约 50×**，直接卡死优化！\n- **尾部位置欠训练：** 在可学习 `wpe` 中，如果预训练大多打包短文档或变长序列，靠近 `max_len - 1` 的行获得的梯度更新极少（类似于 glitch tokens），会破坏满长度推理的稳定性。\n- **`wpe` 上的权重衰减（Weight decay）：** 过重的权重衰减会把很少访问的高索引位置行收缩到接近零；应根据序列长度均匀度酌情豁免或轻度衰减 `wpe`。\n- **奇偶交错 vs 对半拼接约定：** HuggingFace 与 PyTorch 教程在交错 `(sin, cos)` 对和拼接 `[sin..., cos...]` 半区两种写法之间存在差异；二者在通道置换意义下数学等价，但如果混用 checkpoint 会静默打乱位置。\n\n## 关键旋钮与超参数\n\n| 旋钮（Knob） | 典型值 | 范围 | 说明 |\n| --- | --- | --- | --- |\n| 正弦 `base` | `10000.0` | `10000`（经典值） | 固定几何波长 |\n| `wpe` `init_std` | `0.02` | `0.01` 至 `0.02` | 匹配 `wte` 尺度，避免 `‖wpe‖` 淹没 `‖wte‖` |\n| `max_len` | 任务上下文上限 | `512` 至 `4096` | 可学习 `wpe` 的硬性上限 |\n| 嵌入缩放 | 若用正弦则乘 `sqrt(d)` | 匹配 `wte` 初始化 | 避免第 0 步位置信号压倒词嵌入 50× |\n\n## 100 步冒烟测试\n\n1. **第 0 步范数比检查：** 确认 `std(pe_out) / std(tok_emb)` 落在 `0.1–1.0` 左右（绝不能 `> 10x`！）。\n2. **偏移/打包检查：** 在带重置 `position_ids` 的打包文档上，验证文档 2 的第 0 个 token 拿到的是 `pe[0]`，而不是 `pe[doc1_len]`。\n3. **梯度覆盖检查（可学习 `wpe`）：** 确认第 `0 .. seq_len - 1` 行全部呈现非零梯度范数。\n\n## 何时不要使用\n\n- 任何面向 `>= 4K` 上下文、需要长度外推或追求一流样本效率的现代文本 LLM——请使用 `rope-and-context-extension` 或 `nope-and-hybrid-irope`。\n- 图块网格长宽比动态变化的多分辨率 / AnyRes 视觉模型（请改用 2D RoPE 或 `multimodal-rope-mrope`，而非僵硬的 1D 查表）。"
+}

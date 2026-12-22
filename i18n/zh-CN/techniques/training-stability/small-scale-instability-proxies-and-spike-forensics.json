@@ -1,0 +1,37 @@
+{
+  "source_sha": "d84e64eb7139bd1f",
+  "name": "小规模不稳定代理压力测试与前沿 Loss 尖峰取证排查",
+  "summary": "将 OPT-175B、PaLM-540B 与 BLOOM-176B 的尖峰排障经验与 Wortsman 等人的代理协议落地为工程规范：在廉价小模型上刻意扫描激进高学习率，在启动前沿大训练前提前复现大规模注意力 Logit 暴涨与输出 Logit 漂移。",
+  "ai_guide": {
+    "tldr": "小模型在最优学习率下看着很平稳，放到千亿级却常在三周后突然炸掉！秘诀是在小模型上故意把学习率猛拉高 2–16 倍做“极限压测”，提前把隐患炸出来修好。",
+    "pain_point": "直接拿千亿大模型试错一次就要烧掉几百万美元。就像建跨海大桥前不能只在微风里测模型，必须把缩比模型送进狂风风洞里吹到极限——看哪套方案（如加 QK-Norm、Z-Loss、改 beta2=0.95）能扛住更高倍数的学习率不炸。",
+    "when_to_care": "在敲定任何架构、归一化或优化器改动、准备上大规模集群前必做的一步低成本体检；同时文中附带了线上突发 Loss 尖峰时的 6 步快速定因取证清单。"
+  },
+  "observations": [
+    {
+      "source_label": "大规模 Transformer 训练不稳定的小规模代理（Wortsman 等，ICLR 2024）",
+      "metric": "大规模不稳定现象的复现能力",
+      "delta": "在廉价 20M–1B 小模型上将学习率扫描至最优值的 2×–10×，忠实复现了前沿规模下的注意力 Logit 暴涨、输出 Logit 发散以及对 QK-Norm、Z-Loss 和 AdamW beta2/eps 的敏感性",
+      "notes": "证明小规模高学习率压测预测前沿鲁棒性的可靠度，远高于仅在最优代理学习率下跑单点实验。"
+    },
+    {
+      "source_label": "PaLM：基于 Pathways 扩展语言模型（Chowdhery 等，2022）",
+      "metric": "检查点回滚缓解尖峰",
+      "delta": "在 540B（780B Token）训练中记录了约 20 次 Loss 尖峰，定位为模型权重状态与特定数据批次的脆弱交互；回滚约 100 步并跳过约 200–500 个批次后恢复平滑训练",
+      "notes": "被跳过的相同批次在其他模型状态下并未触发尖峰，证伪了尖峰纯粹由“坏数据”导致的迷思。"
+    },
+    {
+      "source_label": "OPT：开源预训练语言模型（Zhang 等，2022）",
+      "metric": "人工干预次数",
+      "delta": "详细记录了 175B FP16 训练中的剧烈不稳定、梯度尖峰与频繁手工调学习率/裁剪/回滚/重初始化，直接推动业界全面转向 BF16 与自动化取证",
+      "notes": "暴露了 100B+ 规模下 FP16 动态损失缩放与激活范数失效的早期痛点。"
+    },
+    {
+      "source_label": "BLOOM：176B 开源多语言语言模型（Scao 等，2022）",
+      "metric": "BF16 训练稳定性",
+      "delta": "采用 BF16 与词嵌入 LayerNorm 避开了 OPT-175B 的 FP16 下溢/上溢尖峰，获得了极为平滑的 Loss 曲线（尽管后续研究指出词嵌入 LN 略微牺牲了部分零样本表现）",
+      "notes": "与 PaLM-540B、GLM-130B 并列的经典稳定性参照。"
+    }
+  ],
+  "body": "## 问题与动机\n\n每个前沿大模型团队最怕的噩梦就是：`100B+` 训练前三周曲线丝般顺滑，突然毫无征兆地炸出一个 `10x` Loss 尖峰甚至 NaN。更糟的是，朴素的小规模消融（`125M` 在最优学习率下）几乎**从不**出现尖峰——在烧掉数百万 GPU 小时前给了团队虚假的安全感！\n\n历史尖峰取证（OPT-175B、PaLM-540B、BLOOM-176B）确立了两条核心真相：\n1. 绝大多数 Loss 尖峰源于**脆弱的 `模型状态 × 数据批次` 偶发碰撞**与内部数值缓慢爬升（注意力 Logits、输出 `lm_head` Logits 或优化器二阶矩滞后）的叠加——极少只是单一“脏文档”导致。\n2. **Wortsman 等人（2024）**证明，只需在 `20M–300M` 廉价小模型上**刻意扫描激进的高学习率**（最优值的 `2× – 16×`）并监控内部 Logit/范数遥测而不单看 Loss，就能廉价复现这些前沿级失效模式！\n\n## 机制与从零架构\n\n### 1. 起飞前高学习率压力测试协议（Wortsman 等）\n为大规模训练锁定任何架构或优化器改动之前：\n1. 选取廉价代理模型（如 `50M–300M` 参数，跑 `5K–10K` 步）。\n2. 在对数间隔的 **5–7 个峰值学习率**（横跨预估最优 LR 的 `0.5×` 至 `16×`）上，对比**方案 A 与方案 B**（例如开启 vs 关闭 `qk-norm`、`z-loss` 或 `adam-beta2-095-eps-tuning`）。\n3. 对比四项核心指标：\n   - **最大稳定学习率**（`lr_max_safe`，零尖峰零发散的最高学习率）\n   - 每层**注意力峰值 Logit 幅度** `max(|Q K^T| / sqrt(d))`\n   - 输出 `lm_head` Logit 的 **z-norm** `mean(logsumexp(logits)^2)`\n   - **损失敏感曲线宽度**（`final_loss vs log(lr)` 的 U 形谷底越宽越平，在前沿规模下就越安全！）。\n\n### 2. 线上突发尖峰取证分诊清单\n始终保留最近步数的滚动环形遥测缓存，出事时几分钟内即可锁定根因，告别盲猜：\n- **注意力 Logit 尖峰**（`max |QK^T| > 50–100`）-> 启用 `qk-norm` 或 `logit-softcapping`。\n- **输出 Logit 漂移**（`logsumexp(logits)` 远离 `0`）-> 加入 `z-loss`。\n- **词嵌入梯度范数远大于主干块** -> 检查 `no_decay_embeddings` / `embedding-gradient-shrinking`。\n- **AdamW 梯度与二阶矩 RMS 比值飙升** -> 下调 `beta2`（`0.999 -> 0.95`）或微调 `eps`（`adam-beta2-095-eps-tuning`）。\n- **偶发性状态 × 批次碰撞** -> 执行 `batch-skipping-and-checkpoint-rollback`（回滚约 100 步并跳过约 200–500 批次）。\n- **Logits 正常却在单节点/单卡突发 NaN** -> 高度怀疑硬件静默数据损坏 / NCCL 比特翻转（`silent-data-corruption-and-straggler-mitigation`）。\n\n```python\nimport torch\n\n@torch.no_grad()\ndef log_stability_proxy_metrics(\n    logits: torch.Tensor,          # [B, L, V] output LM head logits\n    attn_logit_maxes: list[float], # max |Q K^T / sqrt(d)| recorded per layer\n    grad_norms_by_group: dict[str, float],\n) -> dict[str, float]:\n    lse = torch.logsumexp(logits.float(), dim=-1)\n    return {\n        \"lm_head_max_abs_logit\": float(logits.float().abs().max().item()),\n        \"lm_head_lse_mean\": float(lse.mean().item()),\n        \"lm_head_z_loss_raw\": float((lse ** 2).mean().item()),\n        \"attn_max_logit_global\": max(attn_logit_maxes) if attn_logit_maxes else 0.0,\n        \"embed_to_block_grad_ratio\": (\n            grad_norms_by_group.get(\"embed\", 0.0) / max(grad_norms_by_group.get(\"blocks\", 1e-8), 1e-8)\n        ),\n    }\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **精度/长程特有 Bug 的漏报风险：** 小规模 BF16 高学习率压测极擅长捕获*Logit 与优化器*类不稳定，但**可能漏掉**：\n  - 往往在 `100B–500B` Token 后才爆发的延迟性 **FP8/FP4 离群值放大**（参见 `smooth-swiglu-fp8-outlier-mitigation`）\n  - `100B+` 规模下的 FP16 动态范围溢出/下溢\n  - 分布式 NCCL/SDC 比特翻转或数据加载器断点恢复 Bug（`stateful-dataloader-resumption-bugs`）。\n- **绝不凭单一最优 LR 判断稳定性：** 方案 A 与方案 B 在 `lr = 3e-4` 时可能 Loss 完全一致，但方案 A 在 `lr = 6e-4` 就崩了，而方案 B 直到 `lr = 3e-3` 依然稳如泰山——放量到前沿规模时，方案 A 必然先炸！\n- **回滚步数不足导致带着“毒动量”续训：** PaLM-540B 的经典教训——跳过毒批次只有在回滚到**尖峰污染一二阶矩 `m, v` 之前**（约 100 步前）才有效；直接从尖峰后一步跳过批次继续跑仍会复发，因为受损的 AdamW 状态还留在内存里。\n\n## 超参数旋钮与安全默认值\n\n| 参数旋钮 | 安全默认值 | 常见范围 | 耦合与调优说明 |\n|---|---|---|---|\n| `proxy_lr_grid` | `[0.5x, 1x, 2x, 4x, 8x, 16x] * lr_opt` | 5–7 个对数间隔点 | 必须包含刻意压爆的失败点，才能量出安全裕度。 |\n| `proxy_steps` | `5K – 10K` 步 | `2K – 20K` 步 | 需足够长以暴露注意力与输出 Logit 的缓慢漂移。 |\n| `telemetry_window` | 每 `10–50` 步记录 | 环形缓存最近 `200` 步 | 事后取证的关键，同时不拖累正常吞吐。 |\n\n## 100 步冒烟测试\n\n1. 确认代理日志能记录**非零**的 `attn_max_logit_global`、`lm_head_z_loss_raw` 与 `embed_to_block_grad_ratio`，且不会每步触发 GPU-CPU 同步停顿（仅在 rank 0 每 `10–50` 步记录一次！）。\n2. 故意用 `100x` LR 跑一次必炸测试，确认发散与 `lm_head_max_abs_logit` 告警钩子能干净触发，再投入真实大训练。\n\n## 何时不该使用\n\n- **切勿**以为通过小规模 BF16 高学习率压测就保证多万亿 Token 的 **FP8/FP4** 训练零尖峰——必须叠加精度专项离群值/动态范围监控与定期金丝雀检查点！"
+}

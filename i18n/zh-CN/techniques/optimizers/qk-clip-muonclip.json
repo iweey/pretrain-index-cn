@@ -1,0 +1,19 @@
+{
+  "source_sha": "ab739eb0c7562e5c",
+  "name": "QK-Clip / MuonClip（优化步后注意力 Logit 权重重缩放）",
+  "summary": "在训练期间监控每个注意力头的最大注意力 logit（S_max），每当 S_max 超过阈值 tau 时，在优化器步后直接缩放该头的 Q 和 K 权重矩阵，从而在零推理开销下解决 Muon 万亿参数规模的注意力 logit 爆炸问题。",
+  "ai_guide": {
+    "tldr": "不用往模型结构里硬塞 QK-Norm 层，而是在每次优化器更新后“盯梢”每个注意力头的最大打分：谁超标了就按比例把它的 Q/K 权重轻轻往下拧一点，推理时完全零改动、零开销。",
+    "pain_point": "把 Muon 优化器扩到万亿参数（如 Kimi K2）时，正交更新会让注意力分数 `q·k` 飞快飙破 1000 导致训练崩盘。常规解法 QK-Norm 虽然稳，却要修改模型前向架构和线上推理内核（有时没法直接复用 DeepSeek-V3/MLA 现成推理引擎）。QK-Clip 就像给赛车加装的“维修区限速调校”而不是改发动机：训练时发现哪个头的最高分超过安全线 `tau=100`，就在更新权重后悄悄把对应 Q/K 权重乘以缩小系数拉回安全区；更妙的是，训练走过前 10% 之后权重衰减自然稳住了局面，它会自动退场不再触发。",
+    "when_to_care": "当你用 Muon 训练大规模（数十B到万亿参数）且希望保持**无 QK-Norm 的原生 MLA 或 GQA 推理图**（例如无缝兼容现有推理算子）时是必备利器；如果你本来就在每个注意力头都装了 QK-Norm，一般就不必再叠加 QK-Clip。"
+  },
+  "observations": [
+    {
+      "source_label": "Kimi K2: Open Agentic Intelligence（Moonshot AI）",
+      "metric": "loss_spikes_and_max_logit",
+      "delta": "在 tau=100 下跨越 15.5T Token 实现零训练 Loss Spike；早期裁剪了约 12.7% 的注意力头，并在约 70k 步后自然自动停用",
+      "notes": "小规模消融（3B 总参数 / 0.5B 激活 MoE）即便采用激进的 tau=30 也证实对收敛或下游基准的影响可忽略不计。"
+    }
+  ],
+  "body": "## 机制\n\n将 `muon-optimizer` 扩展至 `1T` 参数规模时暴露了一个严重的失效模式：稠密的正交化更新会迅速将 Softmax 前的最大注意力 logit `S_max = max_{i,j} (q_i · k_j / sqrt(d))` 推高至 `1,000` 以上，引发灾难性发散。与修改前向架构和推理计算图的 `qk-norm`，或修改 FlashAttention 内核的 `logit-softcapping` 不同，**QK-Clip** 是一种纯粹的**优化器期权重重缩放干预**：\n\n1. 在前向/注意力计算期间，追踪微批中每个注意力头的最大注意力分数 `S_max^h`（跨 DP rank 通过 `all_reduce(MAX)` 归约）。\n2. 在 Muon 更新步之后，对于每一个满足 `S_max^h > tau` 的注意力头 `h`，计算 `eta_h = tau / S_max^h < 1` 并直接缩放该头的 Query/Key 投影行：\n   - 标准 MHA/GQA：`W_q^h <- eta_h^alpha * W_q^h`，`W_k^h <- eta_h^(1 - alpha) * W_k^h`（通常 `alpha = 0.5`）。\n   - **MLA 特殊情况（来自 Kimi K2 的关键细节！）：** 因为 MLA 在所有头之间共享单个解耦 RoPE Key `k_R`，缩放 `W_KR` 会同时扰动*所有*头。因此，对于 MLA 的共享 RoPE 路径，仅对 `W_qR^h` 施加完整因子 `eta_h`（`alpha = 1.0`）而保持共享的 `W_KR` 不变，同时将 `sqrt(eta_h)` 均分给 `W_qC^h` 和 `W_uK^h`！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef apply_qk_clip_gqa(\n    w_q_heads: torch.Tensor,\n    w_k_heads: torch.Tensor,\n    s_max_per_head: torch.Tensor,\n    tau: float = 100.0,\n    alpha: float = 1.0,\n):\n    # w_q_heads: [n_q, head_dim, d_model], w_k_heads: [n_kv, head_dim, d_model]\n    # s_max_per_head: [n_q] (already all-reduced MAX across DP/CP ranks)\n    gamma = (tau / s_max_per_head.clamp(min=tau)).clamp(max=1.0)  # 1.0 when s_max <= tau\n    mask = gamma < 1.0\n    if not mask.any():\n        return\n    if alpha >= 1.0:\n        # Default for shared/MLA keys: apply full gamma to Q heads only, leaving K untouched\n        w_q_heads[mask] = w_q_heads[mask] * gamma[mask].view(-1, 1, 1)\n    else:\n        # Split rescaling between Q and grouped K heads (e.g. alpha=0.5 in MHA / per-group GQA)\n        n_q, n_kv = w_q_heads.size(0), w_k_heads.size(0)\n        group_size = n_q // n_kv\n        gamma_k = gamma.view(n_kv, group_size).min(dim=1).values\n        gamma_k_expanded = gamma_k.repeat_interleave(group_size)\n        k_scale = gamma_k_expanded.pow(1.0 - alpha)\n        q_scale = (gamma / k_scale).clamp(max=1.0)\n        w_q_heads[mask] = w_q_heads[mask] * q_scale[mask].view(-1, 1, 1)\n        k_mask = gamma_k < 1.0\n        w_k_heads[k_mask] = w_k_heads[k_mask] * gamma_k[k_mask].pow(1.0 - alpha).view(-1, 1, 1)\n```\n\n## 超参数旋钮与安全默认值\n\n- **`tau`：** `100B–1T` 生产训练取 `100.0`（Kimi K2 默认值）；小规模消融中 `30.0–50.0` 亦很安全，无明显质量损失。\n- **自动停用现象：** 预期 QK-Clip 会在训练前 `5–15%` 阶段（早期 logit 过冲期）频繁触发，随着权重衰减使表征范数稳定下来，后期被裁剪的头比例会自然降至 `0%`。\n\n## 100 步冒烟测试\n\n- 每步记录 `max(S_max)` 和 `fraction_heads_clipped`。确认 `max(S_max)` 稳定受限于 `~1.2 * tau` 附近或以下，并核实缩放前已在**所有 DP/CP rank** 上对 `S_max` 做了最大值归约，以免各数据并行副本的模型权重发生分叉！\n\n## 权衡、失效模式与规模表现\n\n- 需要从 FlashAttention 内核中额外暴露逐头 `max(Q K^T / sqrt(d))`（极小的 epilogue/辅助统计量，对推理权重或服务引擎零改动）。\n- 如果你已经在每个注意力头上启用了 `qk-norm`，通常不再需要 QK-Clip；QK-Clip 最闪光的场景是希望保留**无归一化的 MLA 或 GQA 推理图**（例如在不添加 QK-Norm 层的前提下直接匹配现有 DeepSeek-V3/MLA 推理内核）。"
+}

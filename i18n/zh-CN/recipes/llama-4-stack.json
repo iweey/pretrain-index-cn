@@ -1,0 +1,11 @@
+{
+  "source_sha": "88a7ab052843162b",
+  "name": "Llama 4（2025）原生多模态 MoE + iRoPE 技术栈",
+  "summary": "Meta 从稠密 Llama 3 全面转向早期融合原生多模态 MoE：交替排布 RoPE 与无位置编码 NoPE 层（iRoPE）、采用 FP8 训练，并从 2T 教师模型 Behemoth 在线共蒸馏出 Scout（16 专家、10M 上下文）与 Maverick（128+1 专家）。",
+  "ai_guide": {
+    "tldr": "Meta 告别纯稠密架构、转向稀疏 MoE 与原生图文视频融合的拐点之作：交替去掉部分层的位置编码（iRoPE）来突破千万字上下文，并用 2 万亿巨型老师在线蒸馏小而快的学生模型。",
+    "pain_point": "纯稠密模型做到 405B 后推理成本太高，而外挂视觉适配器的多模态方案又难以深度融通图文视频，此外纯 RoPE 在超长上下文外推时容易衰减。Llama 4 用 MoE 把激活参数定在 17B、用早期融合把视觉 Token 直接揉进主干、用 iRoPE 打破长度瓶颈，再借 2T Behemoth 在线蒸馏拉高小模型上限。",
+    "when_to_care": "如果你想了解 iRoPE（交错有无位置编码）实现超长上下文的思路，或者想对比超大教师模型在线 Logit 共蒸馏与原生早期多模态融合的工程实践，Llama 4 是关键参考。"
+  },
+  "body": "## 技术栈概览\n\nLlama 4 标志着 Meta 从稠密 Llama 3（`llama-3-stack`）全面转向稀疏、早期融合的原生多模态混合专家（MoE）模型，并结合 FP8 精度训练与教师模型共蒸馏。\n\n- **模型家族与稀疏度：**\n  - **Scout：** 109B 总参数 / 17B 激活参数，含 **16 个路由专家 + 1 个共享专家**，主打 10M Token 超长上下文与单卡 H100 量化部署。\n  - **Maverick：** 约 400B 总参数 / 17B 激活参数，含 **128 个路由专家 + 1 个共享专家**（稠密层与 MoE 层交替排布），主打 1M 上下文。\n  - **Behemoth（教师模型）：** 约 2T 总参数 / 288B 激活参数，含 16 个专家，作为 Scout 与 Maverick 的蒸馏教师。\n- **注意力与位置编码：** 采用 `nope-and-hybrid-irope`（**iRoPE**——将 RoPE 层与无位置编码的 NoPE 层交替排布），结合 `grouped-query-attention`、推理期对 NoPE 层施加温度缩放以实现极限长度泛化（Scout 号称支持高达 10M Token），以及 `qk-norm`。\n- **原生多模态融合：** 通过 `early-fusion-native-multimodal-chameleon` 与升级版 MetaCLIP 视觉编码器，将文本与视觉 Token 统一送入同一模型主干，在涵盖约 200 种语言的大规模文本、图像与视频混合语料上联合预训练。\n- **训练配方：** 采用 FP8 提升训练吞吐（Behemoth 在 32K GPU 上据报达约 390 TFLOPs/GPU）、海量 Token 预算（Scout 约 40T、Maverick 约 22T）、跨宽度/深度/批次大小的 **MetaP** 超参数迁移，以及基于加权软/硬目标损失的 Behemoth 在线 `pretraining-logit-distillation`。\n\n## 相比前代的核心差异\n\n- 采纳带共享专家及稠密/MoE 交替排布的稀疏 MoE（`fine-grained-and-shared-experts-moe`），将激活 FLOPs（17B）与总参数容量（109B–400B）彻底解耦。\n- 在前沿规模部署 `nope-and-hybrid-irope`，试图打破 RoPE 长度外推瓶颈并在 Scout 中宣称支持 10M Token 上下文。\n- 将早期融合原生多模态与来自 2T 教师模型的持续在线共蒸馏直接融入预训练主流程，而非事后外挂视觉适配器。\n\n## 已知未消融 / 混淆因素\n\n- 该系列以发布博客而非完整技术报告的形式公开：确切的路由均衡规则、优化器超参数、FP8 缩放粒度（已从 `techniques:` 中移除 `fp8-blockwise-training`；公开 FBGEMM 线索指向逐行/动态 FP8，而非经证实的 DeepSeek 式 `1×128`/`128×128` 分块 FP8）以及 MetaP 的完整公式均未完全披露。\n- Scout 与 Maverick 同时在专家数量（16 vs 128）、总参数量（109B vs 400B）、Token 预算（40T vs 22T）与层交替排布上存在差异，难以将 MoE 细粒度效应与数据预算差异干净分离。"
+}

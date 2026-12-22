@@ -1,0 +1,31 @@
+{
+  "source_sha": "c4f6b5e6b2f8f88e",
+  "name": "硬件感知稀疏视频 DiT 注意力（Sliding Tile / Sparse VideoGen / Radial Attention）",
+  "summary": "利用 3D 局部能量集中特性，通过块对齐 3D 滑动窗口（STA）、动态空间/时间头分类（Sparse VideoGen）或静态 O(n log n) 时空能量衰减掩码（Radial Attention，支持 4 倍更长视频），打破 30K–100K+ Token Video DiT 上的 O(N^2) 3D 全注意力算力墙。",
+  "ai_guide": {
+    "tldr": "视频里的大多数像素块其实只关心自己时空附近的邻居，但随便乱跳过计算会让 GPU 跑得更慢；这三类方法专门按照 GPU 的“整块搬砖”节奏来裁剪注意力，让超长高清视频推理大幅提速。",
+    "pain_point": "一段高清视频切成 10 万个 Token 后，全注意力要算 100 亿次两两关系，占掉总耗时 80% 以上。如果你按单个 Token 抠掉不重要的关系，GPU 的矩阵计算单元（Tensor Core）里全是不规则空洞，算得反而比全算还慢。就像快递按整箱装车才高效，STA、SVG 和 Radial Attention 都是把要算的注意力整齐打包成 64×64 或 128×128 的 GPU 硬件砖块，只搬满箱、空箱整箱跳过。",
+    "when_to_care": "推理或微调 30K–100K+ Token 的高清/长时长 Video DiT（如 Wan、HunyuanVideo、CogVideoX），希望大幅提速或将视频时长外推至 4 倍以上时。"
+  },
+  "observations": [
+    {
+      "source_label": "Sliding Tile Attention（Zhang 等，2025）",
+      "metric": "attention_kernel_speedup_and_quality",
+      "delta": "将 3D 滑动窗口直接对齐至 FlashAttention GPU Tile 边界，在不损失视频画质的前提下获得显著的墙钟 Tensor Core 加速，远胜朴素逐 Token 滑动窗口",
+      "notes": "证明逐 Token 的 3D 掩码会在部分掩码的 Tile 上浪费大量计算。"
+    },
+    {
+      "source_label": "Sparse VideoGen / SVG2（Xi 等，UC Berkeley，2025）",
+      "metric": "training_free_inference_acceleration",
+      "delta": "免训练地将注意力头动态分类为空间稀疏与时间稀疏模式，并在 SVG2 中进一步加入语义感知 Token 重排以实现更高的稀疏度恢复",
+      "notes": "利用了 Video DiT 注意力头在帧内结构与跨帧追踪之间的经验性分工。"
+    },
+    {
+      "source_label": "Radial Attention（Li 等，MIT，2025）",
+      "metric": "long_video_scaling_and_complexity",
+      "delta": "采用静态 O(n log n) 时空能量衰减注意力掩码，随时间距离呈指数缩小注意力窗口，支持生成长达 4 倍的视频",
+      "notes": "既可免训练使用，也可配合轻量 LoRA 适配以支持更长视频外推。"
+    }
+  ],
+  "body": "## 问题与动机\n\n采用 3D 全注意力（`3d-full-attention-and-mrope-video`）的现代 Video DiT 会将 5–20 秒高清视频切分为 **30K–100K+ 个 Token**。由于 `O(N^2)` 缩放，注意力迅速吞噬总单步延迟的 **>70–85%**。然而观察学到的注意力图会发现存在大量**冗余稀疏性**：\n- 大多数 Token 仅强烈关注自身周围紧凑的 3D 邻域（外加零星远距关键帧）。\n- 朴素的**逐 Token 3D 滑动窗口**在 GPU 上惨败：每个 FlashAttention Tile 都会塞满部分被掩码的位置，摧毁 Tensor Core 利用率，实际跑起来往往比稠密 FlashAttention *更慢*！\n\n三种互补的块稀疏设计重新拿回了近乎理想的硬件利用率：**Sliding Tile Attention（STA）**、**Sparse VideoGen（SVG / SVG2）** 以及 **Radial Attention**。\n\n## 机制与净室架构\n\n三者均严格将稀疏性对齐至 **GPU SRAM Tile 块**（例如 `B_M = 64/128`、`B_N = 64/128`）：\n\n1. **Sliding Tile Attention（STA）：** 将 3D 潜在 Token `(T, H, W)` 重新排列为连续的 **3D Tile** `(t_tile, h_tile, w_tile)`，使其展平体积恰好等于算子块大小。每个 Query Tile *稠密地*关注一个局部 3D 立方体内的 Key/Value Tile——确保**每个保留的 Tile 达到 100% 稠密 Tensor Core 算力、0% 填充浪费**。\n2. **Sparse VideoGen（SVG / SVG2）：** 在线采样少量 Query 对每个注意力头进行剖析，将其分类为**空间头（Spatial）**（主要关注同一帧 `t` 内部）或**时间头（Temporal）**（主要关注跨帧同一 `(h, w)` 坐标），并将每个头路由至对应的块稀疏布局（在 SVG2 中，还在分块前按语义重排 Token）。\n3. **Radial Attention（`O(n log n)`）：** 将 Video DiT 注意力质量建模为随时间距离 `|t_i - t_j|` 呈指数衰减。定义一个**静态对角带状掩码**，空间/Token 预算随距离呈几何级衰减——在对角线附近（`|Δt| = 0`）全稠密，在距离带 `1, 2, 4, 8, ...` 处窗口密度逐级减半——实现渐近 `O(N log N)` 计算量并支持生成 **4× 更长视频**。\n\n```python\nimport torch\n\ndef build_radial_block_mask(num_frames: int, blocks_per_frame: int, device=\"cuda\") -> torch.Tensor:\n    \"\"\"Conceptual static Radial Attention block mask (True = compute full SRAM tile).\"\"\"\n    total_blocks = num_frames * blocks_per_frame\n    b_idx = torch.arange(total_blocks, device=device)\n    frame_id = b_idx // blocks_per_frame                                # [B_tot]\n    in_frame = b_idx % blocks_per_frame                                 # [B_tot]\n\n    df = (frame_id[:, None] - frame_id[None, :]).abs()                  # temporal distance\n    # Band 0 (same frame) is always dense; spatial group size halves geometrically as temporal distance doubles\n    keep = (df == 0)\n    max_band = int(df.max().item()) if total_blocks > 0 else 0\n    band = 1\n    while band <= max_band:\n        in_band = (df >= band) & (df < 2 * band)\n        # Halve kept blocks per row each band (e.g., 16 -> 8 -> 4 -> 2 -> 1 for 16 blocks/frame)\n        group_size = max(1, blocks_per_frame // (2 * band))\n        keep_far = (in_frame[:, None] // group_size) == (in_frame[None, :] // group_size)\n        keep |= (in_band & keep_far)\n        band *= 2\n    return keep                                                         # [B_tot, B_tot] bool\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **逐 Token 掩码会扼杀 MFU：** 给 `torch.nn.functional.scaled_dot_product_attention` 传入稠密布尔 `[N, N]` 掩码既带来*零* FLOP 加速，还会引入*额外*显存开销！你**必须**将块稀疏索引传给 `FlexAttention`（`block_mask`）、Triton 或 ThunderKittens/FlashAttention 块稀疏算子（`flex-attention-and-regional-compile`）。\n- **3D Tile 重排要求（STA）：** 标准行优先展平 `[t, h, w]` 会把空间相邻的 3D 邻居打散在相距甚远的内存地址上。在 QKV 注意力之前，你必须物理重排 Token 为 Tile 优先序（随后反重排，或让整个 DiT 全程保持 Tile 优先布局！）。\n- **长距身份丢失与镜头切换：** 如果免训练稀疏度设得过于激进（例如在*所有*头上设置 `>85–90%` 稀疏度），虽然流畅单镜头运动看似正常，但当主体出画再入画或经历硬切镜头时，物体恒常性会崩坏。务必让早期/高噪声扩散步，或指定的“稠密汇聚（dense sink）”层以及文本交叉注意力 Token 保持 **100% 稠密**。\n- **文本 Token 必须始终全局可见：** 切勿在 MMDiT 联合自注意力中用时空滑动窗口掩码掉文本条件 Token；应将文本 Token 追加为所有视频 Query 永久可见的全局前缀/后缀 Tile。\n\n## 旋钮与超参数\n\n| 旋钮 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `tile_shape`（STA） | 匹配 GPU SRAM 块（`64`–`128` Token） | 保障稠密 Tensor Core Tile 利用率。 |\n| `dense_warmup_steps` | 前 `10–25%` 去噪步 | 早期全局构图形成极度依赖完整全局注意力。 |\n| `text_token_mask` | 始终全局 / 不掩码 | 防止 MMDiT 联合注意力中的提示词遵循度下降。 |\n| `target_sparsity` | 按层/按头校准 | 缺乏轻量 LoRA 调优时，过激稀疏会伤害摇镜与切镜间的身份一致性。 |\n| `lora_adapt`（Radial） | 可选轻量 LoRA | 解锁超越基础训练分辨率的干净 4× 长度外推。 |\n\n## 100 步冒烟测试\n\n1. **算子块稀疏验证：** 在 `N = 32K–64K` Token 上对比稠密 FlashAttention 基准测试前向+反向墙钟步耗时——确认获得真实的墙钟加速（而非因掩码开销反而变慢！）。\n2. **全局文本 Token 健全性检查：** 验证块掩码中文本 Token 所在的行与列全部为 `100% True`（零提示词连接被丢弃）。\n3. **运动主体质量检查：** 生成一段主体从左向右穿过遮挡物的视频片段；确认主体身份一致性在稀疏掩码下依然稳固。\n\n## 何时不要使用\n\n- **短时长/低分辨率视频片段（`N < 8K` Token）：** 在短序列上，块掩码构建与索引开销会抵消掉相比高度融合的稠密 FlashAttention 的全部加速收益。\n- **小规模世界模型需要与稠密因果训练逐比特一致时：** 对于无论时长多少每步均为固定显存（`O(1)`）的流式因果生成，请结合或改用 `framepack-context-packing-long-video`。"
+}

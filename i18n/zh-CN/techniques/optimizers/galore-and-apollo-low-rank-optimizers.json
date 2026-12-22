@@ -1,0 +1,25 @@
+{
+  "source_sha": "340ed3349f5d0f6f",
+  "name": "低秩梯度投影优化器（GaLore 与 APOLLO）",
+  "summary": "实现大幅降低优化器状态显存的全参数 LLM 训练（不同于冻结基座的 LoRA）：GaLore 将 AdamW 矩状态存储在定期更新的 SVD 梯度子空间中，而 APOLLO 用纯随机投影加结构化缩放取代昂贵的 SVD，以接近 SGD 级别的显存达到 AdamW 级别的质量。",
+  "ai_guide": {
+    "tldr": "不用像 LoRA 那样冻住原模型权重，而是把 AdamW 庞大的“梯度历史账本”投影压进一个极小的低维子空间里记账，让你在单张消费级显卡上也能做全参数大模型预训练。",
+    "pain_point": "训练一个 7B 模型时，光 AdamW 的主权重和动量/方差账本就要吃掉约 84GB 显存，普通显卡根本塞不下；而 LoRA 虽然省显存，却把权重锁死在低秩小笼子里，从零预训练效果打折。GaLore 就像每隔 200 步用高清扫描仪（SVD）找出最关键的几个主方向，只在这几个方向上记 Adam 账本，定期换方向所以权重依然能跑遍全空间；APOLLO 更聪明——连耗时的 SVD 扫描都省了，直接拿随机投影估算出每个通道该放大多少倍，再乘回原始满秩梯度，用近乎 SGD 的显存打出 AdamW 的效果。",
+    "when_to_care": "在单卡/消费级显存（如 24GB 显卡训 7B）或严重受限于优化器 HBM 的小规模算力环境中是救命稻草；但在显存充裕、已开启 FSDP/ZeRO 分片的多机 H100/B200 集群上，直接用分片 AdamW（或 8-bit 状态/Muon）往往更快更省心。"
+  },
+  "observations": [
+    {
+      "source_label": "GaLore: Memory-Efficient LLM Training by Gradient Low-Rank Projection（Zhao et al., ICML 2024）",
+      "metric": "optimizer_memory_and_val_perplexity",
+      "delta": "将优化器状态显存削减高达 65.5%（配合 8-bit 量化高达 82.5%），同时在 60M–1B 与 7B 预训练中紧密匹配满秩 AdamW 的验证困惑度",
+      "notes": "与 LoRA 的关键区别：由于低秩 SVD 子空间每隔 `T` 步轮换一次，模型权重始终保持满秩更新。"
+    },
+    {
+      "source_label": "APOLLO: SGD-like Memory, AdamW-level Performance（Zhu et al., 2024）",
+      "metric": "memory_throughput_and_val_perplexity",
+      "delta": "利用纯随机投影 + 通道/张量级缩放消除了 GaLore 的 SVD 开销；APOLLO-Mini（秩-1）达到 SGD 级别的优化器显存，并通过增大批量实现高达 3 倍的吞吐量提升",
+      "notes": "结构化缩放去除了 AdamW 中冗余的逐元素自适应性，同时保持更新本身是满秩的。"
+    }
+  ],
+  "body": "## 问题与动机\n\n对于一个 BF16 的 7B 参数模型，还没存任何一张激活张量，AdamW 的 FP32 主权重加上一阶/二阶矩（`m, v`）就要消耗约 `84 GB` 显存。像 LoRA 这样的参数高效微调适配器通过冻结基础权重来缩减显存，但这会把优化限制在低秩流形上，损害从零开始的预训练效果。**GaLore** 和 **APOLLO** 在保留**全参数训练**的同时，将 AdamW 的优化器状态严格存放在一个紧凑的低秩子空间中（`r << min(m, n)`）。\n\n## 机制与净室架构\n\n- **GaLore（Adam 矩状态的 SVD 子空间投影）：**\n  1. 给定梯度 $G_t \\in \\mathbb{R}^{m \\times n}$（$m \\le n$），每隔 `T = 200` 步通过 SVD 计算前 $r$ 个左奇异向量 $P_t \\in \\mathbb{R}^{m \\times r}$。\n  2. 将梯度投影到低秩子空间：$R_t = P_t^T G_t \\in \\mathbb{R}^{r \\times n}$。\n  3. 仅在极小的 $[r, n]$ 张量（`m_r, v_r`）上运行标准 AdamW，得到 $\\tilde{R}_t$。\n  4. 投影回完整形状并缩放：$\\Delta W_t = -\\eta_t \\cdot \\alpha \\cdot P_t \\tilde{R}_t$。\n  （由于 $P_t$ 定期轮换，权重可以遍历 $\\mathbb{R}^{m \\times n}$ 的完整秩空间。）\n\n- **APOLLO（免 SVD 随机投影 + 结构化缩放）：**\n  观察到 AdamW 的更新主要起结构化学习率缩放器（`channel-wise` 或 `tensor-wise`）的作用，而不需要精确的逐元素旋转。它通过廉价的**随机矩阵** $P$ 投影 $G_t$（每隔 `T` 步刷新，**零 SVD！**），在低秩空间跑 Adam 得到 $\\tilde{R}_t$，计算每个通道上 $\\tilde{R}_t$ 与 $R_t$ 的范数比值（在 `r = 1` 的 **APOLLO-Mini** 中则是标量张量级比值），然后直接缩放**原始满秩梯度 $G_t$**！\n\n```python\nimport torch\n\n@torch.no_grad()\ndef apollo_channelwise_update(\n    G: torch.Tensor,               # [m, n] full gradient (assume m <= n)\n    P: torch.Tensor,               # [r, m] random projection matrix (no SVD!)\n    m_low: torch.Tensor,           # [r, n] low-rank Adam first moment\n    v_low: torch.Tensor,           # [r, n] low-rank Adam second moment\n    step: int,\n    beta1: float = 0.9,\n    beta2: float = 0.999,\n    eps: float = 1e-8,\n    scale: float = 1.0,\n) -> torch.Tensor:\n    R = P @ G                      # [r, n]\n    m_low.mul_(beta1).add_(R, alpha=1.0 - beta1)\n    v_low.mul_(beta2).addcmul_(R, R, value=1.0 - beta2)\n    bc1 = 1.0 - beta1 ** step\n    bc2 = 1.0 - beta2 ** step\n    R_tilde = (m_low / bc1) / ((v_low / bc2).sqrt() + eps)  # [r, n]\n\n    # Channel-wise scaling ratio applied directly to FULL-RANK gradient G\n    col_ratio = R_tilde.norm(dim=0, keepdim=True) / R.norm(dim=0, keepdim=True).clamp_min(1e-8)\n    return scale * (G * col_ratio)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **GaLore SVD 耗时停顿陷阱：** 每隔 200 步同时对所有二维矩阵运行 FP32 `torch.linalg.svd` 会造成肉眼可见的周期性步停顿（而且病态的 BF16 矩阵还可能直接崩溃）。务必在做 SVD 前转为 FP32 并跨层错峰更新，或者干脆改用 **APOLLO**（零 SVD）。\n- **缩放因子 `alpha` / `scale` 影响巨大：** 由于反投影或缩放会改变更新范数，GaLore 在预训练时使用 `scale = 0.25`（配合调优后的 LR）；配错 `scale` 会悄悄让有效学习率偏移 `4x`。\n- **词嵌入、LM Head 与一维归一化层保留标准 AdamW：** 低秩投影仅严格用于隐藏的二维注意力/MLP 线性矩阵。对词嵌入或 RMSNorm 向量做投影会破坏罕见 Token 的收敛。\n- **分布式 ZeRO/FSDP 提示：** 在优化器状态本就按 `1/N` 分片到几十张 GPU 的多节点集群上，`quantized-optimizer-states-8bit` 或标准 BF16/FP32 AdamW 避免了所有投影开销，通常在“实际耗时到目标 Loss”上更胜一筹。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 常见范围 | 耦合与重调说明 |\n|---|---|---|---|\n| `rank`（`r`） | `128 – 256`（GaLore/APOLLO），`1`（APOLLO-Mini） | `1 – 512` | 提高 `r` 可线性增加状态显存以抹平与完整 AdamW 的微小差距。 |\n| `update_proj_gap`（`T`） | `200` 步 | `100 – 500` | 太小会因 SVD 拖慢 GaLore；太大会导致子空间陈旧。 |\n| `scale`（`alpha`） | `0.25`（GaLore 预训练）/ `1.0`（APOLLO）/ `sqrt(128)`（APOLLO-Mini, `r=1`） | `0.1 – 1.0`（`r=1` 可至 `sqrt(128)`） | 直接乘在投影矩阵的有效学习率上；APOLLO-Mini（`arXiv:2412.05270`）使用 `scale = sqrt(128)` 来补偿秩-1 投影。 |\n| `proj_type` | `\"std\"`（较短维度一侧） | `\"std\"`, `\"right\"`, `\"left\"` | 始终沿矩阵较小的维度投影以最小化显存。 |\n\n## 100 步冒烟测试\n\n1. 在第 5 步后打印 CUDA 峰值显存分配（`torch.cuda.max_memory_allocated()`）并与标准 AdamW 对比：验证确实达到了预期的 `50%–85%` 优化器状态缩减（没有不小心在被投影参数上残留全尺寸 `m, v` 缓冲区）。\n2. 确认所有被投影层的 `torch.isfinite(col_ratio).all()`（APOLLO）或 SVD 奇异向量有限性（GaLore）。\n3. 验证跨越多次投影更新后，权重更新具有满数值秩（没有被困在秩-`r` 流形中）。\n\n## 何时不要使用\n\n- 在 HBM 显存本身就远高于“模型+优化器”需求的大型多节点 GPU 集群上**不要**使用 GaLore 或 APOLLO——全量 AdamW 或 `muon-optimizer` / `dion-and-dion2-distributed-orthonormalized` 收敛更干净，且零投影调参成本。\n- 避免将其应用于词嵌入、LM Head 或小型一维参数。"
+}

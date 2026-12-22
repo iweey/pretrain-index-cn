@@ -1,0 +1,19 @@
+{
+  "source_sha": "fd3db00672a007b1",
+  "name": "训练中期词嵌入/lm_head 解绑与稀疏逐行更新",
+  "summary": "针对规模庞大的 V × d 输入/输出词表矩阵的两项实战优化技巧：在训练前期共享词嵌入、约 2/3 进度时解绑 lm_head 以免费获得容量特化收益；以及仅对当前 batch 命中的词嵌入行执行稀疏更新，大幅削减 AdamW 显存带宽与 GPU 间 All-Reduce 通信量。",
+  "ai_guide": {
+    "tldr": "中小模型前半程让“读入字典”和“写出字典”共用同一份权重加速起步，后半程拆家分治各自精进；同时每步只更新这一批句子里真正出现过的词，别白白扫描整本大字典。",
+    "pain_point": "大词表（比如 128K–256K）的输入嵌入和输出投影矩阵非常庞大。对于小模型来说，一开始就拆成两张表会导致冷门词学得很慢；但如果一直绑死到终点，又会束缚模型后期区分“理解这个词”和“预测下一个词”的几何结构。更糟的是，标准 AdamW 每一步都会把 256K 行全部读写一遍并做权重衰减，哪怕这一步只用到了其中 2% 的词，就像全班 200 人只有 5 个人交了作业，老师却每节课把 200 份空卷子全批改并扣一遍分。中期解绑 + 稀疏行更新正好把这两笔冤枉账全省下来。",
+    "when_to_care": "当你训练 3B 以下的高效小模型（如 speedrun 或端侧模型）想兼顾前期收敛速度与后期最终精度，或者使用超大词表 / 千万级哈希 n-gram 查表（如 Engram）导致优化器开销和跨卡通信成为瓶颈时非常有用。"
+  },
+  "observations": [
+    {
+      "source_label": "modded-nanogpt 2025-2026 Speedrun 技巧（中期解绑 + 稀疏行更新）",
+      "metric": "wall_clock_and_val_loss",
+      "delta": "在训练约 2/3 处解绑 embed 与 lm_head + 将 embed/lm_head 梯度累积 2-4 步 + 稀疏逐行更新（仅触碰活跃行，beta1=0，每行一个标量二阶矩 v），削减了单步开销并改善了最终验证集 Loss",
+      "notes": "标记为 T4 实践者经验，因为 7B-70B 规模下精确的对照消融仍然稀缺，不过标准大模型（Llama 3 8B+、DeepSeek-V3）本就从第 0 步起解绑，而小模型（<3B）通常从第 0 步起全程绑定。"
+    }
+  ],
+  "body": "## 机制\n\n词嵌入矩阵 `W_emb` 和输出反嵌入矩阵 `W_lm`（形状 `[V, d]`，例如 `128K × 4096` 单张表就高达 `524M` 参数！）的动力学行为与 Transformer 隐藏层矩阵截然不同：\n1. **前期绑定 → 后期解绑（`< 3B` 模型的两全其美之策）：** 早期绑定 `W_lm = W_emb` 能加速表征冷启动，因为哪怕某个词元没有作为输入出现，它在每一步也都会从 `lm_head` 的 softmax 中收到稠密梯度！然而到了训练后期，输入语义空间与输出下一词预测的几何结构开始分化——**在约 60–70% 训练进度处将 `W_lm` 从 `W_emb` 克隆并解绑**，能让两者在冷却期（cooldown）干净地各自特化，而无需承受早期的冷启动拖累！\n2. **稀疏逐行更新（对超大词表及 `engram-and-hashed-ngram-memory` 至关重要）：** 在单个训练步内，`256K` 词表或 `84M` 行 n-gram 表中只有极小比例的行会出现在当前 batch 中。运行稠密 AdamW 会每一步都把**每一行未命中的参数**扫一遍并施加权重衰减！只追踪 `unique(input_ids)` 命中的活跃行（`beta1 = 0`，每行仅维护 1 个标量二阶矩，每隔 `k = 2–4` 步在 GPU 间稀疏同步）可大幅削减词嵌入优化器的显存与通信开销。\n\n## 极简从零实现伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef untie_lm_head_mid_run(embed_weight: torch.nn.Parameter, lm_head: torch.nn.Linear):\n    # Call once at ~66% of training (remember to register the new parameter with the AdamW optimizer!)\n    lm_head.weight = torch.nn.Parameter(embed_weight.detach().clone())\n```\n\n## 超参数旋钮与安全默认值\n\n- **模型规模法则：** `~3B` 以下建议起步绑定，并可选在 `~66%`（WSD 冷却阶段之前）解绑；`~7B` 以上直接从第 0 步解绑（此时 `W_emb` 和 `W_lm` 占比已 `< 8%`）。\n- **独立的词嵌入学习率：** 即使在隐藏层矩阵上使用 `muon-optimizer`，词嵌入和 `lm_head` 也**必须**使用 `adamw-decoupled` 并配备独立调优的学习率（在小初始化的 speedrun 配置中往往比主干高 `10×–20×`，而在标准 `mup-and-completep` 下通常为 `1× base_lr`）。\n\n## 100 步冒烟测试\n\n- 在训练中期执行解绑后，立即验证 `id(embed.weight) != id(lm_head.weight)`，**并且**确认新的 `lm_head.weight` 已加入 `optimizer.param_groups`（忘记把新克隆出来的 Parameter 注册进优化器，会导致 `lm_head` 在剩余训练中悄悄被冻结！）。\n\n## 权衡、失效模式与规模行为\n\n- 解绑会给模型检查点和推理 HBM 额外增加 `V * d` 参数量（在 `V=128K, d=4096` 时约为 `0.5B`），这对端侧 `1B` 级别模型影响显著（例如 Llama 3.2 1B/3B 和 Gemma 2/3 为了省下 ~250M–500M 推理参数而全程保持绑定）。\n"
+}

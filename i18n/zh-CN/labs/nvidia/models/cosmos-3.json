@@ -1,0 +1,11 @@
+{
+  "source_sha": "0a473e877ff9883a",
+  "title": "Cosmos 3 —— 面向物理 AI 的全模态 Mixture-of-Transformers 世界模型",
+  "summary": "NVIDIA 基于 OpenMDW-1.1 协议发布的 Cosmos 3 家族，在单一 Mixture-of-Transformers（MoT）世界模型中统一建模语言、图像、视频、音频与动作序列，并配套推出 Cosmos Policy 潜帧控制与交互式世界仿真。",
+  "ai_guide": {
+    "tldr": "Cosmos 3 是 NVIDIA 为机器人和自动驾驶等“物理 AI”打造的全模态世界模型，不再分别训视频模型、语音模型和动作模型，而是把看、听、说和动手全部装进同一个统一大脑里。",
+    "pain_point": "以前做具身智能和机器人仿真，往往得拼装一堆各自为战的模型：一个看图、一个预测未来视频、再外接一个独立的控制策略把视频翻译成机械臂动作，中间既容易掉帧脱节，又很难做闭环推演。好比学开车时眼睛看路、耳朵听声、脑子想交规、手脚打方向盘本来就是一体的——Cosmos 3 用 Mixture-of-Transformers（MoT）把文本、音视频和动作序列全部当作平等的一等公民放进同一套架构里联合建模，甚至能直接把视频预测模型微调成机器人控制策略（Cosmos Policy）。",
+    "when_to_care": "当你涉足具身智能、机器人 VLA / 世界动作模型（WAM）、物理世界交互式仿真器，或者想了解 Mixture-of-Transformers（MoT）如何在多模态物理动力学建模中取代传统分立预测器时，Cosmos 3 系列是重要的开源基准。"
+  },
+  "body": "## 架构 / 硬件细节\n\n于 GTC Taipei 发布（2026 年 5 月 31 日；技术报告 `arXiv:2606.02800` 发布于 2026 年 6 月 1 日），**Cosmos 3** 是 NVIDIA 面向物理 AI 与机器人领域推出的开源权重（**OpenMDW-1.1**）前沿全模态世界基础模型家族。\n\n- **统一 Mixture-of-Transformers（MoT）：** 在单一 MoT 架构内联合建模**语言、图像、视频、音频与动作序列**，而非各自独立的单模态预测器。\n- **已发布权重（2026 年 12 月更新）：** 随 `github.com/nvidia/cosmos` 开源代码一并提供分档位模型权重，包括 `Cosmos3-Super`、`Cosmos3-Edge` 与 `Cosmos3-H-Dreams`。\n- **Cosmos Policy（`arXiv:2601.16163`，2026 年 1 月）：** 展示通过**潜帧注入（latent frame injection）**在不修改任何网络架构的前提下，对 `Cosmos-Predict2` 进行单阶段后训练即可转化为视觉运动控制与规划策略（`github.com/NVlabs/cosmos-policy`）。\n- **交互式世界仿真（`arXiv:2611.06627`，2026 年 11 月）：** 将 Cosmos 世界建模拓展至面向物理 AI 环境的闭环交互式仿真。\n\n## 相比上一代的关键预训练差异\n\n- **单模态分词器/预测器 → 统一全模态 MoT：** Cosmos 1（`arXiv:2501.03575`）聚焦于 Haar 小波/FSQ 视觉分词以及彼此分离的 Predict/Transfer/Reason 模型；而 Cosmos 3 将感知、音频、语言、视频生成与机器人动作统一收归于单个 Mixture-of-Transformers 主干之下。\n- **具身动作原生融入：** `Cosmos Policy` 与 `Cosmos 3` 直接把动作序列与视觉动力学并列视为一等建模目标，显著缩小了视频世界建模与真实机器人执行之间的鸿沟。\n\n## 信息披露边界\n\n- **已验证（`T2`–`T3`）：** GTC Taipei 官方新闻稿、三篇 arXiv 论文（`2601.16163`、`2606.02800`、`2611.06627`）、开源代码库（`nvidia/cosmos`、`NVlabs/cosmos-policy`）、研究主页以及 OpenMDW-1.1 开源协议。\n- **未披露：** 内部集群 GPU 数量、总训练 FLOPs/小时数，以及 `Cosmos3-Super`、`Cosmos3-Edge` 与 `Cosmos3-H-Dreams` 确切的私有机器人/仿真数据配比。"
+}

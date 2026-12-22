@@ -1,0 +1,25 @@
+{
+  "source_sha": "3001dcf541c747a2",
+  "name": "FP32 精度孤岛与参数组权重衰减排除掩码",
+  "summary": "论文公式中极少明写但决定复现成败的工程卫生清单：强制将 RMSNorm、RoPE 频率、MoE 路由、交叉熵归约与数据并行梯度归约锁定在 FP32 精度，同时严格将一维归一化参数、偏置以及常见词嵌入排除在权重衰减之外。",
+  "ai_guide": {
+    "tldr": "哪怕整网都开着 BF16/FP8 跑得飞快，也有 7 个“娇贵环节”必须锁死在 FP32 高精度，且绝不能对 RMSNorm 缩放权重和偏置加权重衰减。",
+    "pain_point": "新手复现论文时最常遇到“代码看着一模一样，Loss 却差 0.05 或一万步炸掉”，八成是把整个模型一股脑转成 BF16，或者把 `model.parameters()` 直接塞进 `AdamW(weight_decay=0.1)`——把 `RMSNorm.weight` 往 0 衰减等于不断把网络输出越拧越小！",
+    "when_to_care": "这是写任何大模型预训练代码第 1 天就该落地的通用工程护栏：算力开销不到 1%–2%，却能消灭绝大多数诡异数值回退和无故发散。"
+  },
+  "observations": [
+    {
+      "source_label": "DeepSeek-V3 技术报告（FP32 累加与精度孤岛）",
+      "metric": "静默数值 Bug 防护",
+      "delta": "在 671B MoE（37B 激活）14.8T Token 训练中，将词嵌入、输出头、门控路由、归一化算子与优化器状态保留在更高精度（FP32/BF16），并将 FP8 矩阵乘累加至 FP32",
+      "notes": "跨开源代码库（OLMo-core、Megatron-LM、TorchTitan 以及 SSM 的 A_log/dt_bias 配方）总结的 7 项通用工程清单记作 T4 实战经验。"
+    },
+    {
+      "source_label": "2 OLMo 2 Furious（词嵌入与一维参数的权重衰减）",
+      "metric": "训练稳定性与词嵌入范数",
+      "delta": "在 7B–32B（4T–6T Token）训练中，OLMo 2 明确将一维归一化/偏置参数以及词嵌入层全部排除在权重衰减之外（此前观察到对稀疏词嵌入施加 WD 会引发词嵌入范数坍缩）",
+      "notes": "注：部分配方（如 Llama/GPT-3）会对词嵌入施加 WD，但几乎没有任何前沿配方会对一维 RMSNorm gamma 权重施加 WD！"
+    }
+  ],
+  "body": "## 机制\n\n“为什么我的复现比论文差 0.05 Loss，或者跑到第 15,000 步就突然尖峰？”最常见的原因之一，就是盲目把整个模型套进 `torch.bfloat16`，或者把 `model.parameters()` 当作一整坨扁平列表直接丢给 `AdamW(weight_decay=0.1)`。\n\n**7 大强制 FP32 精度孤岛（即便在 BF16 / FP8 / FP4 训练中也必须保留）：**\n1. **RMSNorm / LayerNorm 方差归约：** 先 `x.float().pow(2).mean(...)` 再转回低精度。\n2. **RoPE 的 `inv_freq`、`position_ids`、`cos`、`sin` 生成：** BF16 在位置超过 `256` 后连整数都会舍入出错，直接毁掉 `>16K` 长上下文！\n3. **最终交叉熵与 `z-loss` 的 `logsumexp` 归约：** 在分块 CE 内部始终先将 Logits 转成 FP32。\n4. **MoE 路由门控 Logits、Softmax/Sigmoid 与动态负载偏置：** 参见 `aux-loss-free-moe-balancing`。\n5. **分布式 DP/FSDP 梯度 Reduce-Scatter / All-Reduce：** 设 `reduce_dtype=torch.float32`（尤其在 `DP >= 64` 时）。\n6. **主权重（或随机舍入）与 Adam 二阶矩 `v_t`：** 除非明确采用 DeepSeek-V3 验证过的 BF16 动量配方。\n7. **残差流混合权重 / Sinkhorn-Knopp / SSM `A_log` 与 `dt_bias`：** 指数衰减类参数一旦截断成 BF16 极易爆炸或彻底冻结。\n\n**权重衰减排除掩码（Weight-Decay Exclusion Mask）：**\n- **永远设 `wd = 0.0`：** 所有一维参数（`p.ndim < 2`：RMSNorm `gamma`、偏置 `bias`、标量混合系数、SSM `A_log`/`dt_bias`、MoE 路由偏置）。把 `RMSNorm.weight` 往 `0` 衰减会不断压扁子层输出并与残差缩放对抗！\n- **通常设 `wd = 0.0`（按你的规模实测）：** 词嵌入层（OLMo 2 / `modded-nanogpt` 均排除词嵌入，因为低频生僻词在没有对应梯度更新的每一步都会被权重衰减白白缩水！）。\n\n## 极简从零实现伪代码\n\n```python\ndef split_decay_param_groups(model, weight_decay: float = 0.1, decay_embeddings: bool = False):\n    decay, no_decay = [], []\n    for name, p in model.named_parameters():\n        if not p.requires_grad:\n            continue\n        is_emb = \"embed\" in name or \"wte\" in name or \"tok_embeddings\" in name\n        if p.ndim < 2 or name.endswith(\".bias\") or (is_emb and not decay_embeddings):\n            no_decay.append(p)\n        else:\n            decay.append(p)\n    return [\n        {\"params\": decay, \"weight_decay\": weight_decay},\n        {\"params\": no_decay, \"weight_decay\": 0.0},\n    ]\n```\n\n## 超参数旋钮与安全默认值\n\n- 训练启动时打印 `decay` 与 `no_decay` 两组中完整的参数名称列表，并显式断言 `decay` 组里出现**零个** `norm` 或 `bias` 参数！\n\n## 100 步冒烟测试\n\n- 训练 1,000 步后检查 `RMSNorm.weight.mean()`：它应稳稳停在 `1.0` 附近（如果持续掉向 `0.7` 或 `0.5`，说明某个归一化权重不小心掉进了 `decay` 参数组！）。\n\n## 权衡、失效模式与规模行为\n\n- 将这 7 处标量/归约孤岛保持在 FP32 仅消耗 **<1%–2% 总 FLOPs**，却能从 `124M` 到 `1T` 全尺度拦住绝大多数静默数值劣化。"
+}

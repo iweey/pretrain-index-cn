@@ -1,0 +1,31 @@
+{
+  "source_sha": "34530d4ee55604a2",
+  "name": "保方差初始化演进谱系（Xavier → Kaiming → GPT-2 残差缩放 → 零输出初始化）",
+  "summary": "神经网络权重初始化的历史演进脉络：从保持扇入/扇出方差的 Xavier/Kaiming 初始化，到按深度缩放残差输出投影（GPT-2 的 1/sqrt(2L)），再到 μP 与现代极速刷榜中采用的零初始化输出投影。",
+  "ai_guide": {
+    "tldr": "给刚出生的神经网络选好“初始体重”：既不能大到信号越传越炸，也不能小到信号传几层就哑火；到现代大模型更是直接把残差出口和分类头设为 0，让第 0 步干干净净零噪声起步。",
+    "pain_point": "神经网络层数一多，每层矩阵乘法就像一次“传话游戏”：如果初始权重方差设大了，传过几十层数值直接指数爆炸；设小了，梯度传回来全缩成 0 学不动。Xavier 和 Kaiming 算出了每层刚好让音量不增不减的数学标准差；到了 Transformer，每层还要往残差主干上加两次新信号，GPT-2 就把写入残差流的出口矩阵按 1/sqrt(2L) 缩小，而现代 μP 和 modded-nanogpt 更是直接把出口矩阵和未绑定的输出头初始化为 0——就像录音前先确保各分轨静音、只留纯净底噪，第 0 步 Loss 精准等于 ln(词表大小)，完全没有开局乱猜的噪声。",
+    "when_to_care": "这是每一位训练任何深度神经网络（从小模型到万亿级大模型）都必须掌握并检查的基础功。哪怕你用现成框架，开训第 0 步也一定要看一眼初始 Loss 是否约等于 ln(vocab_size)，以及宽模型下是否还在傻用固定的 std=0.02。"
+  },
+  "observations": [
+    {
+      "source_label": "Understanding the Difficulty of Training Deep Feedforward Neural Networks（Glorot & Bengio，AISTATS 2010）",
+      "metric": "激活与梯度方差（activation_and_gradient_variance）",
+      "delta": "通过设定 Var(W) = 2 / (fan_in + fan_out)，在深层线性/tanh 网络中成功阻止了激活值的指数级消失与爆炸",
+      "notes": "所有现代参数化方案背后的奠基性保方差推导。"
+    },
+    {
+      "source_label": "Delving Deep into Rectifiers（He 等，ICCV 2015）",
+      "metric": "深层 ReLU 收敛性（deep_relu_convergence）",
+      "delta": "考虑 ReLU 会将一半分布置零的特性，将 Xavier 方差修正为 2 倍（Var(W) = 2 / fan_in），使 30 层以上的网络能够从零稳定收敛",
+      "notes": "ReLU/ReLU² 与 SwiGLU 初始化理论的核心基石。"
+    },
+    {
+      "source_label": "GPT-2 / modded-nanogpt 零初始化残差投影",
+      "metric": "早期收敛与稳定性（early_convergence_and_stability）",
+      "delta": "将残差输出投影（W_O、W_down）按 1/sqrt(2*L) 缩放（GPT-2），或将 W_O、W_down 与 lm_head 严格初始化为 0.0（μP / modded-nanogpt），可保证第 0 步残差流严格恒等且初始 logit 均匀（loss == ln(V)）",
+      "notes": "对 W_O/W_down 做零初始化能干净生效，是因为第 1 步梯度依然直接流进 W_O/W_down，而非零的 W_QKV/W_up 会立刻打破对称性。"
+    }
+  ],
+  "body": "## 机制\n\n每个 Transformer 残差块都会向残差流中叠加 `2` 个子层输出（`Attn` 与 `FFN`），因此经过 `L` 层（共 `2L` 次加法）后，未经缩放的随机初始化会让残差流方差膨胀到 `1 + 2L`。\n- **Xavier（2010）与 Kaiming（2015）：** 推导出 `std ~ 1 / sqrt(fan_in)`（ReLU 下为 `sqrt(2 / fan_in)`），以使单层前向方差维持在 `O(1)`。\n- **GPT-2 残差缩放（2019）：** 对常规矩阵使用 `std = 0.02`（或 `1 / sqrt(d)`）初始化，同时将写入残差流的输出投影矩阵（`W_O` 和 `W_down`）再按 `1 / sqrt(2 * L)` 缩小，从而使第 `L` 层的总方差保持 `O(1)`。\n- **零初始化残差与输出头投影（`μP` / `modded-nanogpt`，2022–2026）：** 将 `W_O`、`W_down` 和 `lm_head` 初始化为**精确的零**。在第 0 步，每个 Transformer 块都是精确的恒等映射，且输出 logit 恒为 `0`，从而在零初始噪声下得到精确等于 `ln(vocab_size)` 的第 0 步交叉熵 Loss！（注意：绝不能把连续的两个矩阵 `W_up` 和 `W_down` *同时*零初始化——只能零初始化写入残差流的*第二个*矩阵！）\n\n## 极简净室伪代码\n\n```python\nimport math\nimport torch.nn as nn\n\ndef init_transformer_weights(model: nn.Module, n_layers: int, d_model: int, zero_out_proj: bool = False):\n    base_std = 1.0 / math.sqrt(d_model)  # or fixed 0.02\n    res_std = base_std / math.sqrt(2.0 * n_layers)\n    for name, p in model.named_parameters():\n        if p.ndim < 2:\n            continue\n        if any(k in name for k in (\"w_o\", \"w_down\", \"c_proj\")):\n            if zero_out_proj:\n                nn.init.zeros_(p)\n            else:\n                nn.init.normal_(p, mean=0.0, std=res_std)\n        elif \"lm_head\" in name and zero_out_proj:\n            nn.init.zeros_(p)\n        else:\n            nn.init.normal_(p, mean=0.0, std=base_std)\n```\n\n## 超参数旋钮与安全默认值\n\n- **截断正态分布（`±2σ` 或 `±3σ`）：** 对初始高斯采样进行截断（OLMo 2、Gemma、PaLM 均采用），可消除容易诱发第 1 步尖峰的罕见 `5σ` 初始异常权重。\n- **权重共享 Embedding（Tied embeddings）警告：** 如果 `lm_head` 与输入 Token Embedding 共享权重，**绝对不要**把 `lm_head` 零初始化（那会把输入 Embedding 一起清零并彻底杀死全部梯度！）。只对**非共享（untied）**的 `lm_head` 使用零初始化。\n\n## 100 步冒烟测试\n\n- 检查第 0 步的训练 Loss：它必须落在 `ln(vocab_size) ± 0.2` 范围内（例如 `50K` 词表约 `~10.82`，`128K` 词表约 `~11.76`）。如果第 0 步 Loss 一上来就飙到 `15–30+`，说明你的 `lm_head` 或残差初始化方差实在太大了！\n\n## 权衡、失效模式与规模行为\n\n- 固定 `std = 0.02`（GPT-2/Llama 中的惯例）在 `d_model > 4096` 时会悄悄过度放大激活值（`0.02 > 1/sqrt(4096) = 0.0156`）；切换到 `1 / sqrt(d_model)` 或完整的 `mup-and-completep` 可以防止宽模型下出现静默初始化漂移。\n"
+}

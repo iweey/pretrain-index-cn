@@ -1,0 +1,35 @@
+{
+  "source_sha": "207cd695a8fd23ff",
+  "name": "单核苷酸百万碱基对基因组预训练（Evo 2 / StripedHyena 2）（Single-Nucleotide Million-BP Genomic Pre-training）",
+  "summary": "在数万亿 DNA 碱基对上，以单核苷酸分辨率预训练自回归多混合卷积-注意力基础模型（StripedHyena 2），通过多阶段上下文扩展、反向互补感知以及真核生物外显子/内含子损失重加权，将上下文窗口推升至 1M-bp。",
+  "ai_guide": {
+    "tldr": "专门为 DNA 打造的百万字级大模型架构：放弃会错位的 BPE 分词而逐个读取 A/C/G/T 碱基，用“短中长多尺度卷积 + 稀疏注意力”的混合主干把上下文拉到 100 万碱基对，连单碱基致病突变和全基因组从头设计都能一把拿捏。",
+    "pain_point": "直接拿文本 LLM 套在 DNA 上会连踩四个大坑：一是 BPE/k-mer 分词只要增删 1 个碱基就会导致后面整条基因的分词边界全错位；二是人类基因组里塞满重复垃圾片段，普通 Loss 会靠狂背重复序列刷低困惑度，却学不好稀缺的功能基因；三是 DNA 是双链分子，正读和反向互补链其实是同一条分子；四是 100 万长度下标准注意力需要一万亿对计算，显卡直接爆炸。Evo 2 / StripedHyena 2 就像一台为生命天书量身定制的多倍率显微阅读器：逐字母读入，用短/中/长卷积分别扫密码子、核小体和超长染色体，偶尔穿插注意力做精准远距离回忆，同时给重复序列降权，完美解锁 1M-bp 基因组建模。",
+    "when_to_care": "当你处理非编码区调控、剪接、启动子、操纵子、跨物种零样本致病突变打分或全基因组从头设计等需要长程单碱基精度的基因组任务时首选此方案；但若只做纯蛋白质三维折叠或短于 1 kb 的扩增子分类，直接用蛋白 LM（ESM）或轻量 CNN 效率高得多。"
+  },
+  "observations": [
+    {
+      "source_label": "Evo 2 7B 与 40B 全生命域基因组预训练",
+      "metric": "brca1_zero_shot_variant_auroc",
+      "delta": "直接基于似然差值零样本预测 BRCA1 编码区与非编码区单核苷酸变异的临床致病性，取得 >90% AUROC，并实现了全线粒体与噬菌体基因组的从头生成。"
+    },
+    {
+      "source_label": "StripedHyena 2 对比纯 Transformer 与 Hyena-1 缩放",
+      "metric": "throughput_and_long_context_loss",
+      "delta": "将短显式（SE）、中正则（MR）与长隐式 Hyena-LI 卷积和周期性旋转注意力交替排列，在追平或超越纯 Transformer 困惑度的同时，将吞吐量平滑扩展至 1M-bp 序列。"
+    },
+    {
+      "source_label": "AlphaGenome（Nature 649，2026 年 1 月）",
+      "metric": "regulatory_variant_effect_prediction",
+      "delta": "有监督 1-Mb 序列到功能模型，以最高 1-bp 分辨率预测涵盖表达、染色质、转录因子结合、接触图谱与剪接在内的数千条功能基因组轨道；在 26 项变异效应评测中有 25 项追平或超越最强外部模型",
+      "notes": "与无监督 Evo 2 似然建模形成互补；另见 alphagenome-regulatory-genomics-pretraining。"
+    },
+    {
+      "source_label": "AlphaGenome 2 发布公告（Google DeepMind，2026）",
+      "metric": "cell_type_specific_variant_effect",
+      "delta": "将调控变异效应建模从宽泛组织级拓展至数百种特定人类细胞类型",
+      "notes": "后续发布博客公告；未披露确切的内部训练细节。"
+    }
+  ],
+  "body": "## 问题与动机\n\n基因组 DNA 同时在微观与宏观尺度上发挥作用：翻转**单个碱基对**就可能制造出提前终止密码子或破坏剪接供体，而调控增强子却可能位于其激活基因启动子 **100,000 至 1,000,000 个碱基对**之外。\n\n将文本 LLM 预训练直接套用到 DNA 上会因四个结构性原因而失败：\n1. **BPE / k-mer 边界破坏：** 插入或删除 1 个核苷酸会使整条基因下游的所有 k-mer/BPE 分词边界全部错位，彻底破坏野生型与突变序列之间的零样本似然对比。\n2. **真核生物重复序列坍缩：** 人类和植物基因组中充斥着大量重复转座元件（LINE/SINE/Alu 重复）和低复杂度内含子。标准的无加权交叉熵会通过机械抄写重复片段轻松刷出虚低的困惑度，却对稀疏的功能外显子和调控基序学习不足。\n3. **DNA 双链对称性：** 一条 DNA 序列与其**反向互补链**（`A↔T`、`C↔G` 并逆序）编码的是完全相同的物理分子。\n4. **极端上下文长度（$L = 10^6$）：** 在 $L = 1,048,576$ 长度下，平方级注意力每层每条序列需要超过 $>10^{12}$ 对注意力计算。\n\n## 机制与净室架构\n\n### 1. 单核苷酸字节分词 + 重复/物种谱系策展\n- 以**单核苷酸分辨率**进行分词（字节级 ASCII 词表：非重复区用大写 `A, C, G, T`，数据清洗阶段可选跟踪软掩码小写重复碱基 `a, c, g, t`，并附加系统发育谱系提示标签，如 `|d__Eukaryota;...;s__Homo sapiens|`）。\n- **两阶段数据与损失加权（Evo 2 / OpenGenome2）：**\n  - **阶段 1（基础预训练，8,192 bp）：** 重点在高密度功能序列上训练——包括原核生物基因组、噬菌体、宏基因组以及**真核生物编码区 + 侧翼调控窗口**（剔除未注释的高重复基因间荒漠），让模型在最高信号密度下掌握遗传密码、剪接、启动子与蛋白编码语法。\n  - **阶段 2（中期上下文扩展，8k → 32k → 128k → 512k → 1M bp）：** 逐步引入完整的数百万碱基真核染色体片段（contigs），同时**降低软掩码小写重复核苷酸上的损失权重**（例如重复小写区权重 `0.1`，非重复功能区权重 `1.0`），确保长上下文扩展不会冲淡编码与调控的敏锐度。\n- **反向互补数据增强：** 训练时以 `0.5` 概率随机施加反向互补变换（并在变异打分推理时对正向与反向互补的对数似然求平均）。\n\n### 2. 多混合算子主干（StripedHyena 2）\n在 Pre-LN RMSNorm + SwiGLU 主干中交替排布四种互补的序列混合器：\n- **Hyena-SE（短显式深度卷积，卷积核 ~4–7 bp）：** 以近乎零 FLOPs 捕获密码子、剪接二核苷酸（`GT-AG`）和局部基序。\n- **Hyena-MR（中正则化卷积，卷积核 ~128 bp）：** 捕获核小体周期性（~147 bp）、启动子盒和局部外显子边界。\n- **Hyena-LI（长隐式 FFT / 状态空间卷积）：** 以 $O(L \\log L)$ 或 $O(L)$ 复杂度在数十万碱基对范围内传递信息。\n- **周期性带 RoPE 的多头注意力（占总层数 ~10–15%）：** 提供精确的内容寻址联想回忆（例如将远端增强子与启动子匹配，或回忆噬菌体基因组前部的基因），在 1M-bp 扩展期间配合 YaRN / 基频缩放。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef dna_repeat_weighted_ce_loss(\n    logits: torch.Tensor,          # [B, L, V]\n    targets: torch.Tensor,         # [B, L] ASCII byte IDs\n    is_repeat_mask: torch.Tensor,  # [B, L] bool (True for soft-masked lowercase repeats)\n    repeat_weight: float = 0.1,\n) -> torch.Tensor:\n    \"\"\"Down-weights repetitive intergenic DNA while preserving full gradient on functional bases.\"\"\"\n    B, L, V = logits.shape\n    per_token_loss = F.cross_entropy(\n        logits.view(-1, V), targets.view(-1), reduction=\"none\"\n    ).view(B, L)\n\n    weights = torch.where(is_repeat_mask, repeat_weight, 1.0)\n    return (per_token_loss * weights).sum() / weights.sum().clamp_min(1.0)\n\ndef zero_shot_variant_score(model, wt_seq: str, mut_seq: str, revcomp_fn) -> float:\n    \"\"\"Reverse-complement averaged log-likelihood delta (higher = more tolerated; negative = pathogenic).\"\"\"\n    def log_prob(seq: str) -> float:\n        ids = torch.tensor([list(seq.encode(\"ascii\"))], dtype=torch.long)\n        with torch.no_grad():\n            logits = model(ids)[:, :-1, :]\n            lp = F.log_softmax(logits, dim=-1)\n            return lp.gather(-1, ids[:, 1:].unsqueeze(-1)).sum().item()\n\n    delta_fwd = log_prob(mut_seq) - log_prob(wt_seq)\n    delta_rc = log_prob(revcomp_fn(mut_seq)) - log_prob(revcomp_fn(wt_seq))\n    return 0.5 * (delta_fwd + delta_rc)\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **预训练数据策展期的生物安全筛查：** Evo 2 在*预训练开始之前*就明确从 OpenGenome2 中排除了可感染真核宿主（包括人类）的病毒病原体——训练后再移除危险能力远不如语料级剔除可靠。\n- **大小写 token 泄漏：** 如果你把小写重复字符（`a, c, g, t`）直接当作独立输入 token，而不是把输入统一规范为大写、仅把 `is_repeat_mask` 传给损失函数，模型就会学会依赖 RepeatMasker 标注，而推理时用户的原始序列并不带这些标注（或者明确决定将小写仅作为可选控制信号，并始终保持一致！）。\n- **单字节熵天花板：** 纯随机 DNA 的信息熵仅为 `2.0 bits/base`（`ln(4) ≈ 1.386 nats`），真实真核基因组大约在 `~1.2–1.7 bits/base`——信号裕度远比英文文本狭窄。极微小的数值漂移（例如在长卷积滤波器和归一化层未设 FP32 精度孤岛的朴素 FP8 训练）就足以抹掉代表真实生物信号的 0.02 nats。即使线性投影跑在 FP8 上，也务必把 FFT/长卷积滤波器和短卷积权重保留在 FP32/BF16。\n- **1M 扩展时的 RoPE 基频调整：** 与长上下文文本 LLM 一样，将稀疏注意力层从 8k 扩展到 1M bp 需要激进调大 `rope_theta`（例如 `10k → 10M+`），并搭配上下文并行（1M 序列下 `cp_size` 最高可达 16–64）。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型范围 | 默认值 | 备注 |\n|---|---|---|---|\n| 词表大小 | 4–512（ASCII 字节） | 512（字节级，为 Tensor Core 对齐填充） | 将词表填充为 64/128 的倍数以提升 GEMM 效率 |\n| 注意力层占比 | 总层数的 `10%–25%` | ~12.5%（每 8 层 1 层） | 权衡联想回忆能力与 1M-bp 吞吐量 |\n| 重复区损失权重 | `0.05–0.25` | `0.1` | 在真核 128k–1M 扩展阶段至关重要 |\n| 上下文课程 | `8k → 32k → 128k → 512k → 1M` | 5 阶段几何爬坡 | 将约 70–80% 的 token 分配给 8k 基础阶段 |\n| 反向互补概率 | `0.5` | `0.5` | 在不使数据集翻倍的前提下强制双链对称性 |\n\n## 100 步冒烟测试\n\n1. **熵与编码周期性检查（第 1–100 步）：** 确认单碱基交叉熵在前 50 步内严格跌破 `ln(4) = 1.386`。在一小片原核编码验证集上，检验每个密码子第 3 位（摆动位）的熵显著高于第 1 位和第 2 位（经典的生物学合理性校验）。\n2. **反向互补对称性检查：** 在 32 条留出序列上计算 `|log_p(seq) - log_p(revcomp(seq))| / L`，确认对称性差距随训练稳步缩小。\n3. **零样本 ClinVar / BRCA1 微型探针（早期检查点）：** 用 `log_p(mut) - log_p(wt)`（带 8k 侧翼上下文）对 100 个已知致病/良性 SNP 打分；验证 AUROC 极早期即超过 `0.55` 并随规模平滑攀升，而不是在死记重复序列上饱和。\n\n## 何时不应使用\n\n- **不涉及基因组上下文的纯蛋白质家族折叠设计：** 蛋白空间模型（ESM-2 / ESM3）具有 3 倍更高的 token 信息密度（1 个氨基酸 = 3 个 DNA 碱基）以及直接的结构监督；当非编码调控、剪接、启动子、操纵子或全基因组设计至关重要时再选用 DNA 模型。\n- **短序列（<1 kb）诊断扩增子分类器：** 小型 CNN 或微调的轻量 k-mer 编码器在单张 GPU 上几分钟就能训好，完全没必要动用 StripedHyena 2 或多机上下文并行。\n"
+}

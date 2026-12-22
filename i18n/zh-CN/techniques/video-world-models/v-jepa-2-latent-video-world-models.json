@@ -1,0 +1,31 @@
+{
+  "source_sha": "97f448249ddd4a63",
+  "name": "无动作视频 JEPA 与潜在世界规划（V-JEPA / V-JEPA 2 / V-JEPA 2.1）",
+  "summary": "将联合嵌入预测预训练扩展至超过 100 万小时的无标注视频，通过预测来自 EMA 教师的掩码时空目标潜在特征（而非重建不可预测的像素）来学习物理表征，随后后训练一个动作条件潜在预测器（V-JEPA 2-AC）以支持零样本机器人规划；V-JEPA 2.1 进一步加入稠密预测目标与深层中间层监督。",
+  "ai_guide": {
+    "tldr": "不强迫 AI 预测风吹树叶的每一颗像素，而是让它在抽象的“概念空间”里预测被遮住的视频片段接下来会发生什么，再接上一个轻量的动作预测头，就能直接让机器人在脑海里推演规划动作。",
+    "pain_point": "传统像素重建模型（如 VideoMAE）或视频扩散模型把绝大部分精力都花在了死记硬背无法预测的琐碎细节（比如水面波纹、树叶抖动、噪点颗粒）上；而理解物理世界（物体掉落、碰撞、遮挡）只需要抓住抽象规律。就像人看球赛时预测篮球落点，大脑算的是抛物线和球员跑位，绝不会去算观众席上每个人的衣角褶皱。V-JEPA 正是在抽象表征空间里做这种“物理脑补”。",
+    "when_to_care": "需要超强冻结视频表征（动作理解、物理直觉）、或希望用海量无标注互联网视频预训练通用物理世界模型，再以少量机器人轨迹微调做潜在空间规划（MPC）时。"
+  },
+  "observations": [
+    {
+      "source_label": "V-JEPA（Bardes 等，Meta FAIR，2024）",
+      "metric": "frozen_video_classification_and_motion",
+      "delta": "在冻结特征的运动/动作基准上超越像素重建基线 VideoMAE，同时避免了把模型容量浪费在不可预测的像素噪声上",
+      "notes": "证明在 EMA 潜在空间中进行多块时空掩码无需文本或人工标签即可学出强大的运动语义。"
+    },
+    {
+      "source_label": "V-JEPA 2（Assran 等，Meta FAIR，2025）",
+      "metric": "understanding_prediction_and_robot_planning",
+      "delta": "在超过 100 万小时的无标注视频上预训练，并后训练了一个动作条件预测器（V-JEPA 2-AC），实现了潜在空间中的零样本机器人操作规划",
+      "notes": "验证了互联网规模无动作视频 JEPA 预训练作为通用物理/世界模型底座的可行性。"
+    },
+    {
+      "source_label": "V-JEPA 2.1（Meta FAIR，2026）",
+      "metric": "dense_correspondence_and_spatial_features",
+      "delta": "新增稠密预测目标与深层中间层监督，弥补了此前无动作潜在特征在像素级/稠密对应任务上落后的短板",
+      "notes": "解决了纯最终层抽象潜在预测的核心弱点。"
+    }
+  ],
+  "body": "## 问题与动机\n\n像素重建视频自监督学习（`videomae-tube-and-dual-masking`）与视频扩散模型把绝大部分梯度预算消耗在死记硬背**随机的高频像素噪声**（摇曳的树叶、水波涟漪、压缩伪影、相机传感器噪点）上。然而物理理解与机器人规划只需要预测**抽象的、与任务相关的动力学**（物体恒常性、碰撞、重力、可供性）。\n\n**V-JEPA / V-JEPA 2** 将潜在联合嵌入预测架构（`jepa-latent-predictive-pretraining`，其中涵盖了基础图像 I-JEPA 配方）扩展至 100 万小时以上的无标注网络视频：\n- 用学生**上下文编码器**编码可见上下文视频管块（tubelets）。\n- 用 **EMA 教师**（停止梯度）编码被掩码的目标视频管块。\n- 训练一个轻量级**预测器**，在潜在空间中使用 L1 损失预测教师在被掩码时空块上的潜在嵌入。\n- 对于 **V-JEPA 2-AC**，冻结预训练视觉编码器，并在有限的机器人交互轨迹上后训练一个小型**动作条件潜在预测器**，从而在无需渲染像素的情况下解锁潜在空间中的零样本模型预测控制（MPC）规划！\n\n## 机制与净室架构\n\n1. **3D 分块（Tubelets）：** 将视频 `V ∈ R^{T × H × W × 3}` 切分为 3D 管块（例如 `2 × 16 × 16`），并配以 3D-RoPE 位置编码。\n2. **多块时空掩码：** 在整个片段中采样大面积连续的短距与长距 3D 块（约 90% 掩码目标，沿全部帧延伸为管状，防止从相邻帧做平凡复制）。\n3. **非对称 EMA 教师 + 学生预测器：**\n   - **教师 `f_θ̄`：** 在 `torch.no_grad()` 下处理*完整*未掩码片段，产出经 LayerNorm 处理的潜在目标 `y = LN(f_θ̄(V))`。（在 V-JEPA 2.1 中，还会从多个中间层提取目标以进行深层监督！）\n   - **学生 `f_θ`：** *仅*处理可见上下文管块 `x_ctx`。\n   - **预测器 `g_φ`：** 接收 `f_θ(x_ctx)` 并拼接携带目标 3D 位置嵌入的可学习 `[MASK]` Token，预测掩码坐标处的 `ŷ_mask`。\n4. **L1 潜在回归损失：** 最小化 `|| ŷ_mask - sg(y_mask) ||_1`（在 V-JEPA 中，L1 经验证比 L2 略微更锐利且更稳健）。\n5. **动作条件后训练（`V-JEPA 2-AC`）：** 通过 Teacher-Forced + 多步推演 L1 潜在损失，在 `(z_{≤t}, a_t, s_t)`（机器人动作与本体感受状态）条件下自回归推演未来潜在帧 `z_{t+1}`。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\n@torch.no_grad()\ndef update_ema(teacher, student, momentum: float):\n    for p_t, p_s in zip(teacher.parameters(), student.parameters()):\n        p_t.data.mul_(momentum).add_(p_s.data, alpha=1.0 - momentum)\n\ndef vjepa_step(student, teacher, predictor, video: torch.Tensor,\n               ctx_idx: torch.Tensor, tgt_idx: torch.Tensor):\n    # video: [B, C, T, H, W]; ctx_idx / tgt_idx: index tensors over 3D tubelets\n    with torch.no_grad():\n        y_all = teacher(video)                                          # [B, N, D]\n        y_all = F.layer_norm(y_all.float(), (y_all.shape[-1],))\n        y_tgt = torch.gather(y_all, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, y_all.shape[-1]))\n\n    h_ctx = student(video, keep_idx=ctx_idx)                            # [B, N_ctx, D]\n    y_pred = predictor(h_ctx, ctx_idx=ctx_idx, tgt_idx=tgt_idx)         # [B, N_tgt, D]\n    return F.l1_loss(y_pred.float(), y_tgt.detach())\n```\n\n## 工程实践陷阱与代码-论文差异\n\n- **缺乏 EMA 调度与 Stop-Grad 会导致表征塌缩：** 如果训练早期教师动量过低，或者 `y_tgt` 未经过 LayerNorm 与 detach，编码器和预测器会迅速塌缩为输出常零/常均值向量（`loss -> 0`，`std(y_all) -> 0`）。务必使用余弦调度将 EMA 动量从 `~0.996–0.998` 谨慎爬升至 `1.0`。\n- **稠密空间任务短板（已在 V-JEPA 2.1 中解决）：** 原始 V-JEPA *仅*优化最终层的池化/掩码抽象表征，虽在动作分类和粗粒度物理规划上表现卓越，但在细粒度稠密追踪/深度估计/点对应任务上落后。V-JEPA 2.1 通过引入**稠密预测损失**与**深层中间层监督**修复了这一短板。\n- **预测器容量必须保持瓶颈化：** 如果预测器 `g_φ` 相对编码器过深或过宽，它会接管空间推理任务，而不是倒逼上下文编码器 `f_θ` 构建可复用的世界表征。\n- **掩码块尺寸决定表征抽象层级：** 零散的小块随机掩码会让模型通过局部插值轻松作弊（只学到边缘检测器）。应使用覆盖约 90% 画面区域的多个大型时空管状块。\n\n## 旋钮与超参数\n\n| 旋钮 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `ema_momentum` | `0.996 → 1.0`（余弦） | 关键防塌缩稳定器；切勿保持恒定的低动量。 |\n| `loss_fn` | 针对 `LayerNorm` 目标的 `L1` | LayerNorm 防止平凡的范数收缩塌缩。 |\n| `mask_strategy` | 多块 3D 管状掩码（~90%） | 掩码块必须封堵从相邻帧局部复制的捷径。 |\n| `predictor_depth` | 较浅（编码器的 `~1/3`） | 将语义建模负担留在主干编码器 `f_θ` 内。 |\n| `target_layers` | 末层（v2）/ 多层（v2.1） | 深层监督挽救稠密空间对应特征。 |\n\n## 100 步冒烟测试\n\n1. **防塌缩遥测（必做！）：** 每 20 步记录 `teacher_emb_std`（跨通道平均的逐维标准差）与 `effective_rank`。如果 `std` 单调跌向 `0`，立即中止——说明 stop-grad、LayerNorm 或 EMA 动量配置有误。\n2. **非平凡损失下降：** 确保 `l1_loss` 平滑下降的同时，`y_tgt` 的方差保持健康（LayerNorm 后 `≈ 1.0`）。\n3. **零泄露检查：** 确认批次中每个样本的 `ctx_idx` 与 `tgt_idx` 严格互斥（`intersection == ∅`）。\n\n## 何时不要使用\n\n- **当你的最终产品必须渲染照片级真实 RGB 视频像素时：** V-JEPA 输出的是抽象潜在嵌入而非像素。需将其与扩散解码器搭配，或直接采用因果像素/VAE 视频扩散模型（`self-forcing-and-causvid-rollout-distillation`、`world-action-models-joint-video-action`）。\n- **严格在极小精选数据集（<1K 片段）且拥有稠密标注上训练时：** 端到端有监督训练或微调预训练主干比从零 JEPA 预训练收敛更快。"
+}

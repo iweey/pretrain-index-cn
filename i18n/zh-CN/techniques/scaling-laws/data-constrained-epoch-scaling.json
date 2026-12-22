@@ -1,0 +1,19 @@
+{
+  "source_sha": "956b5aa87c5db02c",
+  "name": "数据受限缩放定律（4 轮重复软上限法则）",
+  "summary": "量化了多轮重复使用唯一预训练词元的递减价值：将高质量唯一数据重复至约 4 个 Epoch 带来的 Loss 下降几乎等同于全新数据，但超过 4 轮后边际有效数据量呈指数衰减并迅速逼近零收益。",
+  "ai_guide": {
+    "tldr": "优质语料不够用时，可以放心把同一份干净数据反复喂最多 4 遍（效果接近 4 倍新数据）；但超过 4 遍后收益断崖式下跌，硬刷 16 遍以上基本是在白烧显卡。",
+    "pain_point": "高质量数学、代码和百科书库总是有限的，总有人纠结到底能重复刷几遍。这个定律给出了精确数学答案：把极品好书精读 3–4 遍远胜过硬塞 4 倍垃圾网页，但死背 20 遍只会让大模型严重背诵过拟合。",
+    "when_to_care": "每次配置大模型数据配比和退火期（Cooldown）权重之前，都应该先用 `域名权重 × 总Token / 域名唯一Token` 核对各子集的总重复轮次，确保卡在安全上限内。"
+  },
+  "observations": [
+    {
+      "source_label": "数据受限语言模型的缩放定律（Muennighoff 等，HuggingFace，NeurIPS 2023）",
+      "metric": "每轮重复的等效新 Token 价值",
+      "delta": "基于 400+ 个 25M–8.7B 模型（1 至 100 轮）证实：重复唯一数据至多 4 轮所得验证 Loss 几乎等同于 4 倍全新数据；超过 4 轮后等效数据呈指数饱和（衰减常数 R_D* ≈ 15.1，半衰期 ≈ 10.47），>16 轮几乎毫无价值，远不如补充代码或合成多样性数据",
+      "notes": "同时证明在唯一词元预算 U 固定时，将多余算力分配给更大参数量 N（过量参数同样存在递减常数 R_N* ≈ 5.3）叠加至多 4 轮重复，优于盲目在小模型上跑 20 轮。"
+    }
+  ],
+  "body": "## 机制\n\n标准 Chinchilla 缩放假设有无穷无尽的全新词元（`1 epoch`）。当高质量唯一词元数 `U` 有限时（例如精选数学、代码、书籍或顶级过滤网页），额外重复训练 `R_D` 轮所产生的**有效词元数**呈现递减饱和：\n\n```\nD_eff(U, R_D) = U + U * R_D_star * (1 - exp(-R_D / R_D_star))\n```\n\n实证测得指数衰减常数 `R_D_star ≈ 15.1`（对应半衰期 `15.1 * ln(2) ≈ 10.47`；同样地，当参数量 `N` 超过针对 `U` 的 Chinchilla 最优值时，有效参数 `N_eff` 也服从对称的递减定律）。前 `1 → 4` 轮能提供相当于全新数据 `~85%–95%` 的价值（第 4 轮保留率约 `93%`）——在此之后过拟合急剧加速，验证 Loss 陷入停滞甚至反弹升高！\n\n## 极简从零实现伪代码\n\n```python\nimport math\n\ndef effective_tokens(unique_tokens: float, total_epochs: float, r_d_star: float = 15.1) -> float:\n    # Muennighoff et al. (2023) Eq. 3: total_epochs = 1 + R_D\n    if total_epochs <= 1.0:\n        return unique_tokens * total_epochs\n    r_d = total_epochs - 1.0\n    return unique_tokens * (1.0 + r_d_star * (1.0 - math.exp(-r_d / r_d_star)))\n```\n\n## 超参数旋钮与安全默认值\n\n- **领域级轮次封顶（实战铁律！）：** 整个训练周期（含 `mid-training-annealing-cooldown`！）中，将高质量子集（`Wikipedia`、`Books`、`ArXiv`、`FineMath`）的重复轮次严格控制在 **`<= 4–6 epochs`**，且每个 Epoch 边界务必使用全新随机种子重新打乱文档顺序，防止模型死记跨文档拼接次序！\n- **超过 4 轮时的正则化补救：** 若因垂直领域或稀缺模态被迫跑 `>4` 轮，开启适度 Dropout（`0.05–0.1`）或采用 `synthetic-textbook-rephrasing` 改写多样性，远比原字原句死复读有效。\n\n## 100 步冒烟测试\n\n- 启动训练*前*自动审计数据配比配置（`domain_weight * total_tokens / domain_unique_tokens`），断言通用领域 `epochs <= 4.0`（稀缺教科书/数学池亦 `<= 8.0`），并在训练日志中实时上报各领域已消耗 Epoch 计数！\n\n## 权衡、失效模式与规模行为\n\n- **大模型比小模型背诵得更快：** 在 `124M` 上看似无害的 `10 epochs`，放到 `32B–70B` 上可能引发严重的逐字记忆过拟合与下游基准掉点！\n- **4 轮法则的积极用法：** 将经 `model-based-quality-filtering` 筛选出的顶级去重优质数据或精品教材上采样 `3×–4×`，严格好过往配方里掺入 4 倍低质垃圾网页！"
+}

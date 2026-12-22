@@ -1,0 +1,37 @@
+{
+  "source_sha": "a2f3ee87a6b1357d",
+  "name": "推理 / 长思维链中期训练语料与强化中期训练（Reasoning / Long-CoT Mid-Training Corpora & RMT）",
+  "summary": "在通用高质量退火之外增加专门面向推理的中期训练阶段：注入结构化分步推演与长 CoT 轨迹（如 Olmo 3、SmolLM3），和/或引入结合动态 token 预算、由易到难课程及混合 RL + 下一词预测损失的强化中期训练（RMT），从而在后训练之前为 RL 筑牢提升空间（RL headroom）。",
+  "ai_guide": {
+    "tldr": "在预训练后期专门安排一段“逻辑推理集训营”，一边喂给模型带验算、会纠错的分步草稿本（长思维链），一边用难度刚刚好的题目做轻量强化学习，让它在进入后训练前就学会深度思考。",
+    "pain_point": "常规退火虽然喂了很多百科和教科书，但教科书里只写“最终漂亮答案”，很少写“试错、验算、发现不对再倒推重来”的思考过程。就像学生只背标准答案却从没练过打草稿，等到了后训练强化学习阶段，模型要从零摸索如何长链条反思，事倍功半。",
+    "when_to_care": "当你正在构建以数学、代码、科学推理或深度思考（Think/Reasoning）为核心目标的中大规模基座模型，并计划在后训练阶段投入大量 RLVR（可验证奖励强化学习）算力时尤为关键。"
+  },
+  "observations": [
+    {
+      "source_label": "On the Interplay of Pre-Training, Mid-Training, and RL on Reasoning LMs（Zhang 等人，2025）",
+      "metric": "post_rl_reasoning_headroom",
+      "delta": "受控消融实验证明，只有当预训练/中期训练在模型的能力边界（edge of competence）留出足够上升空间时，RL 才能解锁真正的能力跃升；过长且缺乏结构的教师模型 CoT 轨迹会在小模型上造成可学性鸿沟（learnability gap）",
+      "notes": "清晰区分了原始基础知识习得与可验证推理能力激活。"
+    },
+    {
+      "source_label": "Reinforcement Mid-Training（Tian 等人，2025）",
+      "metric": "reasoning_accuracy_and_rl_efficiency",
+      "delta": "在中期训练期间结合动态 token 预算、由易到难的自适应采样以及混合 RL + NTP 目标，比纯 NTP 退火构建出更强的推理能力与更高的下游 RL 效率",
+      "notes": "架起了标准预训练与后训练 RLVR 之间的桥梁。"
+    },
+    {
+      "source_label": "Olmo 3 Technical Report（AI2，2025）",
+      "metric": "open_reasoning_midtraining_recipe",
+      "delta": "完整记录了专用的 Dolma 3 中期训练推理/代码/数学语料，直接服务于开源的 Think/Instruct 后训练管线",
+      "notes": "完全开源的数据配比与训练配方。"
+    },
+    {
+      "source_label": "SmolLM3 Multi-Stage Reasoning Recipe（Hugging Face，2025）",
+      "metric": "reasoning_and_long_context_midtraining",
+      "delta": "分阶段中期训练课程将高质量 STEM/代码/推理数据与长上下文扩展相结合，使 3B 模型取得了强劲的推理表现",
+      "notes": "开源工程博客详述了各阶段边界与 token 占比。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准的质量退火（`mid-training-annealing-cooldown`）会将预训练最后 5–15% 的预算倾斜到干净的百科文本、教科书和网页过滤 STEM 内容上。这虽然能大幅降低困惑度并拉升事实问答（`MMLU`），却很少教授**显式验算、回溯纠错、假设分支探索或超长多步草稿推演**——导致后训练 RL/SFT 不得不从冷启动状态硬逼出长程推理行为。\n\n专用的**推理中期训练（reasoning mid-training）** 会在预训练后期引入精选的分步推理 / 长 CoT 语料（并可选地通过**强化中期训练 RMT** 引入在线可验证 RL 信号），同时保留广泛的网页与代码知识回放（replay）。\n\n## 机制与净室架构\n\n现代推理中期训练通常从第一阶段稳定预训练末尾分叉出来作为一个独立分支运行（常配合 WSD 衰减）：\n\n1. **精选 CoT / 验算配比：** 将经过验证的数学/代码/科学分步解答、合成回溯/自我纠错轨迹以及仓库级代码推理，与通用回放锚点（约 `40–70%` 高质量通用网页/代码/知识数据）混合，以保全广泛的世界知识。\n2. **难度与长度课程：** 将推理题按由短/易到长/难排序，并与序列长度扩展（`sequence-length-curriculum`）节奏对齐，使中期训练早期先掌握干净利落的分步推导，再逐步吸收 16K–64K 的多分支长轨迹。\n3. **可选的 RMT 混合目标：** 将标准下一词预测（NTP）损失与基于组相对优势的可验证 RL 更新交替或混合执行；RL 部分采用动态 token 预算，且仅聚焦于模型当前**能力边界（edge of competence）** 附近的题目（`0 < pass_rate < 1`——跳过已轻松全对和完全做不出的题目！）。\n\n```python\ndef rmt_mixed_step(\n    ntp_batch: tuple,\n    rl_prompts: list,\n    model,\n    verifier_fn,\n    lambda_ntp: float = 0.2,\n    pass_bounds: tuple[float, float] = (0.1, 0.9),\n) -> dict:\n    # 1. Standard replay NTP loss keeps broad world knowledge & avoids entropy collapse\n    ntp_loss = model.compute_ce_loss(*ntp_batch)\n\n    # 2. Adaptive RLVR rollout filtering: keep only prompts at the model's edge of competence\n    rl_loss_terms = []\n    for prompt, gold in rl_prompts:\n        rollouts = model.sample_group(prompt)\n        rewards = [float(verifier_fn(prompt, r, gold)) for r in rollouts]\n        pass_rate = sum(rewards) / len(rewards)\n        if not (pass_bounds[0] <= pass_rate <= pass_bounds[1]):\n            continue  # Skip already-mastered or impossible items to maximize gradient signal\n        mean_r = pass_rate\n        std_r = (sum((r - mean_r) ** 2 for r in rewards) / len(rewards)) ** 0.5 + 1e-6\n        advs = [(r - mean_r) / std_r for r in rewards]\n        rl_loss_terms.append(model.grpo_surrogate(prompt, rollouts, advs))\n\n    if rl_loss_terms:\n        total_loss = (sum(rl_loss_terms) / len(rl_loss_terms)) + lambda_ntp * ntp_loss\n    else:\n        total_loss = ntp_loss\n    return {\"loss\": total_loss, \"active_rl_prompts\": len(rl_loss_terms)}\n```\n\n## 工程踩坑与代码-论文差异\n\n- **小模型的“可学性鸿沟（learnability gap）”：** 把前沿超大教师模型生成的 20K token 冗长 CoT 轨迹（里面塞满错综复杂的自我怀疑循环）直接倒灌给 `1B–3B` 基座模型，效果反而比更短、更凝练的分步推导更差。务必让轨迹长度与抽象密度匹配学生模型的容量。\n- **过度退火会扼杀 RL 提升空间：** 如果推理中期训练只盯着狭隘的合成解答猛练直至损失塌陷，会让输出分布过度尖锐、探索熵大幅收缩，反而削弱下游 RLVR 收益（表现为 `pass@1` 微涨但 `pass@k` 暴跌！）。务必在监控 `pass@1` 的同时监控 **`pass@k` 多样性**！\n- **数据污染重灾区：** 公开 CoT 与数学推理数据集大量循环复用竞赛原题（`MATH`、`GSM8K`、`AIME`、`GPQA`）。在分叉启动中期训练前，务必运行严格的 n-gram + 语义去污染（`benchmark-decontamination-and-canary-probes`）。\n- **通用知识遗忘：** 推理中期训练期间若把通用网页/多语言/事实知识回放比例压得过低，常识、阅读理解以及非 STEM 对话流畅度会迅速下滑。\n- **从 WSD 稳定 checkpoint 分叉：** 由于 WSD 在冷却前维持平坦学习率高原，务必保存干净的第一阶段 checkpoint，这样无需重跑第一阶段就能低成本 A/B 测试多套推理中期训练配方。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 中期训练 token 占比 | 总预训练 token 的 `5 - 15%` | 高 | 随目标推理预算按比例调整 |\n| 通用数据回放比例 | `40 - 70%` | 高 | 防止事实遗忘与探索熵塌陷 |\n| 能力边界过滤器（RMT） | `pass_rate in [0.1, 0.9]` | 中 | 零方差题组会白白浪费 RL 采样 FLOPs |\n| 轨迹长度课程 | 从短（`<=2K`）逐步爬坡至长（`16K-64K`） | 高 | 避免小模型遭遇可学性休克 |\n| 核心监控指标 | **同时**追踪 `pass@1` 与 `pass@16/64` | 高 | 在进入 RLVR 前及时发现过早熵塌陷 |\n\n## 100 步冒烟测试\n\n- 验证 CoT 中期训练分片与目标数学/代码评测集之间**不存在精确或模糊重叠**。\n- 运行快速诊断，对比基座与中期训练 checkpoint 的 **`pass@1` 与 `pass@k`（k=16/32）**，同时叠加一项通用事实基准（如 HellaSwag/MMLU），确保推理提分没有掩盖多样性塌陷或事实遗忘。\n- 若启用 RMT，确认 `active_rl_prompts / total_prompts` 保持健康（`> 30%`）且输出熵未出现断崖式下跌。\n\n## 何时不要使用\n\n- 明确只追求纯世界知识/困惑度基准、或作为超通用非推理主干的基座模型——将大量 token 预算从广谱网页数据挪走会损害覆盖面。\n- 第一阶段基础语言学习尚未收敛的早期极小速通消融（`< 500M` 参数、`< 20B` token）。"
+}

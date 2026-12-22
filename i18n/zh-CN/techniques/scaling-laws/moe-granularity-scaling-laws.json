@@ -1,0 +1,25 @@
+{
+  "source_sha": "1a47a33919b38a30",
+  "name": "细粒度 MoE 缩放定律（专家粒度、稀疏度与共享专家）",
+  "summary": "确立将粗粒度 MoE 前馈层切分为大量小型细粒度专家（高粒度 G = d_ff_dense / d_ff_expert，如 64–384 个路由专家激活 6–8 个，外加 1–2 个常驻共享专家），在 IsoFLOP 损失前沿上严格优于粗粒度 8×Top2 MoE 与稠密 Transformer。",
+  "ai_guide": {
+    "tldr": "把少量“大而全”的粗专家拆成几十上百个“小而专”的细粒度专家，再配 1–2 个永远在线的共享专家管通用常识——同等算力下组合空间爆炸式增长，效果远超粗 MoE 和稠密模型。",
+    "pain_point": "早期 MoE（如 Mixtral 8 选 2）只有 28 种专家组合，且每个专家都在重复背基础语法。细粒度 MoE（如 DeepSeek 256 选 8 + 1 共享）拥有超过 400 万亿种组合，共享专家包揽基础常识，路由专家安心专精细分知识，用约 1/10 训练算力就能打平 400B+ 稠密模型。",
+    "when_to_care": "只要准备设计或选型现代 MoE 架构，这就是必看准则：通常把激活比设在 5%–15%、单专家宽度 `d_expert >= 768–1024`（并对齐 128 以适配 FP8），且前 1–3 层保持稠密防路由失衡。"
+  },
+  "observations": [
+    {
+      "source_label": "细粒度混合专家缩放定律（Krajewski 等，ICML 2024）",
+      "metric": "等算力（IsoFLOP）验证 Loss",
+      "delta": "在跨算力预算的 10B+ MoE 扫描中，更高专家粒度 G 在每一档算力下都稳定击败粗粒度 MoE（G=1，Mixtral 8×2 风格）与稠密 Transformer，且最优粒度 G 随总训练 FLOPs 平滑增长",
+      "notes": "证明在固定激活 FLOPs 下，组合专家丰富度 C(N_exp, k) 是驱动 MoE 表征效率的核心。"
+    },
+    {
+      "source_label": "DeepSeek-V2 / V3 与 Kimi K2 生产级细粒度实装",
+      "metric": "激活参数相对总参数的算力效率",
+      "delta": "采用约 5%–6% 激活比的高细粒度稀疏架构（671B：256 路由 + 1 共享，top-8；1T：384 路由 + 1 共享，top-8）在 14.8T–15.5T Token 上以约 1/10 单词训练算力达到 400B+ 稠密模型水准",
+      "notes": "常驻共享专家吸收通用句法与世界常识，让路由专家不再浪费冗余参数重复记忆基础知识。"
+    }
+  ],
+  "body": "## 机制\n\n早期 MoE（Switch Transformer、Mixtral 8×7B）采用**粗粒度专家**，每个专家 FFN 拥有完整的稠密隐藏宽度（`granularity G = 1`，`top-1` 或 `top-2`）。**细粒度 MoE（Fine-Grained MoE）**将每个 FFN 切成 `G` 个更瘦的专家（`d_expert = d_ff_dense / G`），同时每个 Token 激活 `G ×` 倍数量的专家（例如把 `64 选 2` 改为 `256 选 8`——总参数量与单 Token 激活 FLOPs 完全不变！）。\n\n为什么更高粒度稳赢？\n1. **组合专精空间暴涨：** `C(256, 8) ≈ 4.1 × 10^14` 种独特专家组合远胜 `C(8, 2) = 28`，使每个词元都能灵活拼装细粒度的领域与句法特征而无冗余。\n2. **共享专家隔离：** 划出 `1–2` 个始终激活的**共享专家（Shared Experts）**吸收通用语言知识（语法、格式、高频常识），从而解放路由专家实现干净的专业分工！\n3. **硬件利用率天花板：** 若把 `d_expert` 切得过小（`< 512–1024`），最终会伤害 Grouped GEMM 内部的 GPU Tensor Core 利用率并成倍放大 `All-to-All` 分发通信开销（`expert-parallelism-deepep`）。\n\n## 极简从零实现伪代码\n\n```python\n# Iso-FLOP & Iso-Param Fine-Grained MoE dimension calculation (accounting for n_shared)\ndef fine_grained_moe_dims(d_ff_dense: int, expansion_ratio: int = 8, granularity: int = 4, top_k_base: int = 2, n_shared: int = 1):\n    d_expert = d_ff_dense // granularity\n    n_active_routed = top_k_base * granularity - n_shared\n    n_routed_total = expansion_ratio * granularity * top_k_base - n_shared\n    return {\"d_expert\": d_expert, \"n_shared\": n_shared, \"n_routed\": n_routed_total, \"top_k\": n_active_routed}\n```\n\n## 超参数旋钮与安全默认值\n\n- **黄金激活比（`N_active / N_total`）：** 约 `5%–15%`（`1/8` 至 `1/20` 稀疏度，如 `64–384` 个路由专家配合 `top-6` 至 `top-8` 激活）。\n- **保障 GPU 效率的最小 `d_expert`：** 保持 `d_expert >= 768–1024`（且为 `128` 的倍数以对齐 FP8 分块），使 Grouped GEMM 保持算力受限而非显存带宽受限。\n- **前 1–3 层保持稠密（DeepSeek-V3 / Qwen3 关键技巧！）：** 将最前面的 `1–3` 层 Transformer 保持**稠密**（非 MoE），因为极浅层存在剧烈的词频负载偏斜，极易拖垮 MoE 路由稳定性！\n\n## 100 步冒烟测试\n\n- 在同等墙钟算力下，将 `1B 总参 / 250M 激活` 细粒度 MoE（`64 专家，top-6 + 2 共享`）与 `250M` 稠密基线对比：MoE 应在最初 `5B` Token 内决定性拉开对稠密基线的优势，同时在 `aux-loss-free-moe-balancing` 下保持 `max/mean` 专家负载比 `< 1.15`。\n\n## 权衡、失效模式与规模行为\n\n- 用**大得多的总权重显存占用**换取单 Token 训练与推理 FLOPs 的大幅下降（单卡部署门槛变高，但在多卡高并发集群上性价比无敌）。\n- **小词元预算下的过拟合风险：** 庞大的总参数量 `N_total` 仍需要足够多的唯一 Token 防止死记硬背——务必为稀疏 MoE 搭配海量去重语料（`>= 1T–15T` Token）。"
+}

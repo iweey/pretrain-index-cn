@@ -1,0 +1,19 @@
+{
+  "source_sha": "c3307fe986c9ae23",
+  "name": "DeepStack 多层级 ViT 到 LLM 特征融合",
+  "summary": "从 Vision Transformer 编码器的多个中间层提取视觉特征，通过轻量级投影以残差形式直接注入对应的早期 LLM 层，在不拉长视觉 Token 序列的前提下大幅锐化 OCR 与细粒度感知能力。",
+  "ai_guide": {
+    "tldr": "不再只把视觉编码器最后一层的抽象总结喂给大语言模型，而是把视觉编码器浅、中、深三层看到的细节分别以残差形式叠加到 LLM 前三层的同一个视觉位置上，不增加任何 Token 长度就能让 OCR 和图表细节看清一大截。",
+    "pain_point": "传统多模态大模型只把 ViT 最末层输出塞进 LLM 第 0 层。但到了 ViT 最后一层，细小的文字笔画、图表刻度线和细框线往往已被高度抽象、变模糊了；如果把多层特征全部拼在后面，上下文 Token 长度又要翻三倍。DeepStack 就像老师给学生递“分层透明胶片”，第一层胶片讲轮廓、第二层讲文字、第三层讲语义，全部精准叠在原位置上，不占额外篇幅，学生既懂大意又能看清最细的脚标。",
+    "when_to_care": "构建现代多模态大模型（如 Qwen3-VL 稠密及 MoE 家族），希望在不增加 Prefill 序列长度、不增加推理 KV-Cache 负担的前提下显著增强 OCR、文档图表与细粒度视觉理解时。"
+  },
+  "observations": [
+    {
+      "source_label": "Qwen3-VL 技术报告",
+      "metric": "fine_grained_vision_language_alignment",
+      "delta": "在不增加序列上下文长度的前提下，将多层级 ViT 特征注入早期 LLM 层（例如前三个语言模型层），并与交错 MRoPE（Interleaved-MRoPE）、基于文本的时间戳对齐以及平方根文本-多模态损失重加权协同工作",
+      "notes": "已在 Qwen3-VL 稠密与 MoE 家族中扩展至 235B-A22B 及 256K 原生上下文。"
+    }
+  ],
+  "body": "## 机制\n\n传统视觉语言模型（`LLaVA`、`Qwen2.5-VL`、`InternVL`）仅将 Vision Transformer 的**最后一层**（`h_vit[-1]`）通过单个投影器送入 LLM 第 `0` 层的输入。尽管末层 ViT 特征擅长高层物体语义，但细粒度空间信号——微小 OCR 字形、图表刻度、纤细示意图线条——在**较早/中间 ViT 层**达到峰值，随后随深度增加而逐渐模糊。\n\n**DeepStack** 提取一小组多层级 ViT 特征图 `{v^{(1)}, v^{(2)}, ..., v^{(K)}}`（例如浅层、中层和深层 ViT 阶段），并将每一层直接注入对应的早期 LLM 层（`l = 0, 1, ..., K-1`，例如前三个语言模型层）：\n\n- 通过各自独立的轻量级 MLP/线性融合器 `P_k: d_vit -> d_llm` 投影每一层级 `k`（保持相同的 Token 合并倍率，使 Token 数量完全一致）。\n- 将投影后的特征**逐元素作为残差相加**，且严格仅加在 LLM 隐藏张量 `h_l` 中的**视觉 Token 位置** `pos_vis` 上：$h_l[\\text{pos\\_vis}] \\leftarrow h_l[\\text{pos\\_vis}] + P_k(v^{(k)})$。\n\n由于注入过程复用了**现有的**视觉 Token 槽位而非追加额外 Token，序列长度、注意力 FLOPs 与 KV-cache 显存占用**完全不变**。在 Qwen3-VL 中，DeepStack 与**交错 MRoPE（Interleaved-MRoPE）**（均匀的 `(T, H, W)` 旋转频率分配）、**基于文本的时间戳对齐**以及**平方根文本-多模态损失重加权**自然协同。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\n\nclass DeepStackMerger(nn.Module):\n    def __init__(self, d_vit: int, d_llm: int, num_levels: int = 3):\n        super().__init__()\n        self.projs = nn.ModuleList([\n            nn.Sequential(\n                nn.RMSNorm(d_vit),\n                nn.Linear(d_vit, d_llm, bias=False),\n                nn.GELU(),\n                nn.Linear(d_llm, d_llm, bias=False),\n            )\n            for _ in range(num_levels)\n        ])\n\n    def inject_at_layer(\n        self,\n        llm_hidden: torch.Tensor,      # [B, T, d_llm]\n        vit_feat: torch.Tensor,        # [N_vis, d_vit] aligned to visual slots\n        visual_mask: torch.Tensor,     # [B, T] bool mask marking visual token positions\n        level_idx: int,\n    ) -> torch.Tensor:\n        proj = self.projs[level_idx](vit_feat).to(llm_hidden.dtype)\n        # Clone or out-of-place scatter keeps autograd safe across transformer layers\n        out = llm_hidden.clone()\n        out[visual_mask] = out[visual_mask] + proj\n        return out\n```\n\n## 超参数旋钮与安全默认值\n\n- **融合层数（`K`）：** `K = 3`（例如均匀间隔的早/中/晚 ViT 层注入前三个 LLM 层）以可忽略的参数开销提供丰富的多尺度特征访问。\n- **残差尺度 / 归一化：** 使用 `RMSNorm`（或对 `P_k` 的输出线性层使用小幅度初始化），使注入的浅层 ViT 激活从第 `0` 步起即与 LLM 残差流的量级相匹配。\n- **流水线并行（PP）放置：** 将全部 `K` 个目标注入层保留在**第一个 PP 阶段**（紧邻视觉编码器），避免中间 ViT 特征张量跨越节点间 PP 边界传输。\n- **配套损失加权：** 混合纯文本与多模态数据时，Qwen3-VL 采用**平方根文本-多模态重加权**，防止占主导的视觉 Token 数量侵蚀纯文本推理能力。\n\n## 100 步冒烟测试\n\n- 验证精确的 Token 对齐：在包含多张不同尺寸图像/视频的动态分辨率批次中确保 `visual_mask.sum() == vit_feat.size(0)`（并且妥善处理零视觉 Token 的纯文本微批次，避免 DDP/FSDP 挂死！）。\n- 检查各层级注入的 RMS 比值 `proj.std() / llm_hidden[visual_mask].std()` 处于健康区间（`~0.1–1.0`，而非 `10x+`）。\n- 确认反向传播期间全部 `K` 个 ViT 提取点都收到非零梯度。\n\n## 权衡、失效模式与规模表现\n\n- **纯文本微批次死锁：** 在 FSDP/DDP 中，如果部分 Rank 收到不含图像的纯文本批次，必须保护条件化的 `inject_at_layer` 调用，确保所有 Rank 以完全一致的方式参与集合通信/参数梯度步（例如向 `P_k` 传入零长度虚拟切片或均衡多模态批次）。\n- **极低解码开销：** ViT 提取与投影**仅在 Prefill 阶段运行一次**；自回归文本解码产生零额外 FLOPs 与零额外 KV-cache 字节。\n- **规模稳定性：** 与额外交叉注意力层（Flamingo 风格）不同，简单的加法残差注入使显存保持平坦，并在稠密（`2B–32B`）与稀疏 MoE（`235B-A22B`）LLM 间实现一致扩展。"
+}

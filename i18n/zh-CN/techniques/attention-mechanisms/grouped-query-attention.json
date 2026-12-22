@@ -1,0 +1,25 @@
+{
+  "source_sha": "757435593ee9c601",
+  "name": "分组查询注意力（Grouped-Query Attention / GQA）",
+  "summary": "让每组 G 个 Query 头共享一组 Key/Value 头（介于 MHA 与 MQA 之间），将推理期 KV Cache 占用和训练期 KV 投影显存直接削减 G 倍，同时在大规模预训练上与 MHA 质量持平。",
+  "ai_guide": {
+    "tldr": "把原本每个“提问者（Query）”独占一套“资料库（Key/Value）”的做法，改成每 4 到 8 个提问者合用一套资料库，推理显存瞬间瘦身 4 到 8 倍，效果几乎不打折。",
+    "pain_point": "大模型生成文本时最大的速度瓶颈是显存带宽——每生成一个新词都要把前面所有词的 KV Cache 从显存里搬出来。标准 MHA（多头注意力）给 64 个头各存一份 KV，太占显存；极端 MQA 让所有头挤用 1 份 KV 又容易训不稳、质量下降。GQA 取折中方案，像办公室里每 8 个同事共用一台打印机，既省下了几倍显存与带宽，又能把省出来的参数预算挪给 FFN 层，画质不降反升。",
+    "when_to_care": "这是现代 1B 到 400B+ 大模型预训练的绝对标配默认项！只要你的模型未来需要高吞吐推理或长上下文部署，就应该采用 GQA（通常设为 8 个 KV 头，以便完美匹配 8 卡张量并行 TP=8）。"
+  },
+  "observations": [
+    {
+      "source_label": "GQA: Training Generalized Multi-Query Transformer Models (Ainslie et al.)",
+      "metric": "downstream_quality_and_latency",
+      "delta": "GQA-8 在摘要/问答基准上以接近 MQA 的解码速度追平了完整 MHA 的质量；从 MHA 检查点继续训练（uptraining）仅需原预训练算力的 5% 即可收敛",
+      "notes": "表明 MQA（1 个 KV 头）存在明显的质量损失与训练不稳定性，而 GQA-8 消除了这些问题。"
+    },
+    {
+      "source_label": "The Llama 3 Herd of Models (Meta)",
+      "metric": "production_kv_reduction",
+      "delta": "在 8B（32Q，4:1）、70B（64Q，8:1）和 405B（128Q，16:1）模型上统一使用 8 个 KV 头，平稳扩展至 128K 上下文并实现 4x–16x 的 KV Cache 缩减",
+      "notes": "缩减 W_k 和 W_v 省下的参数通常会重新分配给更宽的 SwiGLU FFN 中间维度，以保持总 FLOPs 和参数量不变。"
+    }
+  ],
+  "body": "## 核心机制\n\n多头注意力（MHA）为每个查询头都配备独立的键值头（`n_kv = n_q`）；多查询注意力（MQA，Shazeer 2019）则将所有 KV 头坍缩为 `n_kv = 1`，虽然大幅压低了 KV Cache 带宽，却会损害预训练稳定性与长上下文检索表现。GQA 将 `n_q` 个查询头划分为 `n_kv` 个小组，每组大小为 `G = n_q / n_kv`，组内共享 1 个 K 头和 1 个 V 头。尤为关键的是，预训练配方几乎总是将**省下的 K/V 参数预算重新投入到 FFN 隐藏层宽度中**，从而在推理期获得 `G×` 更小 KV Cache 的同时，实现与稠密 MHA 同参数量持平甚至略胜一筹的效果。\n\n## 极简净室伪代码\n\n```python\nimport torch.nn.functional as F\n\ndef gqa_attention(q, k, v, is_causal: bool = True):\n    # q: [B, n_q, S, d_head], k/v: [B, n_kv, S, d_head]\n    # PyTorch >= 2.5 SDPA supports native enable_gqa without materializing repeated KV in HBM\n    return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, enable_gqa=True)\n```\n\n## 超参数旋钮与安全默认值\n\n- **分组比例 `G = n_q / n_kv`**：`4:1` 或 `8:1` 是 `1B–70B` 规模的通用甜点；在 `400B+` 规模下搭配 `8` 个 KV 头时，`16:1` 同样行之有效（而且 `8` 个 KV 头刚好能被张量并行度 `TP=8` 整除，无需复制 KV 头！）。\n- **TP 切分法则（关键系统细节）：** 务必让 `n_kv` 成为张量并行度 `TP` 的整数倍（8 卡节点通常取 `n_kv = 8`），确保每个 TP 进程拥有完整且不重复的 KV 头，零冗余复制。\n\n## 100 步冒烟测试\n\n- 确认底层真正启用了 `enable_gqa=True`（或 FlashAttention 原生 GQA），而不是在注意力前手动调用 `k.repeat_interleave(G)`——后者会在训练时悄无声息地浪费大量激活 HBM 显存。同时确认 `W_k`/`W_v` 的反向梯度范数缩放正常（每个 KV 头会汇总来自 `G` 个查询头的梯度）。\n\n## 权衡、失效模式与尺度表现\n\n- 在 `tiny-speedrun` 规模（`<500M`）下，如果只追求纯每步预训练损失且没有推理部署约束，完整 MHA 可能会略微领先于激进的 GQA（`8:1`），除非同步加宽 FFN 来补偿。\n- 若追求极致 KV 压缩（相比 MHA 缩减 `>90%`）且不想损失注意力头多样性，`multi-head-latent-attention`（MLA）可以取代 GQA，代价是更高的实现复杂度。"
+}

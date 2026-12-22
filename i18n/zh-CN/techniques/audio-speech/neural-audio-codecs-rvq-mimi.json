@@ -1,0 +1,25 @@
+{
+  "source_sha": "8b45f25fdcfda11c",
+  "name": "流式神经音频编解码器与分离式语义-声学 RVQ（SoundStream → EnCodec → Mimi 12.5Hz）",
+  "summary": "通过因果残差向量量化（SoundStream/EnCodec）将 24kHz 原始音频压缩为低帧率离散 Token 流，并在 Kyutai 的 Mimi（12.5 Hz）中进一步升级：通过分离式 RVQ 将 WavLM 语义蒸馏到码本 1，使语音 LM 能以 1.1 kbps 同时建模语义与声学细节。",
+  "ai_guide": {
+    "tldr": "把每秒 24,000 个采样点的连续声波压缩成每秒仅 12.5 帧的离散“音频文字”，而且在 Mimi 里巧妙地把“说什么内容”和“用什么音色说”分到两条平行支路里编码，互不打架。",
+    "pain_point": "直接把原始音频波形塞给 Transformer 就像让模型按像素点读一小时高清视频，序列长得根本算不动。早期 EnCodec 虽然用多层残差量化压成离散 Token，但帧率仍高达 50–75 Hz，且硬塞语义信息进第一层会毁掉音质。Mimi 的分离式 RVQ 就像把歌曲拆成“歌词本”（语义支路）和“伴奏+音色修饰”（声学支路）并行打包，再合体还原出录音棚级人声。",
+    "when_to_care": "只要你要训练任何离散音频/语音大语言模型（尤其是需要实时流式对话、低延迟或长音频上下文的语音基础模型），选对神经音频编解码器就是决定整个系统上限的“语音 Tokenizer”。"
+  },
+  "observations": [
+    {
+      "source_label": "SoundStream（Zeghidour 等，Google，2021）与 EnCodec（Défossez 等，Meta，2022）",
+      "metric": "bitrate_and_mushra_fidelity",
+      "delta": "通过多尺度 STFT 对抗损失 + 50–75 Hz 残差向量量化（RVQ）将 24kHz 语音/音乐压缩至 1.5–6 kbps，奠定了离散音频 LM 预训练的基础",
+      "notes": "早期 RVQ 编解码器受限于高帧率（50–75 Hz 对应 8 个码本即每秒 400–600 个 Token！），且将音素语义特征与声学特征混杂在码本 1 中。"
+    },
+    {
+      "source_label": "Moshi / Mimi 编解码器（Défossez 等，Kyutai）",
+      "metric": "frame_rate_and_semantic_quality",
+      "delta": "将帧率降至 12.5 Hz（80ms 帧长，1.1 kbps），同时加入由 WavLM 蒸馏而来的分离式 RVQ 语义码本，使实时 7B 语音 LM 兼顾出色的音素可懂度与自然音色保真度",
+      "notes": "关键架构改进：将 WavLM 语义蒸馏放在一条并行的分离 VQ 支路上（而非朴素的串行 RVQ 第 1 层！），避免了语义损失损害声学波形重建质量！"
+    }
+  ],
+  "body": "## 机制原理（Mechanism）\n\n原始 24 kHz 音频每秒包含 `24,000` 个采样点——完全无法直接送入自回归 Transformer。**流式神经音频编解码器（Streaming Neural Audio Codecs）**先通过因果步长卷积（在 Mimi 中还加入了因果 Transformer 瓶颈层）将音频下采样到极低的帧率 `f`（`12.5–50 Hz`），再通过**残差向量量化（Residual Vector Quantization, RVQ）**将每一帧向量 `z_t` 离散化为 `Q` 个离散 Token ID：\n1. 第 `q = 1` 层量化器选取距离 `z_t` 最近的码本向量 `c_1`，并计算残差 `r_1 = z_t - c_1`。\n2. 第 `q = 2` 层量化器对 `r_1` 继续量化，以此类推直至全部 `Q = 8` 个码本（编解码器训练期间配合**量化器丢弃（quantizer dropout）**，使得任意前缀 `1..k` 都能干净地解码！）。\n3. **Mimi 的分离式 RVQ 突破（2024）：** 如果把自监督语音语义（WavLM 余弦损失）直接蒸馏进串行 RVQ 第 1 层，会强行挤出第 1 层的声学信息并拉低波形重建质量。Mimi 将瓶颈层拆分为**两条并行支路**：一条 1 层的**语义 VQ**（由 WavLM 蒸馏）加上一条并行的 7 层**声学 RVQ**，在送入解码器前再相加合并——由此同时获得清晰的语言学 Token 与录音棚级 12.5 Hz 流式音质！\n\n## 极简净室伪代码（Minimal Clean-Room Pseudocode）\n\n```python\nimport torch\n\ndef rvq_encode_step(z: torch.Tensor, codebooks: list[torch.Tensor]):\n    # z: [B, T, D], codebooks: list of [K, D]\n    residual = z\n    indices, quantized_sum = [], torch.zeros_like(z)\n    for cb in codebooks:\n        # Nearest codebook entry by L2 distance\n        dists = torch.cdist(residual.float(), cb.float())\n        idx = dists.argmin(dim=-1)\n        q = cb[idx]\n        quantized_sum = quantized_sum + q\n        residual = residual - q\n        indices.append(idx)\n    # Straight-Through Estimator preserves gradients into encoder\n    z_q = z + (quantized_sum - z).detach()\n    return z_q, torch.stack(indices, dim=-1)  # indices: [B, T, Q]\n```\n\n## 超参数旋钮与安全默认值（Hyperparameter Knobs & Safe Defaults）\n\n- **帧率 `f`：** **`12.5 Hz`–`25 Hz`**（Mimi 为 `12.5 Hz`，即 `80ms` 每帧，每个码本 `K = 2,048`）是现代方案的黄金平衡点——低到一段 60 秒的音频只需 `750` 个时间步！\n- **EMA 码本更新 + 死码过期重置（dead-code expiry）：** 通过 EMA（`decay = 0.99`）更新 VQ 码本，并在每个批次从活跃的编码器向量中随机重新初始化长期未使用的死码向量，以防 VQ 码本坍缩！\n- **严格因果卷积与注意力：** 用于流式/全双工对话的编解码器绝不能使用非因果填充（non-causal padding）；非因果前瞻会引入不可逆的缓冲延迟！\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 检查全部 `Q` 层上的**码本困惑度 / 利用率**（健康的码本应使用 `> 85%` 的条目且熵值较高；`< 30%` 则是码本坍缩的信号！），并验证因果流式不变性（在末尾追加未来音频时，过去帧的 Token 变化必须严格为 `0`）。\n\n## 权衡、失效模式与规模行为（Tradeoffs, Failure Modes & Scale Behavior）\n\n- 纯粹的 GAN + 多尺度 STFT 重建损失只能优化听觉上的平滑度，必须在码本 1 中加入**语义蒸馏（WavLM/HuBERT）**——缺少语义对齐时，下游音频 LM 会把大量参数容量浪费在建模说话人声学细节上，而不是生成连贯的语音内容！\n"
+}

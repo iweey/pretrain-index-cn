@@ -1,0 +1,37 @@
+{
+  "source_sha": "6a3d9ab1476e65d7",
+  "name": "权重衰减缩放定律与旋转平衡（WD 即 EMA 时间尺度）（Weight Decay Scaling Laws & Rotational Equilibrium）",
+  "summary": "将解耦权重衰减（WD）与优化器动力学统一起来：Kosson 等人证明 WD 在归一化层中维持恒定的角更新率（“旋转平衡”），Wang & Aitchison 揭示 AdamW 本质上是一个最优 epoch 尺度时间常数保持恒定（`τ = B / (η λ D)`）的 EMA，而 Bergsma 等人（“Power Lines”）则针对 `D/N` 拟合出了 WD 与批大小的精确幂律。",
+  "ai_guide": {
+    "tldr": "别再不管训练多长、Batch 多大都无脑写死 `weight_decay = 0.1` 了！解耦权重衰减在 Transformer 里其实控制着优化器的“记忆半衰期”，换了数据量或 Batch Size 必须按公式同步缩放。",
+    "pain_point": "大家总以为 `weight_decay = 0.1` 只是防止过拟合的传统正则项，于是把百亿 token 小实验里的 `0.1` 原封不动抄到十万亿 token 大训练上，结果超参迁移莫名失败、Loss 停滞甚至炸梯度。其实在带 RMSNorm 的网络里，权重放大缩小不影响输出，WD 真正干的是“让权重维持稳态半径、像 EMA 一样决定模型记住过去多少步的梯度”。如果数据量拉长 10 倍却不调小 WD，就相当于把模型的记忆窗口硬生生砍成了十分之一，学到后面全把早期结构忘光了！",
+    "when_to_care": "每当你放大训练 token 总量 D、调整全局 Batch Size B、或者配合 µP 放宽模型宽度时，都应该按 `τ_norm = B / (η λ D)` 重新校准 `weight_decay`，并且务必对词表 Embedding 层关闭权重衰减。"
+  },
+  "observations": [
+    {
+      "source_label": "旋转平衡：权重衰减如何平衡神经网络中的学习（Kosson 等人，2023）",
+      "metric": "effective_angular_step_size_stability",
+      "delta": "证明尺度不变归一化层中的解耦 WD 并非缩减模型容量，而是通过平衡径向增长使权重达到稳态范数并保持恒定的期望角更新速率",
+      "notes": "解释了为何固定 WD 会在梯度/学习率比例不同的层之间造成范数失衡，以及为何在 Pre-LN Transformer 中移除 WD 会破坏收敛。"
+    },
+    {
+      "source_label": "随着模型与数据集规模扩大如何设置 AdamW 的权重衰减（Wang & Aitchison，2024）",
+      "metric": "wd_transfer_across_model_and_data_scale",
+      "delta": "将 AdamW 权重诠释为时间尺度为 `τ_iter = 1 / (η * λ)` 的更新量 EMA；保持最优 epoch 级时间尺度恒定意味着：在 µP 下，WD 必须随数据集规模 `D` 增大而**减小**，并随模型规模 `N` 增大而**增大**",
+      "notes": "推翻了在训练周期和批大小扫描中盲目照抄固定 `wd = 0.1` 的普遍习惯。"
+    },
+    {
+      "source_label": "Power Lines：LLM 预训练中权重衰减与批大小的缩放定律（Bergsma 等人，NeurIPS 2025）",
+      "metric": "predicted_optimal_wd_and_batch_size",
+      "delta": "进一步精炼了 Wang & Aitchison 的结论，表明最优 AdamW 时间尺度 `τ = B / (η λ D)` 随单参数 token 比 `D/N` 遵循严格的幂律，从而能在大规模训练前精准预测最优 WD；同时推导出了 `B_opt` 与 `B_crit` 关于 `D` 的幂律",
+      "notes": "在 Cerebras CS-3 上完成了大规模实证验证。"
+    },
+    {
+      "source_label": "OLMo 2（AI2，2025）",
+      "metric": "embedding_norm_and_training_stability",
+      "delta": "将非尺度不变的词嵌入层排除在权重衰减之外（`no_decay_embeddings`），防止了嵌入范数坍缩并消除了梯度范数尖峰",
+      "notes": "对旋转平衡理论的直接生产级印证：WD 在归一化层与非归一化层上的物理行为截然不同。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在现代 Pre-LN/RMSNorm Transformer 中，绝大多数二维权重矩阵都是**尺度不变（scale-invariant）**的：将矩阵 $W$ 乘以一个正常数几乎不会改变该层的输出！那么解耦权重衰减（`wd = 0.1`）究竟在起什么作用？它干的**绝不是**经典的 L2 容量正则化。\n\n三篇里程碑式论文揭示了背后的真实物理机制：\n1. **旋转平衡（Rotational Equilibrium，Kosson 等人，2023）：** 每次随机梯度更新都会叠加一个近似正交的步长向量，由勾股定理可知这会使 $\\|W\\|$ 沿径向持续膨胀。权重衰减按比例收缩 $\\|W\\|$，直到径向增长与衰减收缩相抵消——从而维持稳态权重范数，并保持**恒定的有效角学习率（effective angular learning rate）** $\\Delta \\theta \\propto \\sqrt{\\eta \\lambda}$！\n2. **作为 EMA 的 AdamW（Wang & Aitchison，2024）：** 展开解耦 AdamW 的迭代公式可以看出，参数本质上是近期更新量的指数移动平均（EMA），其遗忘时间尺度为 $\\tau_{\\text{iter}} = \\frac{1}{\\eta \\lambda}$ 步（或占总数据集/训练周期 $D$ 的比例 $\\tau = \\frac{B}{\\eta \\lambda D}$）。\n3. **Power Lines（Bergsma 等人，2025）：** 最优时间尺度 $\\tau = \\frac{B}{\\eta \\lambda D}$ 随过训练比例 $D/N$ 遵循一条平滑的幂律——这精确解释了为什么每当你把训练 token 数、批大小或模型宽度翻倍时，盲目照抄 `wd = 0.1` 会导致超参数迁移失效！\n\n## 机制与净室架构\n\n给定以 token 计的批大小 $B$、峰值学习率 $\\eta$、解耦权重衰减 $\\lambda$、总训练 token 数 $D$ 以及总优化器步数 $T = D / B$：\n\n- **迭代空间 EMA 半衰期 / 时间尺度：** $\\tau_{\\text{iter}} = \\frac{1}{\\eta \\lambda}$ 步。\n- **归一化周期时间尺度（整次训练中被记住的窗口占比）：** $\\tau_{\\text{norm}} = \\frac{\\tau_{\\text{iter}}}{T} = \\frac{B}{\\eta \\lambda D}$。\n\n**可落地的缩放法则：** 当把训练周期 $D$ 翻倍（同时固定 $B$ 和 $\\eta$）时，应**将 $\\lambda$ 减半**（或遵循 Power Lines 关于 $D/N$ 拟合出的幂律指数），以免优化器以两倍的速度遗忘早期学到的结构！当把批大小 $B$ 翻倍（固定 $D$ 和 $\\eta$）时，应按比例同步调整 $\\lambda$ 以保持 $\\tau_{\\text{norm}}$ 匹配。\n\n```python\ndef compute_adamw_timescale_wd(\n    target_tau_norm: float,        # fraction of run for EMA timescale (fit on proxy run!)\n    batch_tokens: float,           # B (tokens per optimizer step)\n    total_tokens: float,           # D (total training tokens)\n    peak_lr: float,                # eta\n) -> float:\n    \"\"\"Solves tau_norm = B / (eta * wd * D) for decoupled weight decay wd.\"\"\"\n    # Total steps T = D / B; tau_iter = target_tau_norm * T = 1 / (eta * wd)\n    total_steps = total_tokens / batch_tokens\n    tau_iter = max(target_tau_norm * total_steps, 1.0)\n    return 1.0 / (peak_lr * tau_iter)\n\n# Example: proxy run has B=0.5M, D=10B (T=20K), lr=6e-4, optimal wd=0.1\n# -> tau_iter = 1 / (6e-4 * 0.1) = 16,667 steps -> tau_norm = 0.833\n# Scaling up to D=100B, B=2M (T=50K), lr=3e-4:\n# -> wd_scaled = compute_adamw_timescale_wd(0.833, 2e6, 100e9, 3e-4) = 0.08\n```\n\n## 工程实践陷阱与论文/代码差异\n\n- **非尺度不变词嵌入上的权重衰减坍缩（OLMo 2）：** 输入词嵌入（`wte`）在查表后并**不像**线性投影层那样紧跟着逐行归一化——施加高强度 WD 会把罕见词的嵌入向量一路拉向零，诱发范数坍缩和梯度尖峰。务必将词嵌入（以及所有偏置项与 RMSNorm 缩放参数）排除在 WD 之外（参见 `fp32-precision-islands-and-wd-masks`）。\n- **PyTorch 与自定义 `lr * wd` 耦合核查：** 务必确认你的优化器真正实现了**解耦的** `w <- w * (1 - lr * wd)`。如果有人误把 `weight_decay` 传给了采用 L2 正则的传统 Adam（`g + wd * w`），上述时间尺度数学公式将完全失效！\n- **宽度迁移时的欠阻尼与过阻尼（`mup-and-completep`）：** 在 µP 下，隐藏层峰值学习率按 $\\propto 1/\\text{width}$ 缩放，如果不把 $\\lambda$ 随宽度成比例**放大**（即“独立 WD”缩放：保持 `lr * wd` 恒定，而非保持 `wd` 恒定！），乘积 $\\eta \\lambda$ 就会被压缩。\n- **`10T+` token 超长周期训练：** 在 `100B`-token 代理实验上表现完美的固定 `wd = 0.1`，一旦被拉长 `100x` 到 `10T` tokens，往往会过度遗忘早期进展——务必始终重新核查 $\\tau_{\\text{norm}} = B / (\\eta \\lambda D)$！\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 典型范围 | 耦合 / 重调说明 |\n|---|---|---|---|\n| `tau_norm`（`B / (η λ D)`） | 在小型代理扫描中拟合（通常 `~0.1 – 1.0`） | `0.05 – 2.0` | 按 Power Lines（`2505.13738`）随 `D/N` 温和微调。 |\n| `independent_wd`（搭配 μP） | 跨宽度固定 `eta * wd` | 使 `wd` 与 `lr` 成反比缩放 | 在不同模型宽度间维持完整的旋转平衡。 |\n| `no_decay_params` | 1D 归一化参数、偏置项与**词嵌入**（OLMo 2 风格） | 强制核查项 | 防止嵌入范数坍缩与罕见词漂移。 |\n\n## 100 步冒烟测试\n\n1. 在前几千步内记录各隐藏层二维矩阵的 `w.norm()` 以及 `update.norm() / w.norm()`（角步长代理指标）：确认权重范数干净地稳定在平衡点附近，而不是坍缩向 `0` 或无界线性膨胀。\n2. 在**每一次**扫描的实验配置日志中都打印 `tau_norm = batch_tokens / (peak_lr * wd * total_tokens)` —— 一眼就能抓出不同长度/批大小实验对比中暗藏的 5×–20× 时间尺度失配！\n\n## 何时不应使用\n\n- **切勿**将旋转平衡 WD 缩放盲目套用到**未归一化**层（词嵌入、偏置、未归一化的最终 LM 头）或带内置范数约束的 Frank-Wolfe 类优化器（`scion-norm-constrained-lmo`）上，因为后者已在更新规则中内建了范数约束。\n- 当从解耦 AdamW 切换为 `cautious-weight-decay` 时需重新审视假设（后者有效占空比大约为 `~0.5x`，因此名义 `wd` 通常需要放大 `~1.5x–2x`）。\n"
+}

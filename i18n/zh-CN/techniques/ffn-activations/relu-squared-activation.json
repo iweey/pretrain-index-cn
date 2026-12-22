@@ -1,0 +1,31 @@
+{
+  "source_sha": "6b1a7c1a2c655917",
+  "name": "平方 ReLU（ReLU²）激活函数",
+  "summary": "用基于 max(0, x)^2 的两矩阵 FFN 替代 GELU 或三矩阵 SwiGLU，能够自然诱导出极高的激活稀疏性（>85%–95% 精确零值）、更简洁的硬件算子，并在 124M 极速刷榜与 56B Nemotron-H 训练中均展现出强劲的等 FLOP 性能。",
+  "ai_guide": {
+    "tldr": "把经典 ReLU 的输出再做一次平方，既去掉了 SwiGLU 的第三个矩阵和复杂指数运算，又能让大约 90% 的中间神经元自然归零，算得快、省显存还不容易掉点。",
+    "pain_point": "当今主流的 SwiGLU 需要三个矩阵和昂贵的指数运算（exp），且激活值几乎全是稠密非零数，既吃显存带宽又很难做稀疏推理加速。ReLU² 则用最朴素的“负数清零、正数平方”恢复了简洁的两矩阵结构：大矩阵更契合 GPU Tensor Core，没有 exp/erf 等超越函数，而且天然让 85%–95% 的神经元输出严格的 0。就像整理工具箱时，与其每次把所有工具都拿出来调一遍（SwiGLU），不如只把真正用得上的核心工具威力加倍、其余 90% 直接关在抽屉里不动，干活又快又省力。",
+    "when_to_care": "无论是追求极致速度的 modded-nanogpt 刷榜、混合 Mamba-Transformer 架构（如 Nemotron-H），还是计划在未来部署稀疏激活加速推理的模型预训练，ReLU² 都是极具竞争力的 SwiGLU 替代方案；但在 FP8 下使用时需留意平方带来的异常值放大。"
+  },
+  "observations": [
+    {
+      "source_label": "Primer: Searching for Efficient Transformers（So 等，Google，NeurIPS 2021）",
+      "metric": "训练计算效率（training_compute_efficiency）",
+      "delta": "平方 ReLU 是进化搜索发现的杠杆率最高的架构原语，在同等计算量下稳定优于 ReLU 和 GELU",
+      "notes": "2022–2023 年曾短暂被 SwiGLU 盖过风头，随后在 2024–2026 年因极速刷榜及稀疏/混合架构再度崛起。"
+    },
+    {
+      "source_label": "Nemotron-H（NVIDIA）",
+      "metric": "精度与稀疏度（accuracy_and_sparsity）",
+      "delta": "在 8B 与 56B 前沿 FP8 混合 Mamba-2 Transformer 训练中全面采用两矩阵 ReLU² FFN，在效率/精度权衡上优于 SwiGLU，并带来极高的天然 FFN 稀疏度",
+      "notes": "两个更大的 GEMM（4d）相比 SwiGLU 三个更小的 GEMM（8/3 d）还能获得更高的 Tensor Core 利用率和更干净的张量并行切分。"
+    },
+    {
+      "source_label": "modded-nanogpt speedrun",
+      "metric": "降至 3.28 验证集 Loss 的挂钟时间（wall_clock_to_3.28_val_loss）",
+      "delta": "在所有现代刷榜纪录中全面标准化采用 ReLU² 替代 GELU 与 SwiGLU，同时实现更快的算子执行速度与更低的验证集 Loss",
+      "notes": "完全不含 exp/erf 等超越函数运算（不像 GELU/SiLU），使得 ReLU² 速度极快。"
+    }
+  ],
+  "body": "## 机制\n\n平方 ReLU（Squared ReLU）在经典的**两矩阵** FFN（`W_up: d -> 4d`，`W_down: 4d -> d`）中将 MLP 非线性替换为 `ReLU(x)^2 = max(0, x)^2`。与 `swiglu-and-gated-ffns` 类似，它在正半轴产生二次响应（`x^2`），从而比线性 ReLU 或平滑 GELU 具有更锐利的特征选择性——同时省去了第三个权重矩阵（`W_gate`）、消除了逐元素超越函数运算（SiLU/GELU 中的 `exp`），并在 FFN 中间向量中自然诱导出 `85%–95%` 的精确零值！\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass ReLUSquaredFFN(nn.Module):\n    def __init__(self, d_model: int, d_ff: int):\n        super().__init__()\n        self.w_up = nn.Linear(d_model, d_ff, bias=False)\n        self.w_down = nn.Linear(d_ff, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return self.w_down(F.relu(self.w_up(x)).square())\n```\n\n## 超参数旋钮与安全默认值\n\n- **隐藏层宽度：** `d_ff = 4 * d_model` 恰好与 `8/3 * d_model` 的 SwiGLU 保持完全相同的参数量和 FLOPs（`2 × 4d² == 3 × (8/3)d²`）。\n- **稀疏推理红利：** 极高的精确零值比例（`~90%+`）使得模型在下游部署时无需事后“ReLU 化”（post-hoc reluification），就能直接享受大规模激活稀疏剪枝/加速（例如 DejaVu / ProSparse / TurboSparse）！\n\n## 100 步冒烟测试\n\n- 记录精确零值比例 `(act == 0).float().mean()`（初始化时应接近 `0.50`，并在训练过程中平稳攀升至 `0.80–0.92`，同时不能坍缩到 `1.0` 造成神经元全部死亡），并监控 `max(act)` 以确保二次项数值保持在 BF16/FP8 的动态范围之内。\n\n## 权衡、失效模式与规模行为\n\n- **极端学习率下的死神经元风险：** 与 GELU/SiLU 不同，ReLU² 在 `x < 0` 处梯度严格为零；应避免过大的初始偏置漂移，或在 step 0 未经 warmup 就施加超大步长学习率，以免永久杀死大批 FFN 单元。\n- **FP8 异常值检查：** 由于 `x^2` 会把较大的正预激活值进一步平方放大，在低精度训练时请务必搭配 `fp8-blockwise-training` 或权重衰减。\n"
+}

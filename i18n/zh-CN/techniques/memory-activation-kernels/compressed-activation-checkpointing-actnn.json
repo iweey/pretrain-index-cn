@@ -1,0 +1,31 @@
+{
+  "source_sha": "3cfa27312ad64c14",
+  "name": "量化与压缩激活检查点（ActNN 与 GACT）",
+  "summary": "通过分组缩放将前向保存的激活值随机量化为 2-bit/4-bit 整数（ActNN、架构无关的 GACT），并在反向传播时即时反量化，从而替代完整的 BF16 激活存储——或者省去激活重计算（recomputation）带来的约 ~33% 额外 FLOPs。",
+  "ai_guide": {
+    "tldr": "训练爆显存时，传统重计算（Activation Checkpointing）是“扔掉中间结果、反向时重新算一遍”，多花 33% 算力；ActNN/GACT 则是把中间结果先压缩打包成 2-bit/4-bit 存起来，反向再解压，用极少显存又省了重算时间。",
+    "pain_point": "反向传播算梯度必须用到前向算出来的中间激活值，这些数据动辄占掉大半显存。常规解法就像做题草稿纸不够用：要么买更大的桌子（爆显存 OOM），要么做完就撕草稿、验算时重做一遍（重计算，慢 33%）。ActNN/GACT 给出了第三条路：把草稿拍成极小体积的压缩缩略图存起来，验算时放大看一眼就行；只要压缩时用“无偏随机舍入”，平均梯度完全不走样。",
+    "when_to_care": "当你训练显存严重吃紧、处于显存受限（HBM-bound）场景，且手头有融合的位打包（bit-packing）CUDA/Triton 内核时适用；不过在现代大模型预训练中，由于存在极端离群激活，通常更推荐选择性重计算或原生的 FP8 激活压缩（COAT）。"
+  },
+  "observations": [
+    {
+      "source_label": "ActNN (Chen et al., UC Berkeley, ICML 2021)",
+      "metric": "激活显存削减（activation_memory_reduction）",
+      "delta": "通过分组量化与混合精度比特分配将保存的激活压缩至 2-bit，大幅削减激活显存占用，精度损失几乎可忽略，且相对全重计算仅有极低算力开销",
+      "notes": "无偏随机舍入确保反向梯度在期望意义上保持无偏。"
+    },
+    {
+      "source_label": "GACT (Liu et al., UC Berkeley, ICML 2022)",
+      "metric": "架构无关的显存节省（architecture_agnostic_memory_savings）",
+      "delta": "通过 PyTorch 的 saved_tensors_hooks 拦截 autograd 保存的张量，无需重写网络层即可在 Transformer 与 GNN 等通用架构上自动施加量化压缩",
+      "notes": "动态比特分配机制会自动为高方差敏感层保留更高的比特宽度。"
+    },
+    {
+      "source_label": "COAT (Xi et al., NVIDIA / Tsinghua, 2024)",
+      "metric": "FP8 激活压缩（fp8_activation_compression）",
+      "delta": "将压缩激活存储直接拓展至带动态范围扩展的原生 FP8 缓冲区，并与 FP8 优化器状态协同设计，在显著降低 HBM 占用的同时追平 BF16 损失",
+      "notes": "关于 COAT 完整的 FP8 优化器+激活协同设计，详见独立条目 coat-fp8-optimizer-activation-compression。"
+    }
+  ],
+  "body": "## 问题与动机\n\n在保留完整 BF16 激活（速度快，但占用海量 HBM）与**激活检查点（activation checkpointing）**（HBM 占用低，但重新执行前向需额外消耗 **~+33% FLOPs**）之间，帕累托前沿上还存在第三个选项：**对保存的激活值进行有损压缩**。前向矩阵乘的输入（为计算 `dW = dY^T @ x` 而保存的 `x`）和非线性层输入仅出现在*反向*传播中——这意味着适度的量化噪声完全**不会**污染前向损失！只要对前向激活采用**无偏随机舍入（unbiased stochastic rounding）**进行压缩，由此算出的权重梯度在**期望上就依然严格无偏**。\n\n## 机制与净室架构\n\n1. **分组量化 + 随机舍入（ActNN）：**\n   - 将每个保存的激活张量 `x` 划分为大小为 `B`（例如 `64` 或 `128`）的连续小组 `g`。\n   - 用 FP16/BF16 记录每组的 `(min_g, scale_g)`，将数值映射到 `b`-bit 整数 `[0, 2^b - 1]`（`b = 2, 4, 或 8`），并执行随机舍入：`q = floor(u + rand(0, 1))`。\n   - 将 4 个（`2-bit`）或 2 个（`4-bit`）整数位打包（bit-pack）进单个字节，实现 **4×–8× 的激活 HBM 缩减**。\n   - 在反向传播计算 `dW`/`dX` 之前即时反量化，用完立即释放。\n2. **Autograd Hook 拦截（GACT）：** 利用 `torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook)`，让*任意* PyTorch 模块无需重写 `Linear`/`LayerNorm` 类即可自动获得保存张量压缩能力，同时动态为梯度方差敏感度更高的层分配更高比特宽度（`4/8-bit`）。\n\n```python\nimport torch\n\ndef pack_group_int4_stochastic(x: torch.Tensor, group_size: int = 128, bits: int = 4):\n    \"\"\"Conceptual unbiased per-group stochastic activation quantizer (bit-packed in CUDA/Triton).\"\"\"\n    shape = x.shape\n    flat = x.reshape(-1, group_size).float()\n    qmax = (1 << bits) - 1\n\n    x_min = flat.min(dim=-1, keepdim=True).values\n    x_max = flat.max(dim=-1, keepdim=True).values\n    scale = (x_max - x_min).clamp_min(1e-8) / qmax\n\n    u = (flat - x_min) / scale\n    # Stochastic rounding keeps E[dequant(q)] == x exactly!\n    q = torch.floor(u + torch.rand_like(u)).clamp_(0, qmax).to(torch.uint8)\n    return q, x_min.to(torch.bfloat16), scale.to(torch.bfloat16), shape, x.dtype\n\ndef unpack_group_int4(payload):\n    q, x_min, scale, shape, dtype = payload\n    x_hat = q.float() * scale.float() + x_min.float()\n    return x_hat.reshape(shape).to(dtype)\n\n# Context-manager integration (GACT pattern):\n# with torch.autograd.graph.saved_tensors_hooks(pack_fn, unpack_fn):\n#     out = model(inputs)\n```\n\n*（注：生产级 CUDA 内核会把 2/4 个整数位打包进单个 `uint8` 字节，并在寄存器内通过基于 Philox 计数器的伪随机数生成器融合 RNG——如果不做位打包，`uint8` 张量相比 BF16 只能节省 2× 显存。）*\n\n## 工程踩坑与代码/论文差异\n\n- **超大离群值放大问题**：LLM 的重尾激活（`massive-activations-outlier-kurtosis`，峰值可达中位数的 10,000×）会拉爆整组的 `x_max - x_min`，在 2-bit 量化下把该组所有正常坐标全部压扁到同一个整数桶里！务必将 **RMSNorm/LayerNorm 输入、注意力 softmax 以及残差流** 保留在 BF16/FP16，或者改用更小的分组 / `COAT` FP8 动态范围扩展。\n- **Python `saved_tensors_hooks` 开销**：若对成千上万个微小的中间张量运行未融合的 PyTorch `pack`/`unpack` 钩子，会引发严重的 CPU 调度减速。应按 `tensor.numel() >= min_size` 过滤钩子，并执行融合位打包内核。\n- **确定性舍入会摧毁收敛**：把随机舍入替换成最近舍入会在数十亿 token 上静默引入系统性梯度偏差，导致训练 loss 在远高于基线的水平提前停滞！\n- **与重计算叠加时的重复压缩**：如果某个张量位于 `torch.utils.checkpoint` 块内部，切勿再去量化那些原本就会被直接丢弃的激活；只应针对真正留存下来的非重算张量（例如在选择性检查点后保留的 Linear 输入）施加压缩。\n- **非逐比特可复现性**：即时随机 RNG 如果需要严格可复现，必须使用以 `(step, layer, tensor_id)` 为键的确定性 Philox 种子。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型范围 | 作用与调优法则 |\n|---|---|---|\n| `bits` | `4`（LLM 安全值）/ `2`（CNN 或按敏感度调优） | Transformer 建议从 `4-bit` 起步；`2-bit` 在离群值处容易引发剧烈的梯度方差尖峰。 |\n| `group_size` | `64 – 128` | 更小的分组能更好隔离离群值，代价是元数据开销略升（每组 `2×2B`）。 |\n| `min_numel_to_compress` | `>= 65,536` | 跳过微小偏置项、1D 归一化权重以及元数据占比大于节省量的小张量。 |\n| `skip_sensitive_ops` | Softmax、RMSNorm、Embeddings | 将高敏感度张量保持 BF16/FP32 不压缩。 |\n| `rounding_mode` | `stochastic`（强制） | 最近舍入在长程训练中会产生梯度偏差。 |\n\n## 100 步冒烟测试\n\n1. 在第 1 步执行 32 次随机采样，计算梯度的均方误差以及**期望偏差** `||E[g_quant] - g_exact||`；确认偏差趋近于 `0`（呈 `O(1/sqrt(32))` 衰减）。\n2. 在相同随机种子和数据下，将 100 步损失曲线与未压缩 BF16 基线对比，并验证端到端单步挂钟时间**快于**全量激活检查点——否则选择性重计算更划算！\n3. 检查峰值 HBM 缩减量（`torch.cuda.max_memory_allocated()`），确认确实获得了真实的位打包显存节省。\n\n## 何时不要使用\n\n- 切勿在存在极端离群值或早期 FP8/FP4 动力学不稳定的前沿 LLM 预训练中使用 2-bit ActNN——应优先选用 `selective-activation-checkpointing` 或 `coat-fp8-optimizer-activation-compression`（原生 FP8 Tensor Core 存储）。\n- 如果缺乏融合的 CUDA/Triton 位打包内核，请避免使用；在 Hopper/Blackwell Tensor Core 上，急切模式（eager）PyTorch 的 `uint8` 量化往往比直接重算 BF16 激活还要慢。"
+}

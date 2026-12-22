@@ -1,0 +1,49 @@
+{
+  "source_sha": "e7f6b1a03bafc753",
+  "name": "科学 PDF/HTML 转 LaTeX 提取与迭代数学语料挖掘",
+  "summary": "通过结合保 LaTeX 网页提取（OpenWebMath）、种子到 fastText 的迭代 Common Crawl 挖掘（DeepSeekMath：从约 15B 种子扩展至 120B 数学 Token）以及神经/版面感知的 PDF 转 Markdown+LaTeX OCR（Nougat、MinerU），挽救被通用 HTML/PDF 解析器毁坏的完整公式、上下标、表格与证明。",
+  "ai_guide": {
+    "tldr": "普通网页和 PDF 解析器一碰数学公式就乱码，这套组合拳专门抢救理科学霸数据：从网页源码还原 LaTeX 公式、用小模型滚雪球式从全网挖出 120B+ 数学页、再用懂双栏排版的 PDF OCR（MinerU）把论文精准转成 Markdown+LaTeX。",
+    "pain_point": "普通文本提取器看数学论文就像把分数 $\\frac{a}{b}$ 压扁成 ab、把双栏论文横着串行读成天书，模型怎么可能学会多步数学推导？OpenWebMath 直接从 HTML 的 MathJax/MathML 里原样抠出公式；DeepSeekMath 像“滚雪球寻宝”，拿 15B 好数学页当诱饵，用 fastText 迭代 4 轮在全网挖出 120B 数学宝藏；MinerU 则先识别论文版面再分块 OCR，彻底告别端到端 OCR 容易发疯无限循环写公式的毛病。",
+    "when_to_care": "当你计划提升模型的数学推理、STEM 科学问答或学术论文理解能力（无论是主预训练还是推理中训练/退火阶段），高质量的 LaTeX 数学与 PDF 语料挖掘是绕不开的核心胜负手。"
+  },
+  "observations": [
+    {
+      "source_label": "OpenWebMath（Paster 等，2023）",
+      "metric": "math_downstream_sample_efficiency",
+      "delta": "通过抢救标准提取器丢弃的 MathJax/KaTeX/MathML 公式，直接从 Common Crawl HTML 构建了高质量 14.7B Token 的保 LaTeX 网络数学语料库",
+      "notes": "成为后续所有迭代数学语料挖掘流水线的核心种子池。"
+    },
+    {
+      "source_label": "DeepSeekMath（Shao 等，2024）",
+      "metric": "math_corpus_yield_and_benchmark_gain",
+      "delta": "基于 fastText 的迭代种子挖掘流水线历经 4 轮迭代并结合人工标注域名召回，将约 15B 种子 Token（OpenWebMath）扩充至 120B 高质量网页数学 Token",
+      "notes": "大幅超越标准 Common Crawl 数学切片，在 GSM8K/MATH 上甚至可与体量大得多的模型一较高下。"
+    },
+    {
+      "source_label": "Nougat（Blecher 等，2023）",
+      "metric": "scientific_pdf_to_latex_fidelity",
+      "delta": "视觉 Transformer OCR 直接将学术 PDF 页面图像转写为干净的 MultiMarkdown + LaTeX，挽救了被 pdftotext/pypdf 搞成乱码的公式",
+      "notes": "GPU 开销较大，且在嘈杂或扫描页上偶发重复幻觉循环。"
+    },
+    {
+      "source_label": "MinerU（Wang 等，2024）",
+      "metric": "multilingual_layout_aware_pdf_extraction",
+      "delta": "采用版面检测 + 专用公式/表格/OCR 流水线，将复杂多栏学术 PDF 转化为结构化 Markdown + LaTeX，同时过滤页眉、页脚与水印",
+      "notes": "相比无版面引导的端到端整页 OCR，大幅减少了幻觉复读循环。"
+    },
+    {
+      "source_label": "Nemotron-CC-Math（NVIDIA，2025）",
+      "metric": "latex_math_corpus_scale_and_quality",
+      "delta": "结合版面感知的 lynx 渲染与针对性 LLM 清洗，回收 MathJax、KaTeX 与 MathML 公式，产出 Nemotron-CC-Math-3+（133B Token）和 Nemotron-CC-Math-4+（52B Token）",
+      "notes": "统一将数学记号标准化为 LaTeX，同时清除样板噪声并修复 Common Crawl 数学页面中不一致的格式。"
+    },
+    {
+      "source_label": "FinePDFs（HuggingFaceFW，2025/2026）",
+      "metric": "multilingual_pdf_corpus_yield",
+      "delta": "借助 datatrove 从 105 个 Common Crawl 快照（2013 年夏至 2025 年 2 月）的 4.75 亿份 PDF 文档中提取出约 3T Token（覆盖 1,733 个语种-文字对，其中 978 个超 1M Token，66 个超 1B Token，ODC-By 1.0 许可）",
+      "notes": "在趋于饱和的 HTML 网页文本之外，解锁了大规模多语种 PDF 预训练语料。"
+    }
+  ],
+  "body": "## 问题与动机（Problem & Motivation）\n\n在通用解析器下，数学与科学预训练语料遭受着巨大的静默信号损失。在网页端，通过 MathJax、KaTeX、MathML 或维基百科 LaTeX 图片 `alt` 属性渲染的公式会被直接剥离或拍扁（`\\frac{a}{b}` 凭空消失或变成 `ab`）。在 PDF 端，双栏学术论文、矢量定位字形、矩阵与下标在 `pdftotext` 下直接碎成一锅乱码。此外，通用网页中的数学内容只占 Common Crawl 的极小比例——因此想高召回率地挖出干净的 STEM 页面，必须依靠迭代式领域发现，而不能靠朴素关键词规则。\n\n## 机制与净室架构（Mechanism & Clean-Room Architecture）\n\n现代 STEM 语料构建融合了三条互补流水线：\n\n1. **保 LaTeX 网页提取（`OpenWebMath`）：** 解析原始 HTML/DOM 树，在样板剔除运行之前拦截 `<script type=\"math/tex\">`、MathML `<math>`、KaTeX 注释以及公式图片 `alt` 属性，确定性地将其统一转换为 `$...$` / `$$...$$` LaTeX 格式。\n2. **迭代种子-fastText 挖掘（`DeepSeekMath`）：** 以干净种子语料（`OpenWebMath`）为正样本、随机 Common Crawl 文档为负样本训练 fastText 分类器；对 Common Crawl（及去重后的 URL 域名）打分，人工核验边界高召回域名并将确认的数学域名/页面纳入正样本池；重复 3–4 轮（在剥离样板的同时将约 15B 种子扩展至 120B Token）。\n3. **版面感知 PDF OCR（`MinerU` / `Nougat`）：** 面对扫描版或公式密集的 PDF，优先选用模块化的“版面检测 → 阅读顺序排序 → 专用公式/表格 OCR + 原生文本层对齐”（`MinerU`），胜过单步端到端整页图像 OCR（`Nougat`），并剥离页眉、页脚、页码与参考文献块。\n4. **2025–2026 网络规模 PDF 与数学流水线（`FinePDFs`、`Nemotron-CC-Math`）：** 现代语料库将这一范式扩展到全量 Common Crawl PDF 快照（`FinePDFs`：经由 `datatrove` 提取约 3T Token / 4.75 亿文档 / 1,733 个语种-文字对）以及版面感知 `lynx` 渲染 + 针对性 LLM LaTeX 清洗（`Nemotron-CC-Math`：133B `3+` 与 52B `4+` Token）。\n\n```python\ndef iterative_math_mining_round(\n    seed_positives: list[str],\n    crawl_negatives: list[str],\n    crawl_pool_iter,\n    domain_stats: dict[str, list[int]],\n    train_fasttext_fn,\n    threshold: float = 0.5,\n) -> tuple[list[dict], list[str]]:\n    clf = train_fasttext_fn(pos=seed_positives, neg=crawl_negatives)\n    mined_docs = []\n    for doc in crawl_pool_iter:\n        score = clf.predict_pos_prob(doc[\"text\"])\n        d = doc[\"domain\"]\n        domain_stats.setdefault(d, [0, 0])\n        domain_stats[d][1] += 1\n        if score >= threshold:\n            domain_stats[d][0] += 1\n            mined_docs.append({**doc, \"math_score\": score})\n\n    # Surface domains where >10% of pages match for targeted human audit / seed expansion\n    candidate_domains = [\n        d for d, (hits, total) in domain_stats.items()\n        if total >= 20 and (hits / total) >= 0.10\n    ]\n    return mined_docs, candidate_domains\n```\n\n## 工程踩坑与代码-论文差异（Practitioner Gotchas & Code-vs-Paper Divergences）\n\n- **OCR 复读循环幻觉：** 端到端神经 OCR 模型（`Nougat`）在空白页边距、水印或模糊扫描件上偶发无限重复 LaTeX 死循环（`\\begin{aligned} & ... \\\\`），用纯重复噪声毒化 Token 预算。务必运行 n-gram 重复度过滤器，并将提取出的字母数字比例与 PDF 原生文本层（若存在）交叉校验。\n- **多栏 PDF 的阅读顺序错乱：** 从左到右直接横穿双栏阅读，会把毫不相干的定理与公式在句中强行拼接。务必使用版面感知的分栏阅读排序（`MinerU`）。\n- **数学领域基准污染：** 迭代网络挖掘非常容易精准翻出 AoPS 讨论帖、StackExchange 解答、奥数备考 PDF 以及逐字引用 `GSM8K`/`MATH`/`AIME` 原题的博客文章。**每一轮**挖掘结束后都必须执行严格的 n-gram 与语义去污染（`benchmark-decontamination-and-canary-probes`）！\n- **保 LaTeX 提取与散文过滤器的冲突：** 原始 LaTeX 极易触发 Gopher 的符号/词比例、停用词和花括号拒绝规则（`heuristic-and-url-rule-filtering`）。挖出的数学页面必须送入专门针对数学标定的启发式过滤器。\n- **FastText 迭代过拟合：** 3–4 轮之后，挖掘分类器容易死磕种子网站共享的 URL 样板或导航栏特征（例如 MathJax CDN 词汇、论坛签名）。每轮都需从被拒绝的候选域名中重新采样难负样本，并人工审计新召回域名的精确率。\n\n## 旋钮与超参数（Knobs & Hyperparameters）\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 迭代挖掘轮数 | `3 - 4` 轮 | 中 | 第 4 轮后若无人工审计难负样本，精确率收益迅速递减 |\n| 域名提升阈值 | `>= 10%` 页面被判为正样本 | 中 | 整站挖掘数学域名能找回非英文及稀疏 LaTeX 宝藏页面 |\n| PDF 解析策略 | 原生 LaTeX 源码（arXiv）→ `MinerU` 版面 OCR → 跳过损坏扫描件 | 高 | 只要有原始 arXiv `.tex` 源码，永远优先于 OCR |\n| 复读保护阀 | 丢弃高重复 4-gram / 10-gram 比例的页面 | 高 | 彻底清除 OCR 死循环幻觉 |\n\n## 100 步冒烟测试（100-Step Smoke Test）\n\n- 横跨 HTML 数学站与双栏学术 PDF 随机抽检 30 篇提取文档；验证分式、矩阵、极限与下标均干净地渲染在合法的 LaTeX 定界符中。\n- 挖掘刚完成、生成训练分片之前，立即测量与留出 `GSM8K` 和 `MATH` 测试集的精确 n-gram 重叠率。\n- 核查第 `r` 轮与第 `r+1` 轮之间总 Token 产出，以及 100 个新浮现域名上的 fastText 精确率。\n\n## 何时不要使用（When NOT to Use）\n\n- 对已经拥有原始 `.tex` 源码压缩包的大批原生数字版 arXiv 论文跑重度 GPU 神经 PDF OCR。\n- 几乎不含科学公式且不打算向 STEM/推理能力倾斜 GPU 预算的纯通用散文流水线。\n"
+}

@@ -1,0 +1,37 @@
+{
+  "source_sha": "77d8bc8271d3178f",
+  "name": "三明治归一化与外围归一化（Sandwich-LN & Peri-LN）",
+  "summary": "在残差分支内部每个子层变换的输入前和输出后（汇入残差主干道之前）同时放置归一化层，既消除 Pre-LN 的隐藏状态无界增长与巨型激活尖峰，又不重新引入 Post-LN 的梯度爆炸。",
+  "ai_guide": {
+    "tldr": "在每个注意力和 FFN 支路的“入口”和“出口”各装一个 RMSNorm，同时保持主干道残差加法原封不动——既让梯度畅通，又彻底锁死任何子层往主干道倒进百倍异常大数值。",
+    "pain_point": "传统 Pre-LN 只在支路入口做归一化，却不管支路出口吐出来的数值有多大。到了 7B–32B 以上的超深大模型或 FP8 低精度训练时，某些层会突然吐出比别人大 100 倍的“巨型激活”直接砸进残差主干道，引发剧烈 Loss Spike。Sandwich-LN / Peri-LN 就像在每个车间的进料口和出料口都装上质检限流阀，但不堵住车间外的主传送带（残差加法），以区区 1%–3% 的算力开销根治了大模型的深层激活爆炸。",
+    "when_to_care": "当你训练 7B–32B+ 以上的多万亿 token 大语言模型、FP8/FP16 低精度模型，或者在 Pre-LN 预训练中反复遇到中后期 Loss Spike 与深层范数飙升时，采用 Gemma 2/3 或 OLMo 2 风格的 Sandwich-LN / Peri-LN 搭配 QK-Norm 是目前最稳妥的工业级解药。"
+  },
+  "observations": [
+    {
+      "source_label": "CogView: Mastering Text-to-Image Generation via Transformers (Ding et al., 2021)",
+      "metric": "fp16_overflow_stability",
+      "delta": "在 4B 文生图 Transformer（FP16）中提出 Sandwich-LN（残差分支内前置 + 后置子层归一化），成功消除了深层多模态预训练中严重的 FP16 激活溢出尖峰",
+      "notes": "随后演化为基于 RMSNorm 的形式，广泛应用于 2B–32B+ 规模的 LLM 预训练。"
+    },
+    {
+      "source_label": "Gemma 2 Technical Report (2024)",
+      "metric": "production_adoption",
+      "delta": "在 Gemma 2 全系列（2B、9B、27B，BF16）的注意力与 FFN 子层输入端与输出端全面采用 RMSNorm，实现了大规模稳定训练",
+      "notes": "与 logit 软封顶（logit soft-capping）以及交错式局部/全局注意力联合使用。"
+    },
+    {
+      "source_label": "2 OLMo 2 Furious (2025)",
+      "metric": "loss_spike_reduction",
+      "delta": "在 7B、13B、32B（4T–6T tokens, BF16）规模上，将 RMSNorm 移至包裹子层输出端（残差分支内部的后置子层归一化）并配合 QK-Norm，大幅减少了 Loss Spike 并支持更高的学习率",
+      "notes": "在 OLMo 1 及早期 OLMo 2 训练持续遭遇尖峰后，正式取代了标准 Pre-LN。"
+    },
+    {
+      "source_label": "Peri-LN: Revisiting Normalization Layer in the Transformer Architecture (ICML 2025)",
+      "metric": "activation_variance_and_grad_norm",
+      "delta": "在 400M 至 3.2B 受控消融实验中证明，相比 Pre-LN（指数/无界增长）与 Post-LN（浅层梯度消失），外围归一化实现了跨深度均衡的激活增长与稳定的梯度范数",
+      "notes": "为 CogView / Gemma 2 / OLMo 2 的归一化布局奠定了系统化的理论基础。"
+    }
+  ],
+  "body": "## 问题与动机\n\n标准 **Pre-LN**（`x + F(Norm(x))`）通过为反向传播提供无阻碍的恒等高速公路，解决了 Post-LN 的早期梯度爆炸问题。然而，它在深层与大规模训练中引入了一种更隐蔽的病灶：由于 `F(Norm(x))` 在加回 `x` 之前完全未经归一化，残差流范数 `||x_l||` 单调增长（通常为 `O(sqrt(L))`，在离群通道中甚至呈指数级增长），这剥夺了深层的相对更新杠杆（“深度诅咒 / curse of depth”），并在 `7B–32B+` 或低精度（FP8/FP16）下触发突发性 Loss Spike。\n\n**Sandwich-LN / Peri-LN** 兼得两者之长：它**完整保留干净的恒等高速公路**，同时在每个子层的*输出*加回残差流之前即刻对其进行归一化。\n\n## 机制与干净架构实现\n\n对比四种经典归一化布局：\n\n- **Post-LN（2017）：** `x = Norm(x + F(x))` —— 归一化位于残差主干道*之上*（梯度不稳定）。\n- **Pre-LN（2019）：** `x = x + F(Norm(x))` —— 主干道干净，但子层输出方差无界。\n- **Sandwich-LN / Peri-LN（CogView、Gemma 2、ICML 2025）：** `x = x + Norm_post(F(Norm_pre(x)))` —— 主干道干净，**并且**每个注意力与 FFN 子层的输入和输出均严格有界。\n- **OLMo 2 变体（分支内子层后归一化）：** `x = x + Norm_post(F(x))` —— 省去了分支内的 `pre_norm`（注：仍配合 `qk-norm` 与 `final_norm` 使用）。\n\n因为 `Norm_post` 位于残差分支**内部**，残差加法本身仍是纯粹的恒等映射（`+`），从而保证梯度一路顺畅回传至第 0 层——同时确保无论是注意力还是 FFN 都绝不可能向残差流注入 100 倍的激活尖峰。\n\n```python\nimport torch\nimport torch.nn as nn\n\n\nclass RMSNorm(nn.Module):\n    def __init__(self, d_model: int, eps: float = 1e-6):\n        super().__init__()\n        self.weight = nn.Parameter(torch.ones(d_model))\n        self.eps = eps\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x_f = x.float()\n        rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)\n        return (x_f * rms).to(x.dtype) * self.weight\n\n\nclass SandwichPeriLNBlock(nn.Module):\n    \"\"\"Transformer block with peripheral (pre + post sub-layer) RMSNorm.\"\"\"\n\n    def __init__(self, d_model: int, attn: nn.Module, ffn: nn.Module, eps: float = 1e-6):\n        super().__init__()\n        self.pre_attn_norm = RMSNorm(d_model, eps)\n        self.post_attn_norm = RMSNorm(d_model, eps)\n        self.pre_ffn_norm = RMSNorm(d_model, eps)\n        self.post_ffn_norm = RMSNorm(d_model, eps)\n        self.attn = attn\n        self.ffn = ffn\n\n    def forward(self, x: torch.Tensor, **attn_kwargs) -> torch.Tensor:\n        # Clean identity residual highway with bounded sub-layer outputs\n        x = x + self.post_attn_norm(self.attn(self.pre_attn_norm(x), **attn_kwargs))\n        x = x + self.post_ffn_norm(self.ffn(self.pre_ffn_norm(x)))\n        return x\n```\n\n## 工程踩坑与代码-论文差异\n\n- **切勿将 OLMo 2 的布局与 2017 年 Post-LN 混淆：** OLMo 2 将 `RMSNorm` 放在残差分支*内部*（`x + Norm(F(x))`），绝非外部（`Norm(x + F(x))`）。放错到外部会立刻复现 2017 Post-LN 的训练不稳定性。\n- **新增归一化增益的权重衰减风险：** RMSNorm 数量翻倍，意味着 `post_*_norm.weight` 意外滑入解耦权重衰减参数组的风险也翻倍。务必豁免全部归一化权重——或搭配零初始化的 `zero-centered-rmsnorm` `(1 + w)`。\n- **显存带宽开销与激活显存：** 每块额外增加两次 RMSNorm 会发射受显存带宽受限的逐元素归约内核，并增加反向传播所需保存的中间张量，除非使用算子融合或配合 `selective-activation-checkpointing`。\n- **与残差初始化缩放的交互：** 由于 `Norm_post` 会立刻重缩放子层输出，GPT-2 风格的 `1 / sqrt(2L)` 输出投影缩小初始化（`W_O`、`W_down`）在第 0 步的幅值效果会被部分抵消（不过仍有助于控制方向方差）；务必观察第 0 步 loss 并重新标定最优学习率——Sandwich/Peri-LN 通常能承受比 Pre-LN 更高的峰值学习率。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 安全默认值 | 取值范围 / 说明 | 作用效果 |\n| --- | --- | --- | --- |\n| `placement` | `pre + post`（Peri/Sandwich） | 或分支内 `post-only`（OLMo 2） | 在残差相加前限制子层输出幅值 |\n| `norm_type` | `RMSNorm` | 可选 `(1 + w)` 零中心化参数化 | 比 LayerNorm 更快，归约次数更少 |\n| `eps` | `1e-6` | `1e-6 – 1e-5` | 防止近零子层输出时除零 |\n| `weight_decay` | `0.0` | 豁免所有归一化增益 | 防止静默压扁子层输出 |\n\n## 100 步冒烟测试\n\n1. 在第 100 步和第 1,000 步绘制全部层 `0 .. L-1` 的 `rms(x_l)`：曲线增长应平滑受控（亚线性/均衡），而非在末层暴涨 10–100 倍。\n2. 核实前向计算图中 `post_attn_norm` 和 `post_ffn_norm` 严格执行在残差 `+` 加法**之前**（而不是包裹在加法之外）。\n3. 检查吞吐开销：融合后的 RMSNorm 仅应增加 `< 2–4%` 的步时；若超过 `8%`，请通过 Triton/Liger 算子融合归一化与残差加法。\n\n## 何时不要使用\n\n- **极速小型速度竞赛（`< 300M` 参数、短训练周期）：** 这类显存带宽受限的小模型极少遭遇深层残差方差爆炸，额外的归一化内核反而会带来肉眼可见的挂钟开销。\n- **当准备用 `ngpt-hyperspherical-transformer` 或 `dynamic-tanh-and-derf-norm-free` 彻底取代归一化层时：** 这些范式在整块内采用了完全不同的有界几何约束。"
+}

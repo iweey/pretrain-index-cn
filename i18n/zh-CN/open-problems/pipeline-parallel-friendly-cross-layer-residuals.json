@@ -1,0 +1,11 @@
+{
+  "source_sha": "6a62427e1e49992a",
+  "name": "流水线并行（Pipeline-Parallel）友好的多流与跨层残差拓扑结构",
+  "summary": "加宽的多流残差（mHC）和长程捷径（Value Residuals、U-Net skips、YOCO）在单节点上带来了巨大的 IsoFLOP 收益，但当流水线并行（PP=16）沿模型深度切分时，它们会让跨阶段的点对点（P2P）激活通信带宽成倍暴涨。",
+  "ai_guide": {
+    "tldr": "给神经网络加宽“高速公路”或拉“跨层直达电梯”在单机上效果极好，但放到超大集群按层切分训练时，机器之间的网络会被塞爆，急需兼顾效果与通信的新设计。",
+    "pain_point": "现代新架构喜欢让残差流变宽 4 倍（mHC），或者让第 1 层的数据直接跳给最后一层。如果整个模型都在一台机器里，就像同一栋楼里传纸条，几乎不花时间；但千亿大模型必须把楼层拆散到 16 栋不同的大楼里（流水线并行 PP=16），跨楼传 4 倍宽的快递车队会直接堵死大楼之间的高架桥（InfiniBand 网络），让 GPU 干等数据。",
+    "when_to_care": "当你设计新型残差连接或跨层特征复用结构，并打算将其扩展到 100B+ 参数量、跨节点启用流水线并行（PP / DualPipe）的集群上训练时，不能只看单机 8 卡的 Loss 曲线，必须同步评估跨阶段 P2P 带宽开销。"
+  },
+  "body": "## 问题描述\n\n2024–2026 年间最具杠杆效应的三项架构突破——`hyper-connections-mhc`（`4×` 加宽的残差高速通道）、`value-residual-learning`（`V_1 -> V_L` 捷径）以及 `cross-layer-kv-sharing-yoco-cla`——都打破了 `pipeline-parallelism-zero-bubble-dualpipe` 所假定的干净的 `1× d_model` 顺序边界。在 `PP=16` 的前沿集群上，跨越 InfiniBand 边界传输 `4×` 激活值（或长程跳跃张量）可能会彻底破坏 DualPipe 的计算-通信重叠。\n\n## 为何先前尝试停滞不前\n\n- 架构研究者大多在 `PP=1`（`8×H100` FSDP）环境下做消融实验，此时跨层张量都驻留在本地 HBM 中，因此直到 `100B+` 规模集成时才会撞上节点间 P2P 带宽悬崖。\n\n## 供智能体测试的候选假设\n\n1. **阶段内局部 mHC / 分层窄桥流水线并行（Hierarchical Narrow-Bridge PP）：** 在每个 PP 阶段*内部*运行 `n=4` 的 Birkhoff 约束多流 `mHC`（零额外节点间流量！），并严格在 PP 阶段边界处投影压缩回 `1×` 或 `2×` 精简流。\n2. **量化 FP8/FP4 P2P 残差桥接：** 在 PP 阶段之间的网络传输链路上，使用分块 FP8（per-block FP8）加误差反馈（error feedback）对多流残差张量进行在线压缩，同时在本地保留精确的 FP32 Birkhoff 稳定性。\n"
+}

@@ -1,0 +1,31 @@
+{
+  "source_sha": "5ede4d37db14744f",
+  "name": "跨分词器迁移与词嵌入初始化（WECHSEL、FOCUS、ZeTT）",
+  "summary": "在跨语言或垂直领域持续预训练中替换或扩充已有 LLM 的分词器，同时通过语义化方式初始化新增的词嵌入与输出层行向量——借助对齐的静态词向量（WECHSEL）、重叠词元的 sparsemax 组合（FOCUS）或零样本预测词嵌入的超网络（ZeTT）——避免耗费数十亿 token 才能从冷启动中恢复。",
+  "ai_guide": {
+    "tldr": "给已经训好的大模型“换一本更高效的新字典”（换分词器）时，不靠瞎猜随机初始化新词向量，而是借用旧字典里意思相近的词来给新词“翻译起跑”。",
+    "pain_point": "很多英文大模型读中文、小语种或专业代码时，一句话被切得稀碎（token 数是英文的 3–8 倍），推理慢又烧钱。但如果直接给它换一套新分词器，所有新词的嵌入向量都会变成一团随机噪声；一开训，巨大的错误梯度就像一场地震，还没等新词学明白，就把模型原本辛辛苦苦学到的推理能力震碎了。WECHSEL、FOCUS、ZeTT 就像给转校生配了一份双语词汇对照表：新字典里和旧字典相同的词直接原封不动抄过来，陌生的词则用旧字典里语义最像的几个词加权拼出来，让模型几乎无缝衔接。",
+    "when_to_care": "当你基于一个开源英文强基座做中文/小语种/垂直领域持续预训练（CPT），且原分词器在目标领域的切分效率极差、需要大换血或大幅扩词表时非常关键；如果你是从零预训练新模型，或者只加不到 100 个特殊控制符，则不需要这套流程。"
+  },
+  "observations": [
+    {
+      "source_label": "WECHSEL (Minixhofer et al., NAACL 2022)",
+      "metric": "cross_lingual_transfer_sample_efficiency",
+      "delta": "借助对齐的多语言静态词嵌入初始化目标语言子词嵌入，显著优于随机初始化，并在适配期间追平甚至超越多语言基线模型",
+      "notes": "直接复制完全重叠的词元，并在对齐的 FastText 空间中利用 k 个最近邻源词元插值合成新词元。"
+    },
+    {
+      "source_label": "FOCUS (Dobler & de Melo, EMNLP 2023)",
+      "metric": "monolingual_specialization_and_cpt_loss",
+      "delta": "在快速静态词嵌入空间中对重叠词元执行 sparsemax 稀疏组合，以极低的对齐开销在跨语言任务上全面超越随机初始化和启发式子词均值初始化",
+      "notes": "省去了 WECHSEL 所需的外部双语对齐词向量词典。"
+    },
+    {
+      "source_label": "ZeTT: Zero-Shot Tokenizer Transfer (Minixhofer et al., NeurIPS 2024)",
+      "metric": "zero_shot_perplexity_after_tokenizer_swap",
+      "delta": "训练好的超网络可针对任意目标分词器零样本预测完整的词嵌入与输出反嵌入矩阵，大幅压低持续预训练启动前的初始困惑度飙升",
+      "notes": "在跨越截然不同的文字体系或压缩率进行适配时尤为有效。"
+    }
+  ],
+  "body": "## 问题与动机\n\n以英文为核心的 LLM 在非拉丁文字上会遭遇灾难性的词元膨胀（每句话的 token 数常常达到英文的 3–8 倍），在专业科学和代码领域同样如此，这同时推高了训练成本和推理延迟。替换分词器可以解决切分效率问题，但**每一个非重叠的新 token ID** 都会丢失其预训练好的输入词嵌入（`wte`）和输出投影（`lm_head`）。随机初始化会破坏内部残差流的范数尺度，引发剧烈的早期梯度冲击——在新词向量还没收敛之前，就先把模型原有的下游推理知识给覆盖洗掉了。\n\n跨分词器词嵌入迁移在持续预训练启动前，将源词嵌入矩阵中的语义几何结构完整“移植”到目标词表中。\n\n## 机制与从零实现架构\n\n这三种里程碑方法遵循相同的接口——完全匹配字面的重叠词元直接原样复制，然后把每个全新词元的行向量 `e_target[t]` 合成为源词嵌入矩阵 `E_source` 的结构化函数：\n\n1. **WECHSEL：** 将源语言和目标语言的静态词向量（例如 FastText）对齐到共享双语空间中。对每个新目标词元，通过余弦相似度找到它的 `k` 个最近邻源词元，并对这些源词元的 LLM 词嵌入取带温度的 softmax 加权平均。\n2. **FOCUS：** 在使用*混合*重叠词表分词后的目标语料上，低成本训练一个辅助 FastText 模型（无需外部双语词典）。基于 FastText 相似度，将每个新目标词元表示为重叠源词元的稀疏组合（`sparsemax`），相比稠密 softmax 保留了更锐利的局部语义。\n3. **ZeTT：** 训练一个超网络（例如基于词元字符串/子嵌入的小型字节/字符编码器或 Transformer），在单次前向传播中直接为任意未见过的分词器预测 `wte` 和 `lm_head` 的行向量——甚至在彻底更换分词器时实现零样本迁移。\n\n```python\nimport torch\n\ndef focus_like_transfer(\n    E_src: torch.Tensor,          # [V_src, d]\n    aux_src_overlap: torch.Tensor, # [O, m] static vectors of overlapping tokens\n    aux_tgt_new: torch.Tensor,     # [N_new, m] static vectors of new target tokens\n    overlap_src_ids: torch.Tensor, # [O] indices into E_src\n    top_k: int = 16,\n    tau: float = 0.1,\n) -> torch.Tensor:\n    # Cosine similarity between new target tokens and overlapping anchor tokens\n    q = torch.nn.functional.normalize(aux_tgt_new.float(), dim=-1)\n    k = torch.nn.functional.normalize(aux_src_overlap.float(), dim=-1)\n    sims = q @ k.T  # [N_new, O]\n    top_vals, top_idx = torch.topk(sims, k=min(top_k, sims.shape[1]), dim=-1)\n    # Softmax approximation of sparse support (swap for exact sparsemax if desired)\n    weights = torch.softmax(top_vals / tau, dim=-1)\n    anchors = E_src[overlap_src_ids].float()  # [O, d]\n    E_new = torch.einsum(\"nk,nkd->nd\", weights, anchors[top_idx])\n    return E_new.to(E_src.dtype)\n```\n\n## 实践避坑指南与代码/论文差异\n\n- **解绑 `lm_head` 不匹配陷阱：** 当词嵌入未绑定权重时，务必**同时**迁移 `wte` 和 `lm_head` 两个矩阵的行向量！如果只迁移输入词嵌入而让 `lm_head` 保持随机初始化，会立即引起输出熵爆炸，彻底毁掉热启动效果。\n- **尺度/范数保持：** 高维向量的凸加权平均，其 L2 范数永远*小于*单个原始向量（尤其是混合不相似的锚点时）。恢复训练前，必须对新行重新归一化，或将其行范数匹配到源词嵌入范数的中位数。\n- **分词器手术容易制造不可达槽位：** 手动增删 BPE 合并规则却不检查合并优先级顺序，可能会悄悄产生永远无法切出的“不可达（ill-tokenization）”槽位，或者破坏特殊词元边界。务必执行往返编码/解码校验（参见 `glitch-token-detection-and-regex-drift`）。\n- **恢复阶段的嵌入层学习率策略：** 在放开全模型梯度之前，先进行一小段第 1 阶段仅训练词嵌入的预热（或冻结/压低 Transformer 主干权重，给新初始化行施加更高的学习率倍率），往往能有效防止主干网络发生灾难性遗忘。\n- **特殊词元：** `<bos>`、`<eos>`、`<pad>` 以及对话/FIM 特殊词元向量必须*按角色/ID 直接复制*，切忌通过词汇相似度做平均。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 方法选择 | `FOCUS`（无需外部词典）、`WECHSEL`（有高质量双语向量）、`ZeTT`（零样本） | 中 | 对于垂直领域/语言特化，`FOCUS` 最简洁且最稳健 |\n| `top_k` 近邻数 | `8 - 32`（或精确 `sparsemax`） | 中 | 过大容易把向量平均成毫无区分度的各向同性均值 |\n| 行范数重缩放 | 将目标新行范数匹配到重叠行范数的中位数 | 高 | 防止第 0 步出现注意力/logit 尺度失配 |\n| 第 1 阶段预热 | 可选的仅词嵌入阶段（`100M - 1B` token） | 中 | 减轻初期词边界冲击对主干网络的拉扯漂移 |\n| 回放数据配比 | 恢复期间掺入 `5 - 20%` 源语言数据 | 高 | 防止丢失源领域的通用推理能力 |\n\n## 100 步冒烟测试\n\n- 验证所有精确字面重叠词元的映射满足 `E_tgt == E_src` 按位完全一致（包括 `<bos>`/`<eos>`）。\n- 在源语言和目标语言验证集切片上同时测量第 0 步验证集 **每字节比特数（BPB）**；将其与随机初始化（必须大幅更低）以及未改动的源模型（用来排查尺度/范数错误）做对比。\n- 在启动完整持续预训练前，确认新初始化行的 L2 范数以及与均值向量的余弦相似度分布均与重叠行保持一致。\n\n## 何时不要使用\n\n- 从零预训练基础模型且你从第 0 步就能完全掌控分词器——此时应直接从一开始就设计好多语言/多领域词表。\n- 极小规模的领域词表微调（新增 `< 100` 个控制符）——简单的子词均值初始化配合 SFT 就已足够，无需搭建辅助静态词向量流水线。\n"
+}

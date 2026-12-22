@@ -1,0 +1,37 @@
+{
+  "source_sha": "e7944185380884c2",
+  "name": "多语言温度采样、UniMax 轮次封顶与去重感知过采样（Multilingual Temperature Sampling, UniMax Epoch Capping & Duplication-Aware Upsampling）",
+  "summary": "通过温度采样（$p_i \\propto N_i^\\alpha$，典型值 $\\alpha \\in [0.3, 0.7]$）重新平衡极端跨语言语料偏斜，再使用 UniMax 显式最大轮次上限并将盈余预算重新分配给高资源语言，从而修复小语种过拟合——并在 FineWeb2 中进一步扩展为去重感知的质量重注（rehydration）。",
+  "ai_guide": {
+    "tldr": "训练多语言模型时，既不能按自然比例让小语种“饿死”，也不能靠传统温度采样让小语种被强行背诵 100 遍；UniMax 给每种语言设定最多重复看几遍的硬上限，把省下来的预算分给语料更丰富的语言。",
+    "pain_point": "互联网上英语语料动辄占一半，而很多小语种只有英语的万分之一。如果原样采样，模型几乎学不到小语种；如果用老办法强行提权（温度采样），总训练量放大到万亿 token 时，小语种语料会被死记硬背上百遍，就像只拿一本薄薄的词典翻来覆去背一百次，既背废了又挤占了其他语言看新书的时间。",
+    "when_to_care": "只要你在构建涵盖几十到上千种语言的多语言大模型，并且总训练 token 预算达到百亿乃至万亿级，就应当采用 UniMax 轮次封顶策略替代朴素温度采样。"
+  },
+  "observations": [
+    {
+      "source_label": "XLM-R（Conneau 等人，ACL 2020）",
+      "metric": "multilingual_cross_lingual_accuracy",
+      "delta": "在 100 种语言上，指数温度采样 p_i ~ N_i^alpha（alpha = 0.3）相较于朴素自然频率采样显著提升了低资源语言表现",
+      "notes": "同时指出如果 alpha 设得过低，会稀释高资源语言的表现。"
+    },
+    {
+      "source_label": "mT5（Xue 等人，NAACL 2021）",
+      "metric": "multilingual_balance_alpha",
+      "delta": "在 mC4（101 种语言）上采用 alpha = 0.3 的温度采样，在最高达 13B 参数的规模下平衡头部与长尾语言表征",
+      "notes": "后来因长尾语言出现严重重复背诵问题而被 UniMax 取代。"
+    },
+    {
+      "source_label": "UniMax（Chung 等人，ICLR 2023）",
+      "metric": "head_and_tail_multilingual_quality",
+      "delta": "用显式的逐语言最大轮次上限 N_cap 取代盲目的 N_i^alpha，并将剩余 token 均匀重分配给未达上限的语言，在高资源与低资源任务上均持续优于标准温度采样",
+      "notes": "消除了对微小语料高达 20-100 倍的有害重复。"
+    },
+    {
+      "source_label": "FineWeb2（Penedo 等人，2025）",
+      "metric": "low_resource_duplication_and_rehydration",
+      "delta": "将逐语言自适应过滤与去重感知重注（审慎地重新引入被过滤/重复聚类的数据）相结合，在不陷入纯粹盲目重复的情况下扩展了可用多语言预算",
+      "notes": "解决了数百种长尾语言中普遍存在的微小语料断崖问题。"
+    }
+  ],
+  "body": "## 问题与动机\n\n网络规模的多语言语料遵循极端的齐夫（Zipfian）分布：英语约占 40–60% 的 token，而数百种长尾语言的数据量相差 **4–6 个数量级**。自然频率采样（`alpha = 1.0`）会让低资源语言“饿死”，分到的更新占比 `< 0.01%`。经典温度采样（`p_i ∝ N_i^α`, `α ∈ [0.3, 0.7]`）虽然拉升了长尾语言——**但因为没有轮次上限**，当总训练预算 `B` 扩大时，微小语料会被迫重复 30–100 遍以上，在超过约 4 个 epoch 后引发严重的记忆化/过拟合（`data-constrained-epoch-scaling`），同时剥夺了高资源语言吸收新鲜唯一 token 的机会。\n\n**UniMax** 通过在预算分配中引入逐语言的**硬性最大轮次上限 `N_cap`**，从数学上根治了这一问题。\n\n## 机制与净室架构\n\n给定语言 `i = 1..L` 及其去重后的唯一 token 数 `c_i`、总训练预算 `B` 以及允许的最大轮次 `N_cap`（通常取 `1..4`）：\n\n1. 按唯一 token 数 `c_i` 从小到大对所有语言排序。\n2. 维护剩余预算 `R = B` 与尚未分配完毕的语言数量 `m = L`。\n3. 对每种语言 `i`，计算当前均分额度 `u = R / m`：\n   - 如果 `u <= N_cap * c_i`，则给语言 `i`（以及剩余所有更大的语言）都分配 `u` 个 token，并提前终止！\n   - 否则，将语言 `i` 封顶在 `N_cap * c_i` 个 token，从 `R` 中扣除该额度，将 `m` 减 1，继续处理下一种语言。\n\n```python\ndef unimax_allocation(\n    token_counts: dict[str, int],\n    total_budget: int,\n    max_epochs: float = 4.0,\n) -> dict[str, float]:\n    # Sort languages ascending by available unique tokens\n    items = sorted(token_counts.items(), key=lambda kv: kv[1])\n    alloc: dict[str, float] = {}\n    rem_budget = float(total_budget)\n    rem_langs = len(items)\n\n    for i, (lang, c_i) in enumerate(items):\n        cap = max_epochs * c_i\n        fair_share = rem_budget / rem_langs\n        if fair_share <= cap:\n            # All remaining languages can receive equal share without exceeding max_epochs\n            for rem_lang, _ in items[i:]:\n                alloc[rem_lang] = fair_share\n            rem_budget = 0.0\n            break\n        else:\n            alloc[lang] = cap\n            rem_budget -= cap\n            rem_langs -= 1\n\n    # Normalize to sampling probabilities (if sum(caps) < total_budget, renormalize)\n    total_alloc = sum(alloc.values())\n    return {k: v / total_alloc for k, v in alloc.items()}\n```\n\n## 工程踩坑与代码-论文差异\n\n- **用*分词后*的 token 数统计 `c_i`，绝不要用原始 GB / 字节数：** 在以英语为中心的分词器下，1 GB 的缅甸语/印度系语言/泰语文本所占的 token 数可能是 1 GB 英语的 3–6 倍。如果按字节数而非分词后 token 数跑 UniMax，高切分率（high-fertility）文字的预算会被严重扭曲（更糟的是，还会把模型容量浪费在支离破碎的字节片段上）。\n- **检查 `total_budget >= sum(cap_i)` 的边界情况：** 如果 `max_epochs * sum(c_i) < total_budget`，朴素 UniMax 会把每种语言的上限全部用完却还有预算剩余！此时要么稍微提高高资源语言（或英语/代码）的 `max_epochs`，要么在显式优先级分组下重归一化（例如让高资源锚点语言吸收剩余预算）。\n- **小容量模型上的多语言诅咒：** 在 `<= 1B` 参数的模型上给 100 多种语言平均分配预算，会因为嵌入层与 FFN 容量饱和而严重损害每种语言的能力。把宽泛均匀的长尾覆盖留给更大的模型，或聚焦于目标语系。\n- **先去重再统计 `c_i`：** 把抓取来的镜像重复网页算进语料大小，会虚增某语言的表面唯一 token 数，导致 UniMax 给垃圾克隆内容多分配预算。\n- **长尾语言的质量断崖：** 即使只有 2–4 个 epoch，微小爬取语料里往往充斥着比英语多得多的机翻垃圾；应配合逐语言启发式过滤（`heuristic-and-url-rule-filtering` / FineWeb2）和去重感知重注，而不是盲目重复有毒或高噪声文本。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型 / 推荐值 | 敏感度 | 说明 |\n| --- | --- | --- | --- |\n| 温度系数 `alpha`（旧法） | `0.3 - 0.7`（仅应*配合*轮次上限使用） | 高 | 在 `>1T` 预算下，`0.3` 会严重过度重复微小语料 |\n| UniMax `max_epochs`（`N_cap`） | `1.0 - 4.0`（与 `data-constrained-epoch-scaling` 对齐） | 高 | 防止长尾语言陷入记忆化断崖 |\n| 最小锚点占比 | 若有主目标语言权重，为英语/代码/数学预留显式百分比 | 中 | 对以英语为主的产品，纯均分 UniMax 会给小语种分配过多预算 |\n| 计数单位 | 去重且分词后的 token 总数 | 高 | 绝不要根据原始文件大小计算分配比例 |\n\n## 100 步冒烟测试\n\n- 打印一张按 `effective_epochs` 降序排列的 `(lang, unique_tokens, alloc_tokens, effective_epochs, prob)` 表格；断言**没有任何语言超过 `N_cap`**（除非总唯一语料小于 `total_budget / N_cap`）。\n- 为每个长尾语言抽样 10 篇文档，确认机翻垃圾和错语种样板页面没有霸占封顶后的宝贵预算。\n- 在早期消融实验中，跨头部、中部、尾部语言桶监控多语言 **每字节比特数（BPB）**——绝不要直接比较原始 token 交叉熵。\n\n## 何时不要使用\n\n- 仅需极小多语言尾部（`< 5%`）的单语或强英语主导模型——直接采用加权预算并给每种辅助语言加一个简单的 `<= 4` 轮上限更简单，也避免饿死英语和代码数据。\n- 超高资源语言搭配极小模型（此时哪怕塞进 `30` 种语言也已超出模型容量）。"
+}

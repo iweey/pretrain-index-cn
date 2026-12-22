@@ -1,0 +1,25 @@
+{
+  "source_sha": "ae2d20e86debde56",
+  "name": "Mamba-2（结构化状态空间对偶 / SSD）",
+  "summary": "用采用标量乘单位阵状态转移 A_t I 的硬件友好型选择性状态空间模型替代二次复杂度注意力，建立与分块掩码线性注意力的精确数学对偶，使训练能借助 Tensor Core 矩阵乘法高速运行，同时推理保持每 token O(1) 显存占用。",
+  "ai_guide": {
+    "tldr": "证明了把 Mamba 的状态衰减简化成“每个头一个标量乘单位阵”后，它和分块线性注意力在数学上完全等价，从而让状态空间模型终于能跑满 GPU 矩阵乘法引擎，训练提速 2–8 倍。",
+    "pain_point": "初代 Mamba-1 每个状态通道都有独立的衰减系数，导致训练时只能写特殊的串行关联扫描 CUDA 核函数，GPU 上最强大的 Tensor Core 矩阵乘法单元几乎闲置。Mamba-2 就像把一条每道工序速度各异的复杂手工线，改造成整齐划一的标量同步衰减线——不仅把单层记忆容量从 16 扩到 64–128，还能像 Transformer 一样切成块丢进 Tensor Core 狂飙，并天然支持多卡张量并行（TP）。",
+    "when_to_care": "当你构建长上下文高效混合模型（如 Nemotron-H 风格，约 8%–25% 全注意力 + 其余 Mamba-2），需要成熟稳定的 `mamba_ssm`/`flash-linear-attention` 生态及现成的 vLLM/SGLang 推理支持时，Mamba-2 是经过 15T–20T token 大规模实战检验的经典选择。"
+  },
+  "observations": [
+    {
+      "source_label": "Transformers are SSMs：Mamba-2（Dao & Gu，ICML 2024）",
+      "metric": "training_speed_and_perplexity",
+      "delta": "借助 Tensor Core 分块矩阵乘法实现比 Mamba-1 快 2–8 倍的训练速度，同时将状态维度 N 从 16 扩展至 64–128，在标准困惑度上持平或超越 Transformer++",
+      "notes": "纯 SSM 在精确联想回忆/重复制型大海捞针任务上仍落后于全 Softmax 注意力，从而催生了混合 SSM-Transformer 架构。"
+    },
+    {
+      "source_label": "Nemotron-H（NVIDIA，2025）",
+      "metric": "production_scale_accuracy_and_throughput",
+      "delta": "在 15T–20T token 上将 Mamba-2 层与约 8% 的全注意力层交替扩展，精度持平或超越同级纯 Transformer 模型，同时实现高达 3 倍的长上下文推理加速",
+      "notes": ""
+    }
+  ],
+  "body": "## 机制\n\nMamba-1 使用逐通道对角状态转移矩阵 `A_t`，迫使其依赖利用率低下的关联扫描（associative-scan）CUDA 核函数，无法充分利用 Tensor Cores。**Mamba-2（SSD）**将每个头的 `A_t` 约束为标量乘单位阵衰减 `a_t I`，揭示了选择性 SSM 与**半可分掩码线性注意力（semiseparable masked linear attention）**之间的精确数学对偶：\n- 将序列 `S` 切分为长度为 `Q`（如 `64` 或 `128`）的分块。\n- 通过稠密 Tensor Core `matmul` 计算块内输出（类似带衰减掩码 `L` 的局部线性注意力）。\n- 通过高速块间递推跨分块传播紧凑的 `[H, d_head, d_state]` 状态。\n- **并行模块布局（Parallel-block layout）：** Mamba-2 从模块输入直接并行投影出 `X, B, C, dt`（类似于 QKV 投影），并在输出投影之前加入 GroupNorm/RMSNorm（`rmsnorm_gated`），既提升了稳定性又便于张量并行（`TP`）。\n\n## 极简洁净室伪代码\n\n```python\n# Conceptual chunked SSD recurrence (use fla-org/flash-linear-attention or mamba_ssm fused Triton kernels in production)\nimport torch\n\ndef ssd_recurrent_step(state: torch.Tensor, x_t: torch.Tensor, B_t: torch.Tensor, C_t: torch.Tensor, a_t: torch.Tensor):\n    # state: [B, H, P, N], x_t: [B, H, P], B_t/C_t: [B, H, N], a_t: [B, H] in (0, 1)\n    state = state * a_t[..., None, None] + torch.einsum(\"bhp,bhn->bhpn\", x_t, B_t)\n    y_t = torch.einsum(\"bhpn,bhn->bhp\", state, C_t)\n    return y_t, state\n```\n\n## 关键超参数与安全默认值\n\n- **状态维度 `d_state`（`N`）：** `64` 或 `128`（增大 `N` 能以极小的速度代价直接提升上下文回忆容量）。\n- **TP 切分（`group_norm` / `RMSNormGated`）：** 将 `RMSNorm` 放在最终输出投影 `W_out` *之前*，使各 TP rank 能够独立归一化而无需跨卡同步；并将 `A_log` 与 `dt_bias` 保持在 **FP32** 且设置 `weight_decay = 0.0`。\n\n## 100 步冒烟测试\n\n- 在长度为 512 的随机序列上验证分块训练前向与逐步递推解码前向的精确等价性（`max |diff| < 1e-3`），并确认 `a_t = exp(dt * A)` 严格落在 `(0, 1)` 区间内（若 `A` 变为正数，状态会瞬间爆炸至 `Inf`！）。\n\n## 权衡、失效模式与规模行为\n\n- **根本回忆上限：** 固定尺寸的状态 `[H, P, N]` 无法在 128K token 范围内存储任意精确的逐字查找表；对于前沿通用大模型，应与约 `8%–25%` 的全注意力层交替排布（`hybrid-ssm-transformer-interleaving`），或将递推规则升级为 `gated-deltanet-linear-attention`。"
+}

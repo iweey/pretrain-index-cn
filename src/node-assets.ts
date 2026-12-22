@@ -24,6 +24,7 @@ export function createNodeAssetProvider(): StaticAssetProvider {
     getManifestJson: () => readTextIfExists(resolve(STATIC_DIR, "manifest.json")),
     getIndexJsonl: () => readTextIfExists(resolve(STATIC_DIR, "index.jsonl")),
     getGraphJson: () => readTextIfExists(resolve(STATIC_DIR, "graph.json")),
+    getGlossaryJson: () => readTextIfExists(resolve(STATIC_DIR, "glossary.json")),
     getWebAsset(filename: string) {
       if (filename === "og.png") {
         const ogPath = resolve(ROOT_DIR, "assets/social-preview.png");

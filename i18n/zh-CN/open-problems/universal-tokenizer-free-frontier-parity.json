@@ -1,0 +1,11 @@
+{
+  "source_sha": "ff827fcfb400d3c4",
+  "name": "100B+ 前沿规模下硬件高效的无分词器动态分块（Dynamic Patching）",
+  "summary": "BLT（8B）和 H-Net（1.3B）已证明动态字节分块在鲁棒性、代码和 DNA 任务上能追平甚至超越 BPE，但变长不规则批处理（ragged batching）在 Tensor Core MFU、上下文并行负载均衡以及 100B+ MoE 扩展上仍落后于 BPE。",
+  "ai_guide": {
+    "tldr": "去掉固定词表（BPE）、直接按字节动态打包让模型更聪明、更抗造，但在超大规模 GPU 集群上因为长短不一导致严重“算力摸鱼”，还没能彻底取代 BPE。",
+    "pain_point": "传统 BPE 把文本切成整齐划一的 Token，就像工厂里的标准集装箱，GPU 搬运起来效率拉满；但无分词器动态分块会根据内容难易随时变长变短（代码切得碎、散文切得长），就像大小完全随机的快递包裹。放到成百上千张卡做并行训练时，有的卡分到一堆小块忙到飞起，有的卡早早算完在原地发呆，导致整体硬件利用率（MFU）暴跌 20%–30%。",
+    "when_to_care": "当你研究去分词器架构（如 BLT、H-Net、纯字节模型），希望彻底解决算术拆分、多语言不公平、DNA/多模态原生统一建模，但又必须把模型做到百亿/千亿 MoE 集群高效训练和线上推理时。"
+  },
+  "body": "## 问题描述\n\n静态 BPE（`bpe-and-vocab-scaling`）带来了永久性的语言、算术和多模态碎片化问题——但在 `100B+` 规模下它依然占据统治地位，因为定长 Token 网格可以干净利落地映射到 FlashAttention、`context-parallelism-ring-ulysses` 和 `expert-parallelism-deepep` 上。如何在不因不规则分块（ragged patch）负载不均而损失 20%–30% MFU 的前提下，将 `byte-latent-and-dynamic-patching` 干净地扩展到 `100B+` 稀疏 MoE 集群，仍然是一个开放难题。\n\n## 为何先前尝试停滞不前\n\n- 动态分块的长度在不同序列间差异巨大（代码/JSON 会产生短分块，散文则产生长分块），这不仅在数据并行/上下文并行（Data/Context Parallel）各 rank 间制造出“拖尾卡”负载倾斜，也让推理服务时的 KV-cache 分页管理变得复杂。\n\n## 2026 年进展更新\n\n两篇 2026 年的论文消除了业界对字节级模型在推理延迟和缩放趋势上的主要质疑，但**`100B+` 稀疏 MoE 不规则批处理的 MFU 对齐**仍未解决：\n\n- **Fast BLT（并行与自投机解码）：** [arXiv:2605.08044](https://arxiv.org/abs/2605.08044) 通过三种变体攻克了 BLT 逐字节自回归解码缓慢的瓶颈：**BLT-D**（引入辅助分块扩散损失以支持多字节并行步进）、**BLT-S**（局部解码器跨越分块边界进行自投机，再通过一次全模型前向传播校验）以及 **BLT-DV**（BLT-D + 自回归校验）。三者在生成任务上的显存带宽开销据估算均比基线 BLT **降低了 `>50%`**。\n- **字节语言模型（缩放趋势与涌现切分）：** [Wang et al. (2026)](https://arxiv.org/abs/2610.05978) 表明，结合 `token-superposition-training` 与哈希嵌入的纯字节 Transformer **随着规模增大持续超越子词（subword）Transformer**。多达 `25%` 的中间层可以限制为类涌现切分的局部表征，并且投机解码的**接受 Token 数比子词 Transformer 高出 `3.4×`**。\n\n## 供智能体测试的候选假设\n\n1. **100B+ MoE 规模下的分块预算装箱（Patch-Budgeted Bin Packing）：** 将变长字节序列动态打包进**等分块数（equal-patch-count）**而非等字节数的微批次中，使每个 DP/CP rank 执行完全相同的潜在 Transformer FLOP，从而弥合不规则负载相对固定网格 BPE 的 MFU 差距。\n2. **H-Net / BLT + Engram 字节记忆协同：** 将动态边界路由（或参照 [arXiv:2610.05978](https://arxiv.org/abs/2610.05978) 的纯字节 + 哈希嵌入）与原始字节 n-gram 上的 `engram-and-hashed-ngram-memory` 结合，将静态词汇查表卸载到主机 DRAM。\n3. **解码栈对等基准测试：** 在相同的服务批大小和分页 KV-cache 碎片条件下，将 `BLT-D` / `BLT-S` / `BLT-DV`（[arXiv:2605.08044](https://arxiv.org/abs/2605.08044)）与带投机解码的子词 Transformer（[arXiv:2610.05978](https://arxiv.org/abs/2610.05978)）进行直接基准对比。\n"
+}

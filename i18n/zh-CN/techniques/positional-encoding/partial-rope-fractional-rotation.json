@@ -1,0 +1,31 @@
+{
+  "source_sha": "add03748a46b85d3",
+  "name": "部分旋转位置编码（Partial RoPE / 分数维旋转 / rotary_pct）",
+  "summary": "仅对每个注意力头通道中的一部分维度施加旋转位置编码（例如 GPT-NeoX/GPT-J 中的 rotary_pct=0.25，或 DeepSeek-V2/V3 中解耦出的 64 维 RoPE 切片），其余通道保持不旋转作为纯内容/NoPE 维度，从而降低 RoPE 开销、改善长上下文稳定性并保留语义表征容量。",
+  "ai_guide": {
+    "tldr": "不用给注意力头的全部维度都加上位置旋转，只转其中 25%–50% 的通道用来记位置，剩下的通道原封不动专心比对“内容本身”，既省算力显存又更好兼容 KV 压缩。",
+    "pain_point": "全维度 RoPE 强迫特征向量里的每一个数字都随距离发生旋转，导致模型想单纯按语义找“内容最像的词（不管它在哪）”变得很费劲，而且在 DeepSeek MLA 这类压缩 KV-Cache 的架构里，直接旋转压缩向量会破坏解码期的矩阵吸收加速。这就像给书架上的书贴位置标签：只需要在书脊留出一小块贴编号，没必要把整本书的封面文字全都印成坐标。Partial RoPE 让每个注意力头同时拥有“位置通道”和“纯内容通道”。",
+    "when_to_care": "当你设计 MLA（Multi-Head Latent Attention）类 KV 压缩架构、追求极致训练吞吐（如速度竞赛 modded-nanogpt）、或者希望在单个注意力头里兼顾精准局部位置感应与长程位置无关语义检索时，Partial RoPE 都是极低风险的高性价比默认选项。"
+  },
+  "observations": [
+    {
+      "source_label": "GPT-NeoX-20B (Black et al., EleutherAI, 2022)",
+      "metric": "throughput_and_convergence",
+      "delta": "仅对注意力头前 25% 的维度施加旋转位置编码（rotary_pct=0.25），在降低 RoPE 计算与显存开销的同时，收敛效果持平甚至优于全维度 RoPE",
+      "notes": ""
+    },
+    {
+      "source_label": "DeepSeek-V2 (DeepSeek-AI, 2024)",
+      "metric": "kv_compression_with_rope",
+      "delta": "在 MLA 内部将紧凑的 64 维 RoPE 切片（qk_rope_head_dim）与不旋转的内容通道（qk_nope_head_dim=128）解耦，成功解锁解码期矩阵吸收（matrix-absorption）并保持优异的长上下文质量",
+      "notes": ""
+    },
+    {
+      "source_label": "Fractional Rotation, Full Potential? Investigating Performance and Convergence of Partial RoPE (2026)",
+      "metric": "convergence_and_rope_memory_savings",
+      "delta": "发现仅旋转约 10% 的注意力头维度即可匹配全维度 RoPE 的收敛表现，同时将 RoPE 显存开销降低约 10 倍，并将部分旋转重新诠释为局部相位分辨率与位置无关语义匹配之间的权衡",
+      "notes": ""
+    }
+  ],
+  "body": "## 问题与动机\n\n对每个注意力头的 100% 通道全部施加旋转位置编码（RoPE），会迫使每一个特征维度都经历依赖距离的相位旋转——这不仅让注意力头难以执行纯粹**基于内容、位置无关**的检索（NoPE 行为），还成倍增加了 `cos`/`sin` 缓存的显存与计算开销。此外，在 `multi-head-latent-attention`（MLA）中，直接旋转压缩后的潜向量键（latent keys）会破坏解码阶段的矩阵吸收优化。\n\n**Partial RoPE** 将每个注意力头维度 `D` 拆分为宽度为 `d_rot = rotary_pct * D`（必须为偶数）的旋转子空间，以及宽度为 `D - d_rot` 的不旋转“NoPE/内容”子空间，从而在每一个注意力头内部同时兼顾精确的相对位置追踪与位置无关的语义匹配。\n\n## 机制与干净架构实现\n\n给定形状为 `[B, T, H, D]` 的 `q, k`：\n- 将 `q` 切分为 `[q_rot, q_nope]`，其中 `q_rot` 宽度为 `d_rot`（例如 GPT-NeoX 中为 `0.25 * D`，`modded-nanogpt` 中为 `0.5 * D`，或像 DeepSeek-V2/V3 那样采用独立解耦投影 `qk_rope_head_dim = 64` 搭配 `qk_nope_head_dim = 128`）。\n- 仅在 **FP32** 下对 `(q_rot, k_rot)` 施加标准 RoPE，而 `(q_nope, k_nope)` 保持完全不旋转。\n- 在送入 FlashAttention 之前，将 `[q_rot', q_nope]` 重新拼接回宽度 `D`。\n\n```python\nimport torch\n\ndef apply_partial_rope(\n    x: torch.Tensor,            # [B, T, H, D]\n    cos: torch.Tensor,          # [B, T, 1, d_rot // 2] (FP32 recommended)\n    sin: torch.Tensor,          # [B, T, 1, d_rot // 2]\n    d_rot: int,\n    interleaved: bool = False,\n) -> torch.Tensor:\n    assert d_rot % 2 == 0 and d_rot <= x.shape[-1]\n    x_rot = x[..., :d_rot].float()\n    x_pass = x[..., d_rot:]\n\n    if interleaved:\n        # DeepSeek / GPT-J style: pairs (2i, 2i+1)\n        x1, x2 = x_rot[..., 0::2], x_rot[..., 1::2]\n        out1 = x1 * cos - x2 * sin\n        out2 = x1 * sin + x2 * cos\n        rotated = torch.stack([out1, out2], dim=-1).flatten(-2)\n    else:\n        # HuggingFace Llama / GPT-NeoX rotate_half style: halves [0:d/2], [d/2:d]\n        half = d_rot // 2\n        x1, x2 = x_rot[..., :half], x_rot[..., half:]\n        rotated = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)\n\n    return torch.cat([rotated.to(x.dtype), x_pass], dim=-1)\n```\n\n## 工程踩坑与代码-论文差异\n\n- **交错式（Interleaved）与 `rotate_half` 的静默权重转换 Bug：** DeepSeek MLA / GPT-J 旋转的是相邻元素对 `(2i, 2i+1)`，而 HuggingFace Llama / GPT-NeoX 旋转的是前后两半 `[0:d_rot/2]` 与 `[d_rot/2:d_rot]`。加载 checkpoint 时如果开关配错，张量形状完全不报错，但模型输出会直接变成乱码！\n- **与 `qk-norm` 的执行顺序：** 务必明确决定并文档化：`qk-norm` 是包裹完整的 `[q_rot, q_nope]` 注意力头（最常见），还是分别对 `q_rot` 和 `q_nope` 单独归一化。注意由于 RoPE 是正交变换且保 L2 范数，`qk-norm` 放在 RoPE *之前*还是*之后*在数学上仅相差 BF16 舍入误差。\n- **频率基数（`theta`）缩放必须按 `d_rot` 计算：** 逆频率必须基于 `d_rot`（而**不是**完整头宽 `D`！）计算：`inv_freq = 1.0 / (theta ** (torch.arange(0, d_rot, 2) / d_rot))`。如果不小心在分母里传了完整的 `D`，会过早截断高频到低频的完整频谱！\n- **极小 `rotary_pct`（`<= 10%`）的边界：** 尽管 `arXiv:2603.11611` 表明约 10% 的分数维旋转在标准语言模型基准上就能匹配全 RoPE 收敛并节省约 10 倍 RoPE 显存，但将 `d_rot` 压低到 16–32 通道以下时，仍需在精确 token 计数、偏移复制（copy-offset）及算法状态追踪任务上做充分验证。\n- **FP32 RoPE 计算：** 务必在 FP32 下计算 `cos/sin` 及其旋转乘法，避免在长上下文（`> 8K`）下因 BF16 精度不足导致相位漂移。\n\n## 关键旋钮与超参数\n\n| 旋钮 | 典型值 | 取值范围 | 说明 |\n| --- | --- | --- | --- |\n| `rotary_pct` | `0.25` 至 `0.50` | `0.25` 至 `0.75` | `0.25`（GPT-NeoX），`0.33`（DeepSeek MLA 64/192），`0.50`（`modded-nanogpt`） |\n| `d_rot` | `32` 或 `64` | `16` 至 `64`（偶数） | 计算 `inv_freq` 时务必使用 `d_rot` 而非完整 `D` |\n| 内存排布（Layout） | `rotate_half` 或 `interleaved` | 显式配置开关 | 必须与推理引擎（vLLM/SGLang）保持一致 |\n| 旋转计算精度 | `fp32` | `fp32` | 旋转切片在送入 FlashAttention 前再转回 BF16 |\n\n## 100 步冒烟测试\n\n1. **范数守恒检查：** 验证每个注意力头满足 `||apply_partial_rope(x)||_2 == ||x||_2`（误差 `< 1e-4`），证明 `x_rot` 执行了严格正交旋转且 `x_pass` 未被修改。\n2. **直通切片精确核对：** 断言 `out[..., d_rot:]` 与 `x[..., d_rot:]` 逐比特完全一致。\n3. **频谱跨度审计：** 打印 `inv_freq[0]`（应为 `1.0`）与 `inv_freq[-1]`（应接近 `1/theta`，而**不是** `1/theta^{rotary_pct}`）。\n\n## 何时不要使用\n\n- 极小的注意力头（`D <= 32`），此时 `rotary_pct = 0.25` 仅剩 8 个旋转维度（4 对频率），会导致位置分辨率严重不足。\n- 当你的目标是*整层级别*的纯 NoPE 与全 RoPE 交错（`nope-and-hybrid-irope`），且希望在 NoPE 层彻底消除一切 RoPE 记账逻辑时。"
+}

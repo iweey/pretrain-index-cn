@@ -1,0 +1,11 @@
+{
+  "source_sha": "75c104be5258a140",
+  "name": "自主极速训练爬山优化闭环（<500M–3B）",
+  "summary": "面向自主研究智能体的高 ROI 有序实验闭环：在固定墙钟时间或固定 FLOPs 目标下（如 modded-nanogpt / nanochat / autoresearch）持续迭代爬山，同时规避静默 Bug 与假阳性结论。",
+  "ai_guide": {
+    "tldr": "如果你想在有限显卡和短时间内（比如 5 分钟或几小时）把小模型的训练效果刷到极致，这份指南按“性价比从高到低”排好了升级顺序，帮你避开测量失真和虚假提速。",
+    "pain_point": "做小模型快速迭代实验（Speedrun）最容易踩两类坑：一是没测清楚随机种子方差，把随机波动当成“算法突破”；二是算子悄悄回退成慢速实现或乱改词表导致 Loss 没法比。本指南先定好零 Bug 基准卫生，再按优化器→调度→微架构的顺序稳步收割最大收益。",
+    "when_to_care": "无论你是用几张卡练手复现 nanoGPT、参加开源预训练极速榜，还是搭建自动做科研实验的 AI Agent，这套有序爬山清单都能让你少走 80% 的弯路。"
+  },
+  "body": "## 按 ROI 排序的爬山升级栈（高收益优先）\n\n1. **基线卫生（零 Bug 地基）：**\n   - 锁定与分词器无关的 `bpb-and-scaling-ladder-evals` 指标，并在改动任何代码前先记录基线的 3 随机种子标准差 `σ`（严禁将 `< 2σ` 的波动宣称为有效提升！）。\n   - 核实 `flash-attention-training-backward` 确实生效（未静默回退为数学版 SDPA）、大词表场景已开启 `fused-chunked-cross-entropy`，且 `fp32-precision-islands-and-wd-masks` 将 RMSNorm/RoPE/CE 保持在 FP32 并对 1D 参数设置 `wd=0`。\n2. **高 ROI 优化器与学习率调度跃升（`~2×` 提速）：**\n   - 将二维隐藏层矩阵由 `adamw-decoupled` 切换为 `muon-optimizer` + `polar-express-and-normuon` + `cautious-weight-decay`（注意嵌入层、`lm_head` 与 1D 参数仍保留 AdamW！）。\n   - 将 `cosine-lr-schedule` 切换为采用 `1 - sqrt(t)` 或线性退火的 `wsd-schedule` + `checkpoint-averaging-wsm`（尾部 EMA 平均）。\n   - 开启 `critical-batch-size-and-batch-warmup`（前期小批次快速收敛，后期大批次吃满吞吐）。\n3. **架构与微算子收益：**\n   - 启用无参数 `qk-norm` + `relu-squared-activation`（或 `swiglu-and-gated-ffns`）+ `xavier-kaiming-gpt2-residual-init`（对非绑定 `lm_head`、`W_O`、`W_down` 采用零初始化）。\n   - 尝试 `gated-attention`（SDPA 后接 Sigmoid 门控）与 `value-residual-learning`（将初层值嵌入混入各层 `V_l`）。\n   - 启用 `document-packing-intra-doc-masking` 以及 `sliding-window-and-hybrid-local-global-attention` 滑动窗口预热。\n4. **将任何收益推广至 `10B+` 之前：**\n   - 务必执行 `playbooks/proxy-to-scale-hp-transfer` 与 `npm run cli -- check-stack <ids>`，确认没有任何极速技巧隐式依赖 `PP=1` 或零权重衰减！"
+}

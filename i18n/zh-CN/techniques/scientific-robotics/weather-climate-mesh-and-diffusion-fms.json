@@ -1,0 +1,31 @@
+{
+  "source_sha": "7ce1503f6aa96e41",
+  "name": "全球气象与地球系统基础模型（GraphCast / Aurora / GenCast）",
+  "summary": "在跨数十年的再分析气象语料（ERA5）上预训练行星级大气模拟器：包括多分辨率二十面体网格图神经网络（GraphCast）、跨越地表天气/空气污染/痕量气体的异构 3D Swin Transformer（Aurora），以及捕捉锐利极端天气分布而非模糊确定性均值的概率球面网格集合扩散模型（GenCast）。",
+  "ai_guide": {
+    "tldr": "把地球表面套上一层类似足球皮的多尺度网格，用图神经网络、3D Transformer 或扩散模型替代超算物理方程，几分钟就能预报未来 10–15 天全球天气甚至生成 50 条飓风概率路径。",
+    "pain_point": "如果直接把世界地图摊平当普通照片喂给 CNN，南北极的网格面积几乎缩成零，太平洋中间的日界线还会把台风一刀劈成两半；更糟的是，用普通 MSE 损失做确定性预测时，模型为了怕台风路径猜偏 100 公里挨“双重扣分”，干脆把 5 天后的风暴全都糊成一团平淡的平均云。GraphCast 像给地球包上无缝多尺度足球网格，GenCast 则像不再押注单一模糊路线，而是用扩散模型一口气画出 50 份清晰逼真的未来天气剧本。",
+    "when_to_care": "当你构建全球 1–15 天中短期气象预报、海洋波浪、空气污染扩散或极端风暴风险概率评估模型时，这三代地球系统基础模型（GraphCast / Aurora / GenCast）就是核心架构蓝图。"
+  },
+  "observations": [
+    {
+      "source_label": "GraphCast（Lam 等，Google DeepMind，Science 2023）",
+      "metric": "10_day_global_weather_skill_vs_nwp",
+      "delta": "通过多步自回归课程微调，仅消耗传统超级计算机运行时间的一小部分，就在绝大多数 10 天全球天气预报变量上超越了业务级确定性数值天气预报（HRES）",
+      "notes": "证明多分辨率二十面体网格彻底消除了经纬度网格固有的极区畸变。"
+    },
+    {
+      "source_label": "Aurora（Bodnar 等，Microsoft Research，2024）",
+      "metric": "multi_domain_earth_system_transfer",
+      "delta": "在多样化大气与再分析语料上预训练异构 3D Perceiver + Swin Transformer，并顺畅迁移至空气污染、海浪、热带气旋及高分辨率天气预报",
+      "notes": "借助 Perceiver 风格的变量编码，远远超越了固定 ERA5 变量模式的限制。"
+    },
+    {
+      "source_label": "GenCast（Price 等，Google DeepMind，Nature 2024）",
+      "metric": "probabilistic_15_day_ensemble_skill_and_extremes",
+      "delta": "在精细化二十面体网格上用条件扩散替代确定性 MSE 回归，生成了更锐利的极端天气轨迹，并在 15 天预报时效上超越领先的业务级物理集合预报系统（ENS）",
+      "notes": "解决了确定性 MSE 气象模型固有的“双重惩罚”高频模糊问题。"
+    }
+  ],
+  "body": "## 问题与动机\n\n经典数值天气预报（Numerical Weather Prediction, NWP）需要在 CPU 超级计算机上耗时数小时求解耦合的流体/热力学偏微分方程。若直接把 NWP 替换为在等距圆柱投影 `(lat, lon)` 网格上训练的现成 2D 图像 CNN/ViT，会撞上**三大行星物理特性陷阱**：\n1. **极区畸变与经度接缝：** 一个 `1° × 1°` 的网格单元在南北两极附近的物理面积趋近于**零**，同时 `±180°` 经线边界必须在球面上无缝卷绕相连！\n2. **异构多气压层变量：** 地表风速、海平面气压、37 个气压层的温度/湿度以及痕量气体拥有截然不同的物理单位和方差量级。\n3. **“双重惩罚（Double Penalty）”模糊难题：** 在确定性 MSE 损失下，将一条锐利的飓风路径哪怕偏置 100 公里，都会被惩罚*两次*（既漏报了真实路径，又误报了偏置位置）。于是 MSE 模型选择保守对冲，在 5 天之后把风暴**糊成毫无特征的平滑均值**！\n\n**GraphCast**、**Aurora** 与 **GenCast** 共同构筑了攻克这三大难题的现代行星级基础模型技术栈。\n\n## 机制与洁净室架构\n\n1. **多尺度球面网格上的编码-处理-解码（`GraphCast`）：**\n   - **网格 → 球面多网格（Grid → Mesh）：** 将面积不均匀的 `(lat, lon)` 输入网格 `(x_{t-1}, x_t)` 映射到**准均匀多分辨率二十面体网格**上（同时叠加全局粗边与局部细边，兼顾长距离行星波与锐利局部锋面！）。\n   - **处理器（Processor）：** 在球面网格上运行消息传递图神经网络层（`0` 极区畸变，严格闭合卷绕拓扑！）。\n   - **球面网格 → 网格（Mesh → Grid）：** 将预测的**残差变化倾向 `Δx_{t+1}`** 解码回 `(lat, lon)` 网格。\n   - **纬度加权 + 自回归课程损失：** 用 `cos(lat)` 对每个网格单元加权（与真实球面面积成正比！），按每个变量/气压层的气候学**残差标准差**进行归一化，并通过 `1 → 2 → ... → 12` 步展开的滚动推演进行自回归微调！\n2. **异构 3D 地球系统 Transformer（`Aurora`）：** 通过 **Perceiver 编码器**将可变集合的地表与大气气压层通道编码进统一的 3D 潜在立方体，利用遵循经度接缝球面卷绕的 **3D Swin Transformer** 进行处理，再解码回任意目标变量模式（天气、气溶胶、海浪！）。\n3. **概率球面扩散（`GenCast`）：** 借助球面图 Transformer 上的条件扩散预测**概率分布 `p(x_{t+1} | x_t, x_{t-1})`**——生成锐利且物理自洽的 **50 成员随机集合预报**，完整保留真实风暴强度与极端事件长尾！\n\n```python\nimport math\nimport torch\n\ndef latitude_weighted_residual_mse(pred_delta: torch.Tensor, target_delta: torch.Tensor,\n                                   lat_deg: torch.Tensor, var_std: torch.Tensor) -> torch.Tensor:\n    \"\"\"GraphCast-style area-weighted, residual-std-normalized spherical loss.\n    pred_delta, target_delta: [B, C_vars, H_lat, W_lon]\n    lat_deg: [H_lat] latitude coordinates in [-90, 90]\n    var_std: [1, C_vars, 1, 1] std of 6-hour temporal tendencies (x_{t+1} - x_t)\n    \"\"\"\n    # Weight proportional to true spherical cell area cos(lat), normalized to mean 1.0\n    w_lat = torch.cos(torch.deg2rad(lat_deg.float())).clamp(min=0.0)\n    w_lat = (w_lat / w_lat.mean()).view(1, 1, -1, 1)                    # [1, 1, H_lat, 1]\n    err_norm = (pred_delta.float() - target_delta.float()) / (var_std.float() + 1e-8)\n    return (w_lat * (err_norm ** 2)).mean()\n```\n\n## 工程踩坑与论文/代码差异\n\n- **归一化的是*残差*（`x_{t+1} - x_t`），而不仅是原始变量：** 高空位势高度随季节剧烈平缓起伏，但在 6 小时内仅发生极微小变化；直接按原始状态归一化会掩盖短期天气系统演变。务必用**逐变量时间差分标准差**来缩放误差！\n- **等距圆柱卷积在极点与日界线处失效：** 忘记跨 `±180°` 经度施加循环填充（circular padding）会人为把太平洋风暴拦腰截断；忘记 `cos(lat)` 面积加权会让狭小的极地冰封像素劫持超过 30% 的全局梯度预算。\n- **展开自回归微调的显存墙：** 对 12 个完整的 `0.25°` 全球推演步（`721 × 1440` 网格！）进行反向传播会瞬间撑爆 GPU 显存——**逐推演步梯度检查点（gradient checkpointing）**是强制标配。\n- **单一确定性推演 ≠ 极端天气风险：** 评估气旋强度或极端强降水时，绝不能只看确定性 RMSE 提升；必须评测**谱动能（spectral kinetic energy）**（检查高频能量是否衰减！）以及概率指标 **CRPS / 集合离散度-技巧比（ensemble spread-skill）**（`GenCast`）。\n\n## 关键超参数\n\n| 超参数 | 安全默认值 | 说明 |\n| --- | --- | --- |\n| `mesh_topology` | 多分辨率二十面体（6 级） | 彻底消除极区畸变与经度接缝不连续。 |\n| `loss_area_weight` | 归一化 `cos(lat)` | 严格匹配每个网格的真实地球表面积。 |\n| `target_param` | 残差变化倾向 `Δx` | 按逐变量/逐气压层的 6 小时差分标准差标准化。 |\n| `ar_curriculum` | 渐进式 `1 → 2 → ... → 12` 步 | 稳定中期滚动推演（代价是会引入一定平滑模糊）。 |\n| `probabilistic_mode` | 球面扩散（`GenCast`） | 校准极端事件尾部概率与保持锐利风暴峰值的关键。 |\n\n## 100 步冒烟测试\n\n1. **日界线接缝与极区检查：** 验证图边连接或循环 Swin 窗口移位中，`lon_idx = 0` 与 `lon_idx = W - 1` 直接首尾相连。\n2. **球面权重健全性测试：** 断言 `latitude_weighted_residual_mse` 在 `lat = ±90°` 处赋予 `≈ 0` 权重，在 `lat = 0°` 处取得最大权重，且全局平均权重为 `1.0`。\n3. **高频能量检查（评测）：** 推演 10 天（每 6 小时一步，共 40 步）并检视地表风场的空间方差/能谱——确认没有坍缩成平坦光滑的全球均值。\n\n## 何时不要使用\n\n- **非球面的平坦局部区域（<500 km 区域微气候）：** 应使用带有显式地形边界的平面区域网格/Transformer，而非覆盖全地球的二十面体网格。\n- **需要严格物理质量/能量守恒的百年尺度气候预测：** 纯数据驱动的机器学习气象模型在 1–15 天预报中表现卓越，但在跨数十年的长期气候平衡推演中若无物理耦合混合约束仍会出现漂移。"
+}

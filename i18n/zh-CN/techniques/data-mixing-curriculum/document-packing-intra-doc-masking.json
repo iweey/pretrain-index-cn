@@ -1,0 +1,25 @@
+{
+  "source_sha": "96cdc8a92c9007ef",
+  "name": "最佳适配文档打包与文档内注意力掩码（带 RoPE 重置）（Best-Fit Document Packing & Intra-Document Attention Masking）",
+  "summary": "在不从句子中间截断的前提下，将多篇变长文档紧密打包进固定上下文窗口（Best-Fit Packing），同时在每个 `<EOS>` 文档边界处屏蔽因果注意力并重置 RoPE 位置 ID，使互不相关的文档绝不会相互污染。",
+  "ai_guide": {
+    "tldr": "把多篇长短不一的文章巧妙地拼进同一个固定长度的训练窗口里，同时给每篇文章筑起“隔音墙”并重新从 0 开始编页码，既不浪费算力，也不让文章之间串台。",
+    "pain_point": "传统训练为了不浪费 GPU 算力，会把文章首尾直接拼在一起再一刀切，结果就像把两本毫不相干的书撕成碎片硬粘成一页：前一篇刚写完做饭教程，后一篇突然讲量子力学，模型不仅容易把两篇内容混为一谈，还会因为文章被拦腰截断而被迫瞎猜缺失的前文（直接诱导幻觉）。",
+    "when_to_care": "几乎所有大语言模型和多模态模型的预训练都应该默认开启，尤其是在 8K 到 128K 甚至更长的上下文扩展阶段，以及希望降低幻觉、提升阅读理解与指令遵循能力时。"
+  },
+  "observations": [
+    {
+      "source_label": "Fewer Truncations Improve Language Modeling（Ding 等人，AWS AI Labs，ICML 2024）",
+      "metric": "reading_comprehension_and_hallucination",
+      "delta": "相较于直接拼接再切分（concatenate-and-split），Best-Fit Packing 结合文档内掩码使阅读理解提升 +4.7%、自然语言推理提升 +9.3%、上下文遵循提升 +16.8%，并将闭域幻觉最多降低了 58%",
+      "notes": "直接拼接再切分会在序列边界处随意截断文档，迫使模型在缺失前缀的情况下强行预测后续补全。"
+    },
+    {
+      "source_label": "The Llama 3 Herd of Models（Meta — 跨文档掩码）",
+      "metric": "long_context_stability",
+      "delta": "在 8K-128K 训练全程应用了文档内注意力掩码；在 8K 短上下文任务上影响较小，但在 128K 长上下文扩展阶段至关重要",
+      "notes": "当几十篇短文档被打包进同一个 128K 缓冲区时，可防止注意力头学到虚假的跨文档跳跃启发式规律。"
+    }
+  ],
+  "body": "## 机制原理\n\n为了避免把 GPU 算力浪费在 `<PAD>` 填充 token 上，经典的 LLM 预训练会用 `<EOS>` 分隔符把多篇文档首尾拼接，再切分成固定长度的块（`concatenate-then-split`）。这种做法会引入**两个隐蔽的缺陷**：\n1. **跨文档注意力污染：** 文档 B 的第 5 个 token 会注意到紧挨 `<EOS>` 之前的文档 A，而且它的 RoPE 位置竟然从 `pos = 3127` 开始，而不是从 `0` 开始！\n2. **文档中途截断：** 高达 30%–50% 的长文档会被拦腰截成两半，这相当于在训练模型去猜测缺失的上下文（直接教会了模型产生幻觉！）。\n\n**Best-Fit Packing + 文档内掩码（Intra-Document Masking）** 在零填充浪费的前提下同时修复了这两个问题：\n- 在缓冲文档集合上执行一次 `O(N log L)` 线段树最佳适配装箱（Best-Fit Bin-Packing）扫描，将完整文档紧密塞进 `[0, S]` 窗口中，最大限度减少切分。\n- 将累积文档长度 `cu_seqlens` 直接传给 `flash_attn_varlen_func`（或 PyTorch `flex_attention` 块掩码），使注意力按文档严格呈分块对角分布（实际上比完整因果注意力**更快**，因为跨文档计算块会被直接跳过！）。\n- 在应用 `rope-and-context-extension` 之前，在每篇被打包文档的开头**将 `position_ids` 重置为 `0`**！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef compute_doc_cu_seqlens_and_pos_ids(token_ids: torch.Tensor, eos_id: int):\n    # token_ids: 1D packed sequence [S]; resets position_ids to 0 after every eos_id\n    S = token_ids.numel()\n    is_eos = (token_ids == eos_id)\n    # Document boundaries immediately follow each EOS token\n    ends = (is_eos.nonzero(as_tuple=False).flatten() + 1).tolist()\n    if not ends or ends[-1] != S:\n        ends.append(S)\n    cu_seqlens = torch.tensor([0] + ends, dtype=torch.int32, device=token_ids.device)\n    pos_ids = torch.cat([torch.arange(e - s, device=token_ids.device) for s, e in zip([0] + ends[:-1], ends)])\n    return cu_seqlens, pos_ids\n```\n\n## 超参数旋钮与安全默认值\n\n- **切勿使用稠密的 `[B, 1, S, S]` 掩码张量：** 始终使用 `flash_attn_varlen_func(cu_seqlens)` 或 `torch.nn.attention.flex_attention`，以获得**零 HBM 掩码开销和更快的 FLOPs**（直接跳过全零的跨文档块！）。\n- **极速复现（speedrun）中的 EOS 对齐：** 即使是 `modded-nanogpt` 也会让 batch 起点与 `<EOS>` 对齐，并设置最大文档长度，以最大化干净因果前缀的比例。\n\n## 100 步冒烟测试\n\n- 取一条打包序列 `[Doc_A, <EOS>, Doc_B]`，破坏 `Doc_A` 中的每一个 token，然后验证 `Doc_B` 上的前向 logits **和**梯度变化是否**严格等于 `0.0`**！如果 `Doc_B` 有哪怕一丝变化，说明要么注意力掩码有漏洞，要么（在 `mamba-2-structured-state-space` / `gated-deltanet-linear-attention` 中！）`conv1d` 或 SSM 状态正在跨 `<EOS>` 泄漏！\n\n## 权衡、失效模式与规模表现\n\n- **SSM / 混合架构的隐蔽坑点：** 在 Mamba-2 / Gated DeltaNet 混合模型（`hybrid-ssm-transformer-interleaving`）中，仅屏蔽注意力还不够——你还必须在 `<EOS>` 文档边界处重置循环状态（`alpha_t = 0`）并清零 `conv1d` 缓冲区！\n- **跨 batch 损失平均偏差：** 注意只有在存在填充时，打包序列的有效 token 数才会波动；采用 Best-Fit Packing 时，尾部 `< 1%` 的填充会通过 `ignore_index = -100` 屏蔽掉。\n- **与语义打包 / 仓库级打包的条件权衡：** 对 100% 的 token 强制启用严格的逐文档掩码，会关闭 `in-context-pretraining-semantic-packing`（以及多文件 `repository-level-code-packing-toposort`）带来的跨文档注意力收益。二者并**不**互斥——只需在这些特定数据分片上将 `cu_seqlens` 掩码边界放在**文档链或代码仓库边界**，同时在随机打包分片上保留严格的逐文档边界即可。"
+}

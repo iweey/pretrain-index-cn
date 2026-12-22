@@ -1,0 +1,37 @@
+{
+  "source_sha": "6550dab42e572ffe",
+  "name": "同步多集群与非 InfiniBand 前沿互联扩展（AI WAN、Pathways、Vela、Trn2）",
+  "summary": "借助定制光学/广域网互联、多路径传输协议、虚拟化 RoCEv2 以太网以及非 NVIDIA 定制互联，将严格同步的前沿预训练扩展至单个 InfiniBand Pod 或单座数据中心之外——涵盖 Google Pathways 多 Pod TPU/OCS、运行在 Microsoft Azure AI WAN + MRC 上的 OpenAI GPT-4.5、IBM Vela KVM/SR-IOV RoCEv2，以及 AWS Trainium2 NeuronLink UltraServers。",
+  "ai_guide": {
+    "tldr": "当单座数据中心的电力装不下十万张以上芯片，或不用昂贵的 NVIDIA InfiniBand 时，如何通过专用光纤广域网、多路径拆包传输和分层并行拓扑，让分布在不同大楼甚至不同园区的超算同步合练同一个前沿大模型。",
+    "pain_point": "一座机房的电力和散热总有上限（约十万卡级别），前沿实验室必须把多栋大楼的算力拼在一起同步训练；同时很多大厂希望摆脱单一的裸金属 InfiniBand 绑定。但这就像要把隔着几十公里的几座巨型工厂连成一条同步流水线：跨楼光纤有延迟，传统以太网容易拥堵丢包。解法是“近聊远汇”——把话痨级通信（TP、EP）死死锁在大楼内的高速互联里，只把能和反向计算重叠的大块梯度（DP/PP）送上带多路径喷洒（Packet Spraying）和拥塞控制的专用光网，让多园区像一台超级计算机一样协同运转。",
+    "when_to_care": "当你规划万卡到十万卡级跨园区同步训练架构、评估非 InfiniBand/非 NVIDIA 方案（如 TPU Pod、AWS Trainium2、RoCEv2 虚拟化云集群）或设计多集群分层并行拓扑时，这是顶级基础设施蓝图。"
+  },
+  "observations": [
+    {
+      "source_label": "Google Pathways（MLSys 2022）与 Gemini 1.5 / 2.5 多 Pod TPU 训练",
+      "metric": "多数据中心等价性与扩展性（multi_dc_parity_and_scaling）",
+      "delta": "通过 Jupiter DCN/WAN 与单控制器成组调度数据流，跨数据中心互联多个 4,096 芯片 TPU v4 Pod（Gemini 1.5）以及多个 8,960 芯片 TPU v5p Pod（Gemini 2.5）；Pathways 在 2,048 颗 TPU 上达到了与僵硬 SPMD 约 100% 等价的性能",
+      "notes": "底层 TPU Pod 采用 3D 环面（torus）ICI 互联并配以 3D-MEMS 光电路交换机（OCS）。"
+    },
+    {
+      "source_label": "IBM Vela 云原生虚拟化训练（arXiv:2407.05467, ASPLOS 2025）",
+      "metric": "虚拟化开销与吞吐量（virtualization_overhead_and_throughput）",
+      "delta": "在约 1,500 张虚拟化 A100 GPU 上训练 50B 解码器模型，借助 Linux KVM + SR-IOV + 基于 RoCEv2 以太网的 GPUDirect RDMA，将端到端虚拟化开销控制在 <=5%（达到 50B 模型理想吞吐的约 80%）",
+      "notes": "调优聚焦于两层脊-叶（spine-leaf）Clos 架构的 ECMP 哈希、QoS 配置、拥塞控制与交换机缓存阈值。"
+    },
+    {
+      "source_label": "AWS Trainium2 UltraServer 与 Amazon Nova 技术报告（arXiv:2506.12103）",
+      "metric": "纵向与横向扩展带宽（scale_up_and_scale_out_bandwidth）",
+      "delta": "每个 64 芯片 NeuronLink UltraServer（6 TB HBM，83.2 PF 稠密 / 332.8 PF 稀疏 FP8）提供 185 TB/s 聚合 HBM 带宽，并跨 EC2 UltraClusters 提供 12.8 Tbps EFAv3 横向扩展网络",
+      "notes": "展示了非 NVIDIA/非 IB 的超大规模架构；Nova 内部参数量以及 Trainium 与 GPU 的确切算力配比尚未公开。"
+    },
+    {
+      "source_label": "OpenAI GPT-4.5 Research Preview（训练于 Microsoft Azure AI 超算）",
+      "metric": "多数据中心前沿训练（multi_datacenter_frontier_training）",
+      "delta": "跨多个通过 Azure 专用光学 AI WAN 与多路径可靠连接（MRC）传输协议（支持数据包喷洒、包裁剪与高频遥测）互联的 Microsoft Azure AI 超算完成前沿无监督规模训练",
+      "notes": "确切的集群规模、GPU 数量以及跨数据中心延迟开销尚未对外披露。"
+    }
+  ],
+  "body": "## 核心机制\n\n一旦训练任务突破单栋机房的供电上限或脱离 InfiniBand 集群，集合通信延迟、交换机哈希极化以及虚拟化开销便会主导单步时间。前沿实验室通过四种互补的系统架构模式化解了这一挑战：\n\n1. **层次化拓扑放置（域内高速、跨 DC 容忍延迟）：**\n   - 将通信极其频繁的集合操作（**TP、EP All-to-All、Ulysses CP**）严格绑定在高带宽局部域内部：如 TPU **ICI 3D Torus**（`4,096–9,216` 颗芯片）、NVLink 5（`72` 张 GPU）或 **AWS Trn2 NeuronLink**（`64` 颗芯片，`185 TB/s` 聚合 HBM 带宽）。\n   - 将带宽可摊销的集合操作（**DP 梯度 AllReduce / HSDP**、**PP 激活传输**）映射到**多 Pod DCN / WAN** 链路上（如 `12.8 Tbps EFAv3`、**Jupiter OCS** 或 **Azure AI WAN**）。\n2. **多路径数据包喷洒与包裁剪（RoCEv2 / AI WAN MRC）：**\n   - 通过跨光学脊交换机路径的逐包喷洒（per-packet spraying）、包裁剪（packet trimming）/ ECN 快速反馈以及高频遥测（例如横跨 Azure AI 超级工厂的 **MRC**），彻底消除单路径 ECMP 大象流冲突。\n3. **单控制器多 Pod 数据流（Google Pathways）：**\n   - 将控制面与数据面解耦，使单个控制器能够跨越不同数据中心的多个 TPU Pod 进行成组调度（gang-scheduling），同时支持在线切片粒度弹性扩缩容（`slice-granularity-elastic-training`）。\n4. **低开销虚拟化 RoCEv2（IBM Vela）：**\n   - 在两层 Clos RoCEv2 以太网上结合 **Linux KVM + SR-IOV + GPUDirect RDMA**，配合精细调优的 ECMP 哈希、QoS 优先级队列与交换机缓存阈值，将云原生虚拟化开销死死压在 **`<= 5%`**。\n\n## 极简洁净室伪代码\n\n```python\ndef build_hierarchical_placement_plan(\n    domain_size: int,       # e.g., 64 (Trn2 NeuronLink), 72 (NVL72), or 8960 (TPU v5p pod)\n    num_domains: int,       # e.g., 4 pods / buildings bridged by DCN or AI WAN\n    global_batch_tokens: int,\n    tp_size: int,\n    ep_size: int,\n    pp_size: int,\n):\n    \"\"\"\n    Validates that latency-sensitive collectives stay inside a fast local domain\n    while only DP/PP traverse slower inter-pod / AI WAN optical links.\n    \"\"\"\n    intra_group = tp_size * ep_size\n    assert intra_group <= domain_size, (\n        f\"TP*EP ({intra_group}) exceeds fast local domain ({domain_size}); \"\n        \"crossing WAN with TP or EP All-to-All collapses MFU.\"\n    )\n    dp_local = domain_size // intra_group\n    dp_wan = num_domains  # HSDP / outer DP replica reduction overlapped with backward\n    return {\n        \"intra_domain_mesh\": (tp_size, ep_size, dp_local),\n        \"inter_dc_wan_mesh\": (pp_size, dp_wan),\n        \"tokens_per_wan_sync\": global_batch_tokens,\n    }\n```\n\n## 超参数旋钮与安全默认值\n\n- **延迟隐藏要求：** 跨数据中心的 WAN 往返时间（每 100 km 约 `0.5–5 ms`）必须通过完整的反向重叠（从最后一层往回分桶执行 `ReduceScatter`/`AllReduce`），或通过**大全局批大小** / **微批次梯度累积**加以掩盖。\n- **交换机/网卡调优（RoCEv2）：** 开启 E-ECMP / 数据包喷洒、隔离 PFC/QoS 流量类别，并在部署深缓存脊交换机时关闭过于激进的速率坍缩环路（参见 `rdma-congestion-control-rail-fabrics`）。\n- **何时切换至异步低通信：** 一旦跨 DC 的 RTT 或带宽上限使单步重叠后的 DP 通信仍占单步时间 `> 10–15%`，就应从同步多集群训练转向 `diloco-and-low-comm-training`（`H = 50–500` 步本地内层更新）。\n\n## 100 步冒烟测试\n\n- 在正式启动训练前，先对比单个域内与跨 2 个域的 **ring/all-reduce 带宽阶梯测试**：在 `1 MB → 1 GB` 载荷区间内测量实得有效吞吐占光学线速的百分比。\n- 对目标模型进行 100 步试跑，对比 `step_time_2_domains / step_time_1_domain`：一旦 DP 分桶与反向计算实现重叠，同步弱扩展效率应稳定维持在 `>= 0.90`。\n- 每 10 步记录每条链路的丢包数、PFC 暂停帧与 ECN 标记——任何单条链路上的持续丢包尖峰都预示着 ECMP 哈希极化或光模块故障。\n\n## 权衡、失效模式与规模表现\n\n- **单根光纤中断或光模块抖动的爆炸半径：** 同步多数据中心任务会因任何一条跨 DC 链路退化而全局停滞，除非配套部署 `slice-granularity-elastic-training` 或无 checkpoint 仲裁故障转移。\n- **公开披露缺口：** OpenAI GPT-4.5 的 Azure AI WAN 训练以及 Amazon Nova 的 Trainium 与 GPU 配比所涉及的确切芯片数量、园区距离和单步时间开销均属专有商业机密，未公开披露。\n- **硬件异构适配成本：** 非 NVIDIA 互联架构（TPU v5p/v7、Trainium2）在同构 Pod 内具备极佳的 TCO 与能效比，但需要编译器/核函数级的协同设计（`Pallas`/`NKI`），而非即插即用的 CUDA/NCCL 技术栈。"
+}

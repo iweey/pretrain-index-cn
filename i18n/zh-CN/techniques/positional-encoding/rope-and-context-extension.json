@@ -1,0 +1,31 @@
+{
+  "source_sha": "fc83be4019f67baf",
+  "name": "旋转位置编码（RoPE）与长上下文扩展（ABF / YaRN）",
+  "summary": "通过对 Q 和 K 中的二维特征平面施加正交旋转，将相对 token 距离直接编码进点积运算中；并借助高基频缩放（ABF）与按频段 NTK 插值（YaRN），将上下文窗口从 4K 平滑扩展至 128K–1M+。",
+  "ai_guide": {
+    "tldr": "给每个词的 Q 和 K 向量按位置转一个角度，算点积时自然只剩下两词的角度差（即相对距离）；想拉长上下文窗口，就调大旋转周期基数（ABF）或分频段拉伸（YaRN）。",
+    "pain_point": "早期大模型直接把“绝对位置向量”加到词向量上，不仅难以泛化到比训练更长的文本，还和词义搅在一起。RoPE 把高维向量两两配对当成一堆不同转速的钟表指针：快针管局部语法，慢针管长程段落，两个词一算内积就自动抵消绝对时间、只剩相对时间差。而当上下文从 4K 涨到 128K 时，最慢的指针转超出了训练见过的一圈范围就会懵掉，ABF 和 YaRN 则是通过放慢转速或只给慢针做插值来安全“扩表”。",
+    "when_to_care": "只要你在搭建现代大语言模型或多模态 Transformer，RoPE 几乎是无条件首选的默认位置编码基石；当你需要从 4K/8K 扩展到 128K–1M 长上下文时，必须结合 ABF 提高 base theta 或使用 YaRN。"
+  },
+  "observations": [
+    {
+      "source_label": "RoFormer (Su et al.)",
+      "metric": "perplexity_and_length_generalization",
+      "delta": "全面超越可学习绝对位置编码与正弦绝对位置编码，同时保持与线性显存注意力的兼容性",
+      "notes": "成为 2022–2026 年间几乎所有 LLM 以及 2D/3D 多模态 Transformer（mRoPE）的通用位置编码基石。"
+    },
+    {
+      "source_label": "YaRN: Efficient Context Window Extension (Peng et al.)",
+      "metric": "long_context_perplexity",
+      "delta": "通过区分高频与低频维度并缩放注意力温度，仅需朴素位置插值 1/10 的 token 量即可将 4K 基座模型扩展至 64K–128K",
+      "notes": "已被 DeepSeek-V2/V3（搭配 MLA 解耦 RoPE）以及 modded-nanogpt 的渐进窗口预热所采用。"
+    },
+    {
+      "source_label": "The Llama 3 Herd of Models (Meta)",
+      "metric": "long_context_retrieval",
+      "delta": "将 RoPE 基频 theta 从 10,000 提高至 500,000（配合约 800B tokens 的 8K -> 128K 分阶段上下文扩展），在 128K 大海捞针检索任务中达到近 100% 准确率",
+      "notes": "证明尽早提高 theta（或在中期训练分阶段提升）可有效避免长距离下出现分布外（out-of-distribution）旋转角。"
+    }
+  ],
+  "body": "## 机制\n\nRoPE 将 `Q` 和 `K` 中的相邻特征对 `(x_{2i}, x_{2i+1})` 旋转角度 `m * theta_i`，其中 `theta_i = base^(-2i / d_head)`，`m` 为 token 位置。由于旋转矩阵满足 `R_m^T R_n = R_{n - m}`，点积 `q_m · k_n` 严格只依赖于相对距离 `n - m`。\n\n**为什么朴素的 `base = 10,000` 在超过 8K 时会失效：** 低频维度在 4K 预训练期间连一个完整周期都未转完，一旦推理中出现训练从未见过的超远距离，外推便会崩溃。现代预训练通过以下两种主流方案解决：\n1. **ABF / 基频缩放（Llama 3 / Qwen）：** 在长上下文中期训练阶段（甚至直接从第 0 步起！）将 `base` 从 `10,000` 提高到 `500,000` 或 `1,000,000+`。\n2. **YaRN（按频段 NTK 插值 + 温度缩放）：** 保持高频（局部语法）维度不变，对低频（长程依赖）维度做线性插值，中间频段平滑过渡，同时将 `Q` 和 `K` 缩放 `mscale = sqrt(1 / t) = 0.1 * ln(s) + 1`（等价于将 softmax 前的 logits 乘以 `1 / t = (0.1 * ln(s) + 1)^2`，或除以温度 `t = 1 / (0.1 * ln(s) + 1)^2 < 1`）以维持 softmax 的熵分布。\n\n## 极简干净伪代码\n\n```python\nimport torch\n\ndef build_rope_cache(seq_len: int, head_dim: int, base: float = 500_000.0, device=\"cuda\"):\n    # CRITICAL: Always compute inv_freq and trig tables in FP32 (BF16 loses angle precision at >16K!)\n    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))\n    pos = torch.arange(seq_len, device=device, dtype=torch.float32)\n    freqs = torch.outer(pos, inv_freq)  # [S, head_dim // 2]\n    return freqs.cos(), freqs.sin()\n\ndef apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:\n    # x: [B, S, H, D]; rotate in FP32 or cast cos/sin cleanly\n    x1, x2 = x[..., ::2], x[..., 1::2]\n    c, s = cos[None, :x.size(1), None, :].to(x.dtype), sin[None, :x.size(1), None, :].to(x.dtype)\n    return torch.stack([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1).flatten(-2)\n```\n\n## 超参数旋钮与安全默认值\n\n- **FP32 频率计算 Bug（臭名昭著的纯代码级大坑！）：** 若在 BF16 下计算 `pos * inv_freq`，超过 `256` 的位置索引会被静默舍入，直接摧毁 `8K–16K` 以上的长上下文检索能力。务必始终在 **FP32** 下构建 `inv_freq`、`cos` 和 `sin`（对于 `>1M` 上下文甚至可用 FP64）。\n- **基频 `theta`：** 目标 128K 上下文时使用 `500_000`，目标 256K–1M 时使用 `1_000_000`；或者先以 `10_000` / `500_000` 起步，在分阶段上下文扩展时结合 YaRN 逐步拉高。\n\n## 100 步冒烟测试\n\n- 确认 `pos` 和 `inv_freq` 的 dtype 为 `torch.float32`（绝不能是 `bfloat16`），验证 `apply_rope` 保持向量范数不变（`||apply_rope(q)|| == ||q||`，误差 `<1e-5`），并确认文档打包（document-packed）序列在每篇文档边界处都将位置 ID 重置为 `0`！\n\n## 权衡、失效模式与规模行为\n\n- **交错式（Interleaved）与前后折半（split-half）RoPE 约定：** HuggingFace 的 `rotate_half` 切分的是 `[0:D/2, D/2:D]`，而原版 RoFormer/Llama 配对的是 `(2i, 2i+1)`。从头训练时两者在数学上完全同构，但加载已有 checkpoint 时若混用两种约定，会静默毁掉模型困惑度。\n- 针对多模态 2D/3D 输入（图像/视频），可通过 **M-RoPE** 进行扩展（将注意力头维度划分为时间、高度与宽度旋转切片）。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "f0c91a77f9eb0a7d",
+  "name": "面向视频 DiT 的 3D 全时空注意力与因子化 3D RoPE",
+  "summary": "用统一的 3D 全时空自注意力 + 3D 因子化 RoPE + QK-Norm 取代容易出现运动闪烁且 3D 一致性差的老式空间-时间分离注意力，并借助 Ulysses/Ring 上下文并行扩展至 30K–100K 视频词元。",
+  "ai_guide": {
+    "tldr": "不再把视频拆成“先看单帧画面、再盯同一像素看前后帧”，而是让视频里任意时刻的任意画面块都能直接互相关注，并用三维坐标（时间 t、高 y、宽 x）旋转编码位置。",
+    "pain_point": "老式分离注意力假设镜头不动、物体总停在同一个像素坐标里——一旦镜头摇移或物体快跑，同一像素下一帧早变成背景墙了，画面立刻闪烁撕裂。3D 全时空注意力让跨帧跨位置直接对齐，配合 Ulysses 上下文并行与 QK-Norm，彻底解决大幅运镜连贯性。",
+    "when_to_care": "构建 CogVideoX、HunyuanVideo、Wan 2.1 这类现代大规模视频生成或世界模型 DiT 时的核心架构标配；但 720p+ 长片段超 30K Token 后务必配合渐进分辨率课程与 Ulysses/Ring 并行。"
+  },
+  "observations": [
+    {
+      "source_label": "CogVideoX（Yang 等，智谱，ICLR 2025）",
+      "metric": "运动连贯性与 3D 一致性",
+      "delta": "在 2B 与 5B 专家 Transformer 上用统一 3D 全注意力 + 专家 AdaLN + 3D RoPE 替换 2D+1D 分离注意力，彻底消除了时间闪烁并解锁了大范围连续运镜与物体运动",
+      "notes": "分离式先空间后时间注意力强迫运动物体在 t+1 帧通过静止像素锚点跳跃，破坏快速运动连贯性！"
+    },
+    {
+      "source_label": "HunyuanVideo（13B，腾讯 2024）与 Wan 2.1（14B，阿里 2025）",
+      "metric": "VBench 与人工偏好评分",
+      "delta": "在 13B–14B 480p–720p 视频 DiT/MMDiT 上全面标准化为 3D 全注意力 + 3D 因子化 RoPE + QK-Norm + 序列/上下文并行（Ulysses/Ring），在 10B+ 规模决定性超越时空分离基线",
+      "notes": "720p × 5 秒视频产生约 40K–80K 视觉词元，必须配合 Ulysses/Ring 上下文并行与 FlashAttention-3 才能高效训练 3D 全注意力。"
+    }
+  ],
+  "body": "## 机制\n\n早期视频模型（2022–2023）将 2D 空间注意力（`H × W`）与固定像素 `(y, x)` 上的 1D 时间注意力（`T`）拆开以躲避 `O((T*H*W)^2)` 开销。但只要镜头摇移或物体快速穿行画面，这一结构假设瞬间崩塌——因为第 `t + 1` 帧的像素 `(y, x)` 早就不再是同一个物体了！\n\n**3D 全时空注意力 + 3D RoPE** 将所有 `[T_lat, H_lat/p, W_lat/p]` 时空分块展平成一条统一序列，使 `(t, y, x)` 处的每个分块都能直接关注任意 `(t', y', x')` 处的分块：\n- **3D 因子化 RoPE：** 将每个注意力头维度 `d_head`（如 `128`）切分为三个互不相交的旋转子空间 `(d_t, d_h, d_w)`（如 `(16, 56, 56)` 或 `(44, 42, 42)`——给空间高宽分配比短时间轴略多的频率！），并严格在 FP32 中应用（`rope-and-context-extension`）。\n- **系统工程解锁：** 搭配 `flash-attention-training-backward`（FA3）+ `context-parallelism-ring-ulysses`（单机 8 卡内 Ulysses All-to-All 轻松装下 80K Token 的 720p 视频！）+ `qk-norm`（防止从 256p 跃升至 720p 时爆发剧烈 Logit 尖峰！）。\n\n## 极简从零实现伪代码\n\n```python\nimport torch\n\ndef build_3d_video_coords(T: int, H: int, W: int, device=\"cuda\"):\n    # Returns [T*H*W, 3] integer (t, y, x) coordinates for 3D factorized RoPE\n    gt, gy, gx = torch.meshgrid(\n        torch.arange(T, device=device),\n        torch.arange(H, device=device),\n        torch.arange(W, device=device),\n        indexing=\"ij\",\n    )\n    return torch.stack([gt.reshape(-1), gy.reshape(-1), gx.reshape(-1)], dim=-1)\n```\n\n## 超参数旋钮与安全默认值\n\n- **3D RoPE 轴划分（`d_head = 128`）：** 分配 `(d_t = 16–44, d_h = 42–56, d_w = 42–56)`（须为求和等于 `d_head` 的偶数）；HunyuanVideo 采用 `(16, 56, 56)`，Wan 2.1 采用 `(44, 42, 42)`。\n- **文本词元位置偏移：** 将文本词元统一置于 `(0, 0, 0)`（或像 Wan 2.1 一样把文本放在独立交叉注意力中），确保变长提示词绝不偏移视觉 3D 坐标！\n\n## 100 步冒烟测试\n\n- **宽高比与时间不变性验证：** 将 `1` 帧单图（`T = 1`）与 `21` 帧视频（`T = 21`）送入完全相同的 3D RoPE + FlashAttention + `qk-norm` 模块，并确认 `context-parallelism-ring-ulysses` 与 `CP = 1` 的输出 Logits 误差 `< 1e-3`。\n\n## 权衡、失效模式与规模行为\n\n- 超过约 `30K` 词元（`720p–1080p` 长片段）后，`O((T*H*W)^2)` 注意力将主导总算力，因此必须配合 `progressive-resolution-fps-video-curriculum`（把 70% 预训练算力花在 `192p–256p`！），并在 `>64K` 词元引入新兴的 3D 块稀疏注意力（`native-sparse-attention-nsa` / Radial/SLA 视频稀疏注意力）。"
+}

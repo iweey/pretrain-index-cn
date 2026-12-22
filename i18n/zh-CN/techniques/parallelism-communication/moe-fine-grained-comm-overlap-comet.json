@@ -1,0 +1,25 @@
+{
+  "source_sha": "6188e48f2ff2b6ee",
+  "name": "COMET 与 MegaScale-MoE：细粒度 MoE 通信计算重叠与 FP8 通信压缩",
+  "summary": "通过细粒度共享张量依赖调度与融合通信-GEMM 核函数（COMET / Flux）消除 MoE 的 All-to-All 通信停顿（常占单步时间高达 47%），并在 MegaScale-MoE 中结合逐子层并行策略、算子间/算子内重叠以及 FP8 E4M3 通信压缩（将 BF16 集合通信降为 FP8 All-to-All/AllGather 并以 FP32 完成最终归约）。",
+  "ai_guide": {
+    "tldr": "把原本卡住 MoE 训练近一半时间的跨卡 All-to-All 通信切成小块、边收货边算矩阵乘，再把线上跑的 BF16 通信数据压成 FP8 传完再按 FP32 汇总，让集群速度翻近两倍。",
+    "pain_point": "训练几百亿甚至几千亿参数的 MoE 模型时，显卡必须把所有 token 全部跨卡发完（All-to-All）才开始做专家矩阵乘，通信能吃掉近一半单步时间，而且传 BF16 数据还把网卡带宽堵得水泄不通。COMET 和 MegaScale-MoE 就像升级版跨城冷链工厂：不再等所有货车全到齐才开机加工，而是每到一车原料就立刻切片开工（算子内/算子间重叠），同时把装车包裹抽真空压成一半体积（FP8 压缩传输），到了卸货台再高保真解压精确称重汇总（FP32 最终归约）。",
+    "when_to_care": "当你运行百亿至千亿级大规模稀疏 MoE 预训练（如百卡到万卡 Hopper 集群），在 Profiler 里看到 All-to-All 通信与专家 GEMM 严格首尾串行、网卡带宽饱和导致 MFU 偏低时，这是核心优化路线。"
+  },
+  "observations": [
+    {
+      "source_label": "COMET: Fine-Grained Computation-Communication Overlapping for MoE（字节跳动, arXiv:2502.19811）",
+      "metric": "单层与端到端加速比（layer_and_e2e_speedup）",
+      "delta": "实现单 MoE 层 1.96× 加速与端到端 1.71× 加速（针对原本占单步时间高达 47% 的 MoE 通信）",
+      "notes": "在开源 bytedance/flux 核函数内部采用了共享张量数据依赖分析、任务重调度与自适应工作负载分配。"
+    },
+    {
+      "source_label": "MegaScale-MoE（字节跳动 Seed, arXiv:2505.11432）",
+      "metric": "训练吞吐量与 MFU（training_throughput_and_mfu）",
+      "delta": "在 1,440 张 NVIDIA Hopper GPU 上训练 352B MoE 达到 1.41M tokens/s（相比 Megatron-LM 提升 1.88×）；MFU 为 32.48%（在强扩展下因每条流水线微批次数减少、流水线气泡增大而降至 27.89%）",
+      "notes": "结合了定制化的逐子层并行（Attention 与 FFN 分别配置）、算子间/算子内通信计算重叠，以及 FP8 E4M3 通信压缩（FP8 all-to-all 加 FP32 最终归约，反向梯度采用 FP8 all-gather）。"
+    }
+  ],
+  "body": "## 核心机制\n\n在大规模稀疏 MoE 训练中，专家并行的 `All-to-All` 分发与聚合集合通信往往吞噬高达 **47%** 的单步训练时间。**COMET** 与 **MegaScale-MoE** 从三个维度攻克这一瓶颈：\n\n1. **细粒度共享张量依赖分解（COMET / `bytedance/flux`）：**\n   - 沿着**token/共享张量维度**将单体的 `All-to-All → GroupedGEMM → All-to-All` 流水线拆分为细粒度微块（micro-chunks）。\n   - 只要某个对等分片的 token 通过 P2P/NVLink 写入到达，本地**自适应调度器**便立刻在空闲 Tensor Core 上启动该块对应的专家 GEMM 分块计算，同时其余对等节点的 token 仍在传输途中（同理，每当一个输出分块算完即刻启动 combine 传回）。\n2. **逐子层并行与算子间/算子内重叠（MegaScale-MoE）：**\n   - 为 **Attention** 与 **MoE FFN** 子层分别配置不同的并行度（因为 Attention 随注意力头数与序列长度扩展，而 MoE 随专家权重与 token 数扩展）。\n   - 同时实施**算子内重叠**（分块 GEMM + All-to-All）与**算子间重叠**（例如将注意力反向、路由器或共享专家计算与路由专家的 dispatch/combine 重叠）。\n3. **FP8 `E4M3` 通信压缩（MegaScale-MoE）：**\n   - 用 **FP8 `E4M3` `All-to-All`** 加本地 **FP32 最终归约**替代高带宽消耗的 **BF16 TP `ReduceScatter`**（在使链路字节数减半的同时，保持跨卡累加的数值精度！）。\n   - 在跨张量/专家并行边界传递反向梯度时使用 **FP8 `E4M3` `AllGather`**。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\n\ndef fp8_quant_with_scale(x: torch.Tensor, eps: float = 1e-12):\n    # Per-tensor or blockwise dynamic scale for FP8 E4M3 wire compression (max = 448.0)\n    amax = x.abs().amax().clamp(min=eps).float()\n    scale = amax / 448.0\n    q = (x.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)\n    return q, scale\n\ndef overlap_moe_dispatch_and_gemm(chunks_q, chunks_scale, expert_w, world_size):\n    \"\"\"\n    Conceptual COMET-style pipelined chunk loop + MegaScale-MoE FP8-to-FP32 combine.\n    In production (bytedance/flux), NVLink DMA & Triton/CUTLASS tiles overlap inside\n    a single persistent kernel with per-tile arrival barriers.\n    \"\"\"\n    accum_fp32 = None\n    for rank_chunk in range(world_size):\n        # 1. Start async receive of (rank_chunk + 1) while computing rank_chunk\n        x_fp32 = chunks_q[rank_chunk].float() * chunks_scale[rank_chunk]\n        y_fp32 = torch.matmul(x_fp32.to(expert_w.dtype), expert_w).float()\n        # 2. Accumulate partial expert / TP outputs strictly in FP32\n        accum_fp32 = y_fp32 if accum_fp32 is None else accum_fp32 + y_fp32\n    return accum_fp32\n```\n\n## 超参数旋钮与安全默认值\n\n- **分块粒度：** 在单节点 NVLink 域内，从 `num_chunks = EP_degree` 或 `2 * EP_degree` 起步；分块过碎会增加同步屏障开销并拉低 GEMM 分块占用率。\n- **FP8 通信累加：** 集合通信后的**最终归约务必在 FP32 下执行**（切忌 FP8 或 BF16），并对零 token 分块的 `amax` 做好下界保护（`clamp(min=1e-12)`）。\n- **SM 划分：** 合理调节通信与计算的 SM 配比，防止异步拷贝/P2P 等待饿死 Tensor Core 计算波次；在 Hopper 上配合 `bytedance/flux` 中的 `WGMMA` 持久化核函数。\n- **每条流水线的微批次数（强扩展）：** 保持每条流水线的微批次数足够大——MegaScale-MoE 报告指出，在**强扩展（strong scaling）**下（固定全局批大小但增加 GPU 数量），每条流水线分得的微批次数减少、流水线气泡放大，导致 MFU 从 `32.48% → 27.89%`。\n\n## 100 步冒烟测试\n\n- 在 100 步的 1B–3B MoE 代理训练中对比 FP8 压缩 `All-to-All` + FP32 归约与精确 BF16 `ReduceScatter`：验证集 loss 曲线差距必须保持在 `< 0.005` nats 以内，无 NaN/Inf，梯度范数比值稳定在 `0.95–1.05×`。\n- 检查 MoE 层的 Nsight Systems 时间线：确认 `All-to-All` 通信条与专家 GEMM 计算条真正并行重叠，而非严格首尾串联。\n- 测试极端倾斜路由（例如路由到专家 0 的 token 数是专家 7 的 10×），验证自适应工作负载调度器不会死锁，也不会出现 `amax` 下溢。\n\n## 权衡、失效模式与规模表现\n\n- **FP8 离群值敏感性：** 极端激活尖峰（常见于训练初期或缺少 `qk-norm` / `z-loss` 的层）在通信阶段可能撑爆按张量（per-tensor）FP8 `E4M3` 缩放；应改用分块缩放（blockwise scaling），或让敏感边界层保持 BF16。\n- **强扩展 / 低微批次数区间：** 在固定全局批大小下盲目堆 GPU 数量（或削减每条流水线的微批次数）会放大流水线气泡并削弱重叠效率（MegaScale-MoE 明确实测了 `32.48% → 27.89%` 的降幅）。\n- **核函数可移植性：** COMET/Flux 深度依赖调优过的 CUDA/CUTLASS/NVLink 原语——非 NVIDIA 加速器（TPU、Trainium、Ascend）需要采用各自平台原生的重叠集合通信方案（`MegaScale XLA` / `Pallas` / `NKI`）。"
+}

@@ -1,0 +1,25 @@
+{
+  "source_sha": "0ce06cd4521c43b5",
+  "name": "融合线性交叉熵与 Cut Cross-Entropy（CCE / Liger）",
+  "summary": "将最后的 lm_head 线性投影直接融合进交叉熵损失计算中，以片上 SRAM 瓦片或分块方式完成，绝不在 HBM 中物化庞大的 [B*S, Vocab] logit 张量，从而将大词表（128K–256K）模型的损失显存从 >20 GB 骤降至 ~1 MB。",
+  "ai_guide": {
+    "tldr": "现代大模型词表高达 12.8 万甚至 25.6 万，最后一层算出的概率表动辄吃掉几十 GB 显存（比模型本身还大）；融合分块交叉熵（CCE/Liger）把“算投影”和“算 Loss”合二为一、分批在高速缓存里随算随扔，直接省下几十 GB 显存且数学完全无损。",
+    "pain_point": "假如你一次算 32,768 个 token、词表有 256,000 个词，最后一层 `lm_head` 生成的 FP32 logit 矩阵加上它的梯度要吃掉足足 67 GB 显存！这就像为了算出全校 3 万名学生里每个人的英语成绩，硬是把全校学生对全词典 25 万个单词的打分表全印在巨幅海报上贴满墙。CCE/Liger 的做法是拿张草稿纸每次只算一小批（或直接在片上 SRAM 里边算边汇总），算出最终总分就立刻擦掉，墙上连 1 MB 纸都不用贴。",
+    "when_to_care": "只要你的模型词表大小 >= 50K（比如 Llama 3 的 128K、Qwen/Gemma 的 150K–256K），在所有规模的预训练和微调中都应该无条件启用它——几乎零副作用、纯赚海量显存与吞吐。"
+  },
+  "observations": [
+    {
+      "source_label": "Cut Your Losses in Large-Vocabulary Language Models (Wijmans et al., Apple, ICLR 2025)",
+      "metric": "损失峰值显存（loss_peak_memory）",
+      "delta": "在零数学近似且单步耗时持平甚至更快的前提下，将 Gemma 2 2B 的交叉熵 HBM 占用从 ~24 GB 暴降至 ~1 MB（削减 99.99%）",
+      "notes": "在 SRAM 瓦片内计算目标 logit 与 log-sum-exp，并跳过低于精度下限的可忽略 softmax 梯度块。"
+    },
+    {
+      "source_label": "Liger Kernel (Hsu et al., LinkedIn)",
+      "metric": "吞吐与峰值显存（throughput_and_peak_memory）",
+      "delta": "通过融合 Triton RMSNorm、RoPE、SwiGLU 以及分块 Linear+CrossEntropy 内核，将总训练 HBM 占用最高降低 60%，并将多卡吞吐提升约 ~20%",
+      "notes": "作为即插即用替换件已被 Axolotl、Torchtune、TRL 以及众多自定义预训练循环广泛采用。"
+    }
+  ],
+  "body": "## 机制\n\n现代 LLM 的词表已从 32K（Llama 2）演进至 **128K–256K**（Llama 3、Gemma 2/3、Qwen3）。在 `B * S = 32,768` 个 token 且词表 `V = 256,000`、精度为 FP32 的条件下，仅仅物化输出 logits `H @ W_lm^T` 及其反向梯度就会消耗 `32,768 × 256,000 × 4 bytes × 2 ≈ 67 GB`——比整个模型的权重还要庞大！\n\n- **分块融合线性交叉熵（Liger-Kernel）**：沿 token 维 `N = B * S` 切分为若干分块（如 `chunk_size = 4096`），逐块计算前向 CE 与反向梯度 `dH_chunk`，并将权重梯度 `dW_lm` 原地累加，算完立即释放该块的 logits（显存占用从 `O(N × V)` 降至 `O(chunk_size × V)`）。\n- **Cut Cross-Entropy（Apple CCE）**：像 FlashAttention 一样更进一步——在片上 SRAM 内对 `N` 和 `V` **两个维度同时分块**，精确计算 `logsumexp` 与目标 logit，自始至终*从未*向 HBM 写入哪怕一块 `[chunk, V]` 的 logit 矩阵，并在反向传播时过滤掉趋近于零的 softmax 梯度瓦片。\n\n## 极简净室伪代码\n\n```python\nimport torch\nimport torch.nn.functional as F\nfrom torch.utils.checkpoint import checkpoint\n\ndef chunked_linear_cross_entropy(hidden: torch.Tensor, lm_head_weight: torch.Tensor, targets: torch.Tensor, chunk_size: int = 2048):\n    # Memory-saving zero-kernel fallback via per-chunk activation checkpointing\n    # (use Apple CCE or Liger Triton/autograd kernel in production for max speed)\n    # hidden: [N, D], lm_head_weight: [V, D], targets: [N]\n    total_loss = hidden.new_zeros((), dtype=torch.float32)\n    valid_tokens = (targets != -100).sum().clamp(min=1)\n\n    def _chunk_ce(h_c: torch.Tensor, w: torch.Tensor, t_c: torch.Tensor) -> torch.Tensor:\n        logits_c = F.linear(h_c, w).float()\n        return F.cross_entropy(logits_c, t_c, ignore_index=-100, reduction=\"sum\")\n\n    for h_c, t_c in zip(hidden.split(chunk_size, dim=0), targets.split(chunk_size, dim=0)):\n        # Checkpointing frees each [chunk_size, V] FP32 logit tensor immediately after forward\n        total_loss = total_loss + checkpoint(_chunk_ce, h_c, lm_head_weight, t_c, use_reentrant=False)\n    return total_loss / valid_tokens\n```\n\n## 超参数旋钮与安全默认值\n\n- 将 `z-loss` 和 `logit-softcapping` **直接融合进**分块/CCE 内核内部（Liger 和 Apple CCE 均原生暴露了 `z_loss` 与 `softcap` 参数！）。\n- 即使 `hidden` 和 `lm_head_weight` 为 BF16，也务必将 `logsumexp` 归约保留在 **FP32** 精度。\n\n## 100 步冒烟测试\n\n- 在 `V = 128K` 的微批次上验证严格数值等价性（`|loss_fused - loss_ref| < 1e-4` 且 `max |dW_lm - dW_lm_ref| < 1e-3`），并确认 `max_memory_allocated()` 立刻骤降数 GB 以上。\n\n## 权衡、失效模式与规模表现\n\n- 在所有 `V >= 50K` 的规模区间均呈现**纯粹的正收益**（一旦与参考 FP32 CE 对齐验证通过，几乎没有任何副作用）。\n- 当跨词表使用张量并行（`VocabParallelCrossEntropy`）时，可将分块策略与 TP 切分后的 `V / TP` 切片配合使用。"
+}

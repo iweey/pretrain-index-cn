@@ -1,0 +1,11 @@
+{
+  "source_sha": "dedaa8f0cdc64ae7",
+  "name": "GPT-2 历史基线技术栈（124M–1.5B）",
+  "summary": "2019 年经典的 Pre-LN 仅解码器 Transformer 基线（50K 字节级 BPE、可学习位置编码、GELU FFN、GPT-2 1/sqrt(2L) 残差投影初始化缩放、FP32 训练、AdamW、余弦学习率）——衡量七年预训练技术演进的黄金参照锚点。",
+  "ai_guide": {
+    "tldr": "现代大语言模型的“开山鼻祖”骨架：虽然按今天眼光看非常朴素（FP32、5 万词表、绝对位置编码），但它奠定了仅解码器 Pre-LN Transformer 的基本盘，是衡量后续 7 年 50 倍以上训练提速的最佳尺子。",
+    "pain_point": "初学者刚接触各种花哨的现代技术（RoPE、RMSNorm、SwiGLU、Muon、FP8）时，往往不知道它们到底改变了什么。把 GPT-2 当作“0 号参照物”，再拿它和现代竞速栈或前沿栈做 diff，就能一眼看清每一代技术到底解决了什么问题、省了多少算力。",
+    "when_to_care": "非常适合深度学习新手作为学习起点！先彻底理解 GPT-2 这套最干净的 2019 年配方，再逐项叠加现代组件，是掌握大模型预训练演进史最高效的方式。"
+  },
+  "body": "## 技术栈概览\n\nGPT-2 确立了经典的 Pre-LN 仅解码器（decoder-only）Transformer 骨架：在 WebText（40 GB 原始文本，按约 4 字节/Token 折算约 8B–10B Token；确切步数与 Token 预算未公开）上采用字节级 BPE（`50,257` 词表）、可学习的 `absolute-sinusoidal-and-learned-pe`、`1/sqrt(2*L)` 残差输出投影缩放（`xavier-kaiming-gpt2-residual-init`）、标准稠密多头注意力（MHA）、`gelu-and-silu-smooth-activations`（GELU）MLP，以及在 V100 时代硬件上的 FP32 训练（早于主流 BF16/随机舍入技术栈），配合 `adamw-decoupled` 与 `cosine-lr-schedule`。\n\n## 相比现代的核心差异\n\n- 可通过对比 `diff-recipes gpt-2-stack modded-nanogpt-speedrun` 或 `diff-recipes gpt-2-stack deepseek-v3-stack`，直观看到叠加 `pre-ln-rmsnorm`、`rope-and-context-extension`、`qk-norm`、`swiglu-and-gated-ffns`/`relu-squared-activation`、`muon-optimizer`、`wsd-schedule`、`flash-attention-training-backward` 与 `fp8-blockwise-training` 后，是如何累积出 **50×–70× 的墙钟时间/算力加速**的。"
+}

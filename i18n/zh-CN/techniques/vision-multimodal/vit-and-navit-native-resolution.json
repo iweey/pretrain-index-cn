@@ -1,0 +1,25 @@
+{
+  "source_sha": "5d0b6df325b2aa52",
+  "name": "视觉 Transformer 分块、NaViT Patch n' Pack 与二维 M-RoPE 原生分辨率",
+  "summary": "将图像词元化为线性 P x P 图像块（ViT），并通过结合图像内块对角掩码的可变分辨率图像块序列打包（NaViT）以及二维轴向/多模态 RoPE，彻底消除固定长宽比缩放造成的形变失真。",
+  "ai_guide": {
+    "tldr": "不再把所有竖图、长截图和宽屏照片硬压成正方形，而是保留图片原来的长宽比切成小块，像拼俄罗斯方块一样多图打包进同一个序列，并用二维 RoPE 标清每个块的行列坐标。",
+    "pain_point": "传统 ViT 就像一台死板的相框裁切机，不管你是狭长的手机聊天截图还是超宽的全景风景照，统统强行拉扯压扁成 224×224 的正方形，上面的小字和比例全被挤变形了。NaViT + 二维 RoPE 相当于把文本大模型里的“多文档打包（Document Packing）”搬到了视觉领域，不仅保真度大增、OCR 清晰无比，同一批显存还能多塞 5 倍图片。",
+    "when_to_care": "几乎所有现代视觉编码器与多模态大模型（如 Qwen2/2.5-VL、Gemma 3、Pixtral、DINOv3）处理真实世界多分辨率图像、PDF 文档、网页截图和 OCR 任务时，原生分辨率打包 + 二维 RoPE 都已是标配基础设施。"
+  },
+  "observations": [
+    {
+      "source_label": "An Image is Worth 16x16 Words: ViT (Dosovitskiy et al., Google, ICLR 2021)",
+      "metric": "imagenet_accuracy_vs_resnet_compute",
+      "delta": "当数据集规模超过约 ~100M 张图像后，以显著更低的预训练算力达到或超越了最先进的 CNN，证明了卷积的归纳偏置在大规模下会被数据规模淹没",
+      "notes": "固定的 224x224 正方形缩放严重扭曲了文本/OCR 文档和宽幅长宽比图像，直到 NaViT 解决了原生分辨率打包问题。"
+    },
+    {
+      "source_label": "Patch n' Pack: NaViT (Dehghani et al., Google DeepMind, NeurIPS 2023)",
+      "metric": "training_throughput_and_ocr_aspect_accuracy",
+      "delta": "通过可变分辨率打包 + 随机 Token 丢弃，在固定 Token 预算下可多处理 5x 张图像，同时在 OCR、高分辨率检测与多模态 VLM 上彻底消除了长宽比失真",
+      "notes": "被 Qwen2-VL/Qwen2.5-VL（配合 2D/3D M-RoPE）、Gemma 3（Pan & Scan）、Pixtral 以及 DINOv3（2D 轴向 RoPE）直接采纳。"
+    }
+  ],
+  "body": "## 核心机制\n\n标准 ViT 会把每张输入图像强行拉伸成死板的 `224 × 224` 或 `384 × 384` 正方形，再切分为 `P × P` 图像块（`P = 14` 或 `16`），这会彻底毁掉细长 PDF、屏幕截图和宽幅全景图的长宽比。\n\n**NaViT（Patch n' Pack）+ 二维轴向 RoPE（2D Axial RoPE）** 将 `document-packing-intra-doc-masking` 引入了视觉领域：\n1. 严格保持长宽比缩放每张图像，使其图像块数量落在 `[min_patches, max_patches]` 区间内（边长取整为 `P` 的倍数；如果采用 `2×2` 空间像素反洗牌合并接入 LLM，则取整为 `2P` 的倍数）。\n2. 使用 `flash_attn_varlen_func(cu_seqlens)` 将来自多张图像的可变长度图像块序列紧密打包到同一个固定长度缓冲区中，并施加**图像内双向块对角注意力**（跨图像零信息泄漏！）。\n3. 用 **二维轴向 RoPE（2D Axial RoPE）** 替代固定的二维可学习位置网格（将每个注意力头的维度一分为二：`dim[:D/2]` 按图像块 `y` 坐标旋转，`dim[D/2:]` 按图像块 `x` 坐标旋转）——从而干净地泛化到训练未曾见过的分辨率与长宽比！\n\n## 极简净室伪代码\n\n```python\nimport torch\n\ndef build_2d_patch_coords(grid_h: int, grid_w: int, device=\"cuda\"):\n    # Returns [grid_h * grid_w, 2] integer (y, x) coordinates for 2D Axial RoPE\n    ys = torch.arange(grid_h, device=device)\n    xs = torch.arange(grid_w, device=device)\n    gy, gx = torch.meshgrid(ys, xs, indexing=\"ij\")\n    return torch.stack([gy.reshape(-1), gx.reshape(-1)], dim=-1)\n```\n\n## 超参数旋钮与安全默认值\n\n- **图像块大小 `P`：** `14` 或 `16` 像素（`P = 14` 恰好对齐 `224 = 16×14` 与 `336 = 24×14`；`P = 16` 完美对齐 Tensor Core 倍数以及 `2×2` 像素反洗牌降采样后每个 LLM Token 对应 `32px`）。\n- **ViT 预训练期间的随机 Token 丢弃（NaViT）：** 在对比学习/分类预训练阶段随机丢弃 `25%–50%` 的图像块可将早期收敛加速 `2×`（在最后的高分辨率冷却阶段务必关闭丢弃！）。\n- **寄存器 Token（Register Tokens，Darcet 等 2023）：** 为每张图像添加 `4` 个可学习的 `[REG]` 寄存器 Token，用于吸收全局背景/汇聚激活，保持稠密空间图像块特征图干净无伪影！\n\n## 100 步冒烟测试\n\n- 将 3 张不同长宽比（`1:3`、`1:1`、`3:1`）的图像打包进同一序列，扰动图像 1 的像素值，并断言图像 2 和图像 3 的图像块嵌入变化**精确为 `0.0`**（借此验证 `cu_seqlens` 图像内掩码完整性与二维 RoPE 坐标重置！）。\n\n## 权衡、失效模式与规模行为\n\n- 如果不对单张图像设置 `max_pixels` 上限，单张 8K 扫描件就可能撑爆某张 DP 卡上的 `O(S^2)` 注意力 HBM 显存并造成严重的集群木桶效应（stragglers）；务必强制执行清晰的 `[min_pixels, max_pixels]` 预算，并将微批次打包至统一的总图像块数量！"
+}

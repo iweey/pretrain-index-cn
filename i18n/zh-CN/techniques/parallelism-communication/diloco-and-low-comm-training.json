@@ -1,0 +1,31 @@
+{
+  "source_sha": "51c5ef615f2e7e0b",
+  "name": "DiLoCo、Streaming DiLoCo 与 DeMo（低通信去中心化预训练）",
+  "summary": "用每个算力岛先独立执行 H=50–500 步本地内层 AdamW、再进行外层 Nesterov 伪梯度同步（DiLoCo），或基于 DCT 压缩的解耦动量同步（DeMo），替代每步一次的全局 All-Reduce，将跨数据中心带宽需求大幅削减 100×–500×。",
+  "ai_guide": {
+    "tldr": "不用每走一步就跨机房开大会同步梯度，而是让每个机房自己闷头练上几百步，再把“这几百步的总变化量”汇总并用 Nesterov 动量合并，通信量直接砍掉几百倍。",
+    "pain_point": "跨机房甚至跨大洲训练时，如果用传统的 DDP/FSDP，每算完一个 batch 就得等跨公网的梯度同步，显卡 99% 的时间都在发呆等网络。DiLoCo 就像几个分部的研发团队：不再每写一行代码就开全员同步会，而是各干一周（H 步内层训练），周末汇总一次各自的代码差值（伪梯度），再由总架构师按惯性方向（外层 Nesterov 动量）平滑合入主干；Streaming DiLoCo 更是把合并拆成每天合几个模块，避免周末网络大堵车。",
+    "when_to_care": "当你被迫跨多个数据中心联合训练、或者只有廉价以太网互联（没有高速 InfiniBand）导致同步 All-Reduce 严重拖慢训练速度时，DiLoCo / Streaming DiLoCo / DeMo 是核心解法。"
+  },
+  "observations": [
+    {
+      "source_label": "DiLoCo: Distributed Low-Communication Training（Douillard et al., Google DeepMind）",
+      "metric": "通信削减与困惑度（communication_reduction_and_perplexity）",
+      "delta": "通过外层 Nesterov 动量（lr=0.7, beta=0.9），在通信频率降低 500 倍（H=500 步本地更新）的情况下达到了与完全同步 AdamW 相当的困惑度",
+      "notes": "证明了外层 Nesterov 动量至关重要——不带动量的朴素 FedAvg（外层普通 SGD）效果会严重退化。"
+    },
+    {
+      "source_label": "Streaming DiLoCo（Douillard et al., Google DeepMind）",
+      "metric": "带宽与扩展效率（bandwidth_and_scaling_efficiency）",
+      "delta": "通过错峰分片流式同步（staggered layer-fragment streaming）加 4-bit 外层伪梯度量化，将峰值带宽削减 >100×，在 10B 规模下匹配同步训练效果，并能容忍大得多的有效批大小",
+      "notes": "令人意外的是，它起到了温和的正则化作用，使训练能突破标准同步训练的临界批大小（critical batch size）上限。"
+    },
+    {
+      "source_label": "DeMo: Decoupled Momentum Optimization（Peng et al., Nous Research, ICLR 2026）",
+      "metric": "相对 AdamW 的通信压缩率（comm_compression_vs_adamw）",
+      "delta": "通过离散余弦变换（DCT）提取动量中的 top-k 快速变化分量，在将跨节点梯度通信压缩 >100× 的同时，效果追平甚至超越同步 AdamW",
+      "notes": "每一步都通过极小的压缩 DCT 数据包完成同步，无需阻塞等待 H=500 步。"
+    }
+  ],
+  "body": "## 核心机制\n\n在跨多个数据中心（或缺乏统一 InfiniBand、仅靠廉价以太网互联的集群）训练时，同步 DDP/FSDP 会因为每一步 All-Reduce 都卡在广域网（WAN）延迟上而彻底失效。\n- **DiLoCo（双层优化）：** `M` 个相互独立的算力岛各自运行 `H` 步本地内层优化器（`H = 50–500`，通常为 `adamw-decoupled`），得到本地权重 `θ_m^(t)`。每隔 `H` 步，各岛对**伪梯度（pseudo-gradients）** `Δ = (1/M) sum_m (θ^(t-1) - θ_m^(t))` 取平均，并执行一步**外层 Nesterov SGD** 优化器更新（`lr_outer ≈ 0.7`，`beta_outer ≈ 0.9`）。\n- **Streaming DiLoCo：** 不再在第 `H` 步一次性同步整个模型（那会引发巨大的网络突发拥塞），而是把模型层划分为多个片段，按错峰时间表流式依次同步并与计算重叠，同时对外层伪梯度采用 `FP4` 量化。\n- **DeMo：** 将动量保留在每张卡本地，每一步仅对本地动量张量做**离散余弦变换（DCT）**并提取能量最大的 top-`k` 个频率分量，同步这些极小的压缩包，再将已同步的分量从本地动量中减去（误差反馈，error feedback）。\n\n## 极简洁净室伪代码\n\n```python\nimport torch\n\n@torch.no_grad()\ndef diloco_outer_step(global_params, local_params, outer_buf, all_reduce_mean, outer_lr=0.7, outer_mu=0.9):\n    # Called once every H inner steps (after syncing local replicas)\n    for g_p, l_p, buf in zip(global_params, local_params, outer_buf):\n        pseudo_grad = g_p.float() - l_p.float()\n        all_reduce_mean(pseudo_grad)\n        # Outer Nesterov momentum update (critical vs plain FedAvg)\n        buf.mul_(outer_mu).add_(pseudo_grad)\n        nesterov_grad = pseudo_grad + outer_mu * buf\n        g_p.copy_((g_p.float() - outer_lr * nesterov_grad).to(g_p.dtype))\n        l_p.copy_(g_p)\n```\n\n## 超参数旋钮与安全默认值\n\n- **内层步数 `H`：** 在 `>= 1B` 规模追求高精度对齐时取 `H = 50–100`；当 WAN 带宽严重受限时可设 `H = 200–500`。\n- **外层优化器：** 外层 **Nesterov 动量**（`outer_lr = 0.7`, `outer_mu = 0.9`）是不可妥协的核心配置；朴素求平均（`outer_lr = 1.0, mu = 0`）效果会明显落后。\n- **预热期同步：** 在初始学习率 warmup 阶段，先使用同步训练（或极小的 `H = 10`），之后再将 `H` 提升到 `100–500`，防止各算力岛在训练早期漂移进不同的损失盆地（basins）。\n\n## 100 步冒烟测试\n\n- 在每次外层同步前记录各算力岛副本之间的平均 L2 相对距离 `||θ_i - θ_mean|| / ||θ_mean||`：该距离应维持在较小范围（`< 0.05–0.10`），且外层 Nesterov 同步*之后*的 loss 应当平滑下降（如果每次同步后 loss 都剧烈向上跳变，说明 `H` 或 `outer_lr` 设得过大）。\n\n## 权衡、失效模式与规模表现\n\n- DiLoCo 要求每个算力岛额外保存一份全局参数副本及外层动量缓冲区（在 CPU 或 HBM 上增加 `+8 bytes/param` 的内存开销）。\n- 在 `>10B` 参数规模下，强烈建议优先采用 **Streaming DiLoCo** 而非原生 DiLoCo，以消除第 `H` 步同步时的巨型网络流量尖峰。"
+}

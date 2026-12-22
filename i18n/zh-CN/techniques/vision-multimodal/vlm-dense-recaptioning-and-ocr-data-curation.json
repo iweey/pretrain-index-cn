@@ -1,0 +1,37 @@
+{
+  "source_sha": "2eabad48ab5e7daf",
+  "name": "面向 VLM 与文生图预训练的稠密重标注与 OCR/文档/图表数据策展",
+  "summary": "用详尽捕捉空间布局、属性、背景及逐字 OCR 文本的高描述性合成图注（DALL-E 3、ShareGPT4V、CapsFusion、PixMo）取代稀疏嘈杂的网页 Alt-Text——同时按比例混入或融合原始 Alt-Text，以防止罕见命名实体抹除与合成幻觉漂移。",
+  "ai_guide": {
+    "tldr": "网页自带的图片标题通常敷衍又充满垃圾广告，用强视觉模型或人工口述把图里的细节、位置和文字全部详细重说一遍，同时把原标题里的专有名词（地标、车型、物种）融合留下来，能让看图和画图模型脱胎换骨。",
+    "pain_point": "直接拿原始网页图片标题（比如 `IMG_4829.jpg` 或 `可爱小狗`）去训练，就像让美术生看着极度简陋的题目去临摹名画，模型会养成“无视提示词细节”的坏习惯；但反过来如果 100% 换成 AI 自动看图写话，AI 认不出“1969 年勒芒赛场上的保时捷 917K”，只能写成“赛道上的红白老爷车”，导致模型患上“现实世界实体失忆症”。最好的做法是把 AI 详尽描述与原始实体信息精准融合，再搭配长短句混排与高分辨率 OCR 专项数据。",
+    "when_to_care": "无论你在预训练多模态理解模型（VLM）还是文生图/视频生成模型（T2I），数据质量往往比微调架构更能决定上限；当你发现模型“不听提示词细节”、属性张冠李戴、或者读不懂图表与文字时，第一步就应该上这套稠密重标注与实体融合流水线。"
+  },
+  "observations": [
+    {
+      "source_label": "Improving Image Generation with Better Captions / DALL-E 3 (Betker et al., OpenAI, 2023)",
+      "metric": "prompt_following_and_spatial_composition",
+      "delta": "用详尽描述物体、空间关系、风格与可见文字的合成图注取代嘈杂网页 Alt-Text（95% 合成重标注 + 5% 真实标注混合），大幅提升了文生图中的提示词遵循度、属性绑定和文字渲染保真度",
+      "notes": "关键生产细节：混入约 ~5% 的真实/原始图注保留了模型对简短用户提示词的处理能力，避免了过度拟合冗长合成图注腔调导致的脆弱性。"
+    },
+    {
+      "source_label": "CapsFusion (Yu et al., BAAI, CVPR 2024)",
+      "metric": "world_knowledge_entity_retention_and_caption_quality",
+      "delta": "证明用纯合成图注替代网页 Alt-Text 会损害真实世界的命名实体知识（地标、名人、物种、商品）；利用 LLM 将原始 Alt-Text 与合成视觉描述相融合，同时保留了稠密视觉细节与长尾实体落地能力",
+      "notes": "相比原始 Alt-Text 和纯合成基线，也同步提升了训练样本效率。"
+    },
+    {
+      "source_label": "ShareGPT4V (Chen et al., CUHK / Shanghai AI Lab, ECCV 2024)",
+      "metric": "multimodal_understanding_and_hallucination_reduction",
+      "delta": "将涵盖世界知识、空间位置、美学风格与 OCR 的高密度图注扩展到 120 万条并混入阶段 1 对齐与阶段 2 监督指令微调后，大幅拉升了 LLaVA/VLM 各项基准成绩",
+      "notes": "确立了高性价比的自举范式：先用前沿教师模型策展小规模种子集（约 ~100K），训练快速的开源标注模型，再低成本重标注 1M-100M+ 图像。"
+    },
+    {
+      "source_label": "Molmo & PixMo (Deitke et al., AI2, 2024)",
+      "metric": "open_vlm_accuracy_without_proprietary_distillation",
+      "delta": "直接采集人类 60-90 秒的口述稠密图像描述（经语音转文字干净转录），产出了比模板化 VLM 蒸馏远为丰富、少重复且无幻觉的图像描述——使开源 Molmo 模型得以媲美闭源前沿 VLM",
+      "notes": "同时引入了 PixMo-Points（二维坐标指代监督）以及合成/人工文档与图表问答套件。"
+    }
+  ],
+  "body": "## 问题与动机\n\n原始网页图文对（LAION、COYO、DataComp 的 Alt-Text）向来以高噪声和严重欠描述著称：一张金毛寻回犬在印有“ROAST”字样的咖啡店招牌旁跃过红色栅栏的照片，其 Alt-Text 往往只是 `\"IMG_4829.jpg\"` 或 `\"cute dog outdoors\"`。无论是 **VLM** 还是**文生图（T2I）生成器**，都会浪费海量容量去猜测被省略的物体、背景、位置、颜色与逐字文本——变相教会了模型去无视提示词细节！\n\n然而，把网页 Alt-Text 彻底替换为合成 VLM 图注又会引发*另一种*失效模式：**实体失忆症（Entity Amnesia）**。通用标注器会把*“勒芒赛场上的 1969 款保时捷 917K 照片”*改写成*“赛道上一辆红白相间的复古赛车”*，永久抹除真实世界知识。因此，现代数据流水线会将**高密度视觉重标注**、**CapsFusion 风格的原始+合成实体融合**以及**专项 OCR/文档/图表策展**结合起来。\n\n## 机制与净室架构\n\n生产级多模态重标注流水线按**四个清晰阶段**运行：\n1. **质量与分辨率预过滤：** 在消耗标注模型 GPU FLOPs *之前*，先过滤模糊、带水印、过小和重复的图像（CLIP 分数 + 感知哈希 / 分辨率下限）。\n2. **教师自举（ShareGPT4V 模式）或人类口述（PixMo 模式）：**\n   - 采集高多样性的种子集（`50K–1M` 张图像），包含详尽的空间/OCR/风格描述（既可用前沿 VLM，也可用 **60–90 秒人类口述描述**经 ASR 转录，以彻底避开 LLM 套话模板！）。\n   - 微调一个高速开源标注器（例如 `7B–13B` 高分辨率 AnyRes VLM），经济高效地重标注 `10M–1B+` 张图像。\n3. **保实体融合（CapsFusion）：** 将 `(raw_alt_text, synthetic_caption)` 送入小型高速文本 LLM（约 `~3B–8B`），指令其*仅保留* `raw_alt_text` 中与视觉描述一致的事实性专有名词/日期/实体，剥离 SEO 垃圾词、文件名和标签，输出干净的稠密图注。\n4. **多粒度与 OCR/图表分层配比：** 面向 T2I 模型，为每张图同时保存**短 + 中 + 长**三种图注（训练时跨长度采样，确保简短的用户提示词依然管用！）。面向 VLM，显式提高**逐字 OCR 转录、结构化 Markdown 表格、渲染代码截图以及图表转 CSV/JSON** 配对数据的权重。\n\n```python\nfrom dataclasses import dataclass\nimport random\n\n@dataclass\nclass CaptionRecord:\n    raw_alt: str\n    dense_syn: str\n    fused_cap: str\n    short_cap: str\n    ocr_text: str\n\ndef build_capfusion_prompt(raw_alt: str, dense_syn: str) -> str:\n    \"\"\"Clean-room CapsFusion prompt to preserve real-world entities while dropping SEO noise.\"\"\"\n    return (\n        \"Merge the noisy web alt-text and the detailed visual caption into ONE accurate, \"\n        \"natural English description.\\n\"\n        \"- Preserve specific proper nouns, landmarks, brands, species, and dates from the alt-text \"\n        \"ONLY if consistent with the visual caption.\\n\"\n        \"- Drop URLs, hashtags, camera filenames, SEO spam, and boilerplate openers.\\n\"\n        \"- Keep exact spatial layout, colors, and quoted text verbatim.\\n\\n\"\n        f\"Alt-text: {raw_alt.strip()}\\n\"\n        f\"Visual caption: {dense_syn.strip()}\\n\"\n        \"Merged caption:\"\n    )\n\ndef sample_training_caption(rec: CaptionRecord, mode: str = \"t2i\", p_raw: float = 0.05) -> str:\n    \"\"\"Balances dense detail, short-prompt generalization, and raw entity retention.\"\"\"\n    r = random.random()\n    if mode == \"t2i\":\n        if r < p_raw and rec.raw_alt:\n            return rec.raw_alt          # DALL-E 3 style raw blend (~5%)\n        if r < p_raw + 0.20 and rec.short_cap:\n            return rec.short_cap        # supports concise user prompts\n        return rec.fused_cap or rec.dense_syn\n    # VLM pre-training: emphasize rich fused descriptions + explicit OCR verification\n    return rec.fused_cap or rec.dense_syn\n```\n\n## 实践踩坑与代码-论文差异\n\n- **套话幻觉循环：** 朴素的 VLM 重标注器会让 80% 的图注都以 *\"This image showcases a vibrant...\"* 开头，并凭空捏造情绪、氛围或根本看不清的微小文字。务必通过正则剥离 + n-gram 多样性过滤 + **OCR 置信度门控**做后处理（绝不要把幻觉胡言乱语当成“逐字 OCR”抄进去）。\n- **罕见实体流失（100% 纯合成陷阱）：** 严格只在合成图注上训练会摧毁模型在名人、历史建筑、医疗器械和商品 SKU 等专有名词上的准确率。混入 `5%–15%` 的原始 Alt-Text（DALL-E 3）或运行 LLM 实体融合（CapsFusion）可直接修复此问题。\n- **T2I 提示词长度分布坍塌：** 如果文生图模型在预训练中*只见过* 200 词的稠密长段落，推理时输入 5 个词的短提示词（`\"a red fox in snow\"`）会因为脱离分布而产出扁平或畸形的构图。应混排短/中/长图注（并保留少量原始图注），或在推理时做提示词扩写。\n- **标注器在 OCR 上的分辨率瓶颈：** 使用 `224px` 或 `336px` 的单图块教师标注器会静默丢失小字并读错图表/收据上的数字——对于文档/图表数据池，务必采用**高分辨率动态切块/原生分辨率 VLM**（`anyres-dynamic-tiling-vlm`）进行重标注。\n- **静默偏置与截断：** 检查词元化器的 `max_length` 是否静默截断了 250-Token 稠密长图注的末尾（被引用的 OCR 文本和背景细节通常恰好位于结尾！）。\n\n## 旋钮与超参数\n\n| 旋钮 | 安全默认值 | 效果 / 适用区间说明 |\n|---|---|---|\n| 原始 Alt-Text 混合比（`T2I`） | `~5%`（DALL-E 3） | 保留对简短提示词的容忍度与小众网页标签 |\n| 稠密与简短配比（`T2I`） | `~75%` 融合长图注 + `~20%` 短图注 + `~5%` 原始图注 | 在复杂空间指令遵循与简洁查询之间取得平衡 |\n| 标注器输入分辨率 | 原生高分辨率 / 动态切块（`>= 768px`） | 对图表、PDF、UI 截图与文字渲染而言必不可少 |\n| 最大文本长度 | `256–512` Token（T2I/CLIP-text）/ `1024+`（VLM） | 超过 `77` Token 需要先替换老旧的 CLIP-77 文本编码器！ |\n| 实体融合 LLM | 高速 `3B–8B` 开源 LLM（CapsFusion） | 批量推理成本极低；剥离 SEO 垃圾同时抢救专有名词 |\n\n## 100 步冒烟测试\n\n- **套话与开头审计：** 抽样 500 条输出图注并打印出现频率最高的 15 个开头 3-gram；如果任何通用开头（如 `\"The image shows\"`）超过约 `~10%`，应收紧提示词指令或丰富教师模板。\n- **实体保留抽查：** 拿 50 张带有准确 Alt-Text 的知名地标/商品/物种图像跑一遍 CapsFusion，验证专有名词被完整保留，且没有把嘈杂 SEO Alt-Text 中的无关词条幻觉进去。\n- **截断审计：** 统计触及 `max_length` 上限的训练图注比例——应低于 `< 2%`，避免背景与 OCR 子句被系统性砍掉。\n- **OCR 精确匹配抽查：** 检查 20 张富含文字的截图/路牌，确保引号内的字符串与画面实际渲染字符逐字一致（而非意译或乱码）。\n\n## 何时不要使用\n\n- **老旧的 77-Token CLIP 文本编码器：** 把 250-Token 的稠密图注喂给冻结的 77-Token CLIP 编码器会截断约 ~70% 的有效信号——请先升级至长上下文文本编码器（`T5`、`Qwen/LLM` 编码器或扩展上下文的 `SigLIP`/`LocCa`）。\n- **需要精确像素级对应或几何监督的场景：** 稠密散文图注不擅长表达精确 `(x, y)` 坐标或 3D 相机位姿——需补充显式定位/指代数据（如 PixMo-Points、边界框、深度图）。\n- **严格零幻觉的合规/医疗语料：** 绝不要用合成 VLM 描述去覆盖经过专家校验的放射科/科学报告；务必保持真值标签独立且可审计。"
+}
