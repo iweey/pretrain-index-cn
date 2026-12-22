@@ -37,6 +37,7 @@
         <span>pretrain-index</span>
       </a>
       <nav aria-label="Primary">
+        <a href="#studio" data-nav="studio" data-i18n="nav_studio" class="nav-studio-link">✦ 深度研习</a>
         <a href="#workbench" data-nav="techniques" data-i18n="nav_techniques">技术索引</a>
         <a href="#stack" data-nav="stack" data-i18n="nav_stack">组合检查</a>
         <a href="#recipes" data-nav="recipes" data-i18n="nav_recipes">训练配方</a>
@@ -184,6 +185,7 @@
     <main id="workbench" class="workbench">
       <div class="view-tabs" role="tablist" aria-label="Workbench views">
         <button type="button" role="tab" id="tab-techniques" aria-selected="true" data-view="techniques" data-i18n="tab_techniques">技术条目</button>
+        <button type="button" role="tab" id="tab-studio" class="tab-studio-btn" aria-selected="false" data-view="studio" data-i18n="tab_studio">✦ AI 深度研习室</button>
         <button type="button" role="tab" id="tab-stack" aria-selected="false" data-view="stack" data-i18n="tab_stack">组合兼容性</button>
         <button type="button" role="tab" id="tab-recipes" aria-selected="false" data-view="recipes" data-i18n="tab_recipes">训练配方与对比</button>
         <button type="button" role="tab" id="tab-labs" aria-selected="false" data-view="labs" data-i18n="tab_labs">前沿实验室与算力</button>
@@ -191,6 +193,10 @@
         <button type="button" role="tab" id="tab-problems" aria-selected="false" data-view="problems" data-i18n="tab_problems">开放问题</button>
         <button type="button" role="tab" id="tab-sources" aria-selected="false" data-view="sources" data-i18n="tab_sources">一手文献</button>
       </div>
+
+      <section id="panel-studio" role="tabpanel" aria-labelledby="tab-studio" hidden>
+        <div id="studio-root" class="studio-root"></div>
+      </section>
 
       <section id="panel-techniques" role="tabpanel" aria-labelledby="tab-techniques">
         <div class="toolbar">

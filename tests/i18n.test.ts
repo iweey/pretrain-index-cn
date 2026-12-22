@@ -53,6 +53,12 @@ describe("bilingual zh-CN overlay, CJK search, and glossary API", () => {
       assert.ok(Array.isArray(glossary.items), `${label} glossary items should be an array`);
       assert.ok(glossary.items.length >= 100, `${label} glossary should have >= 100 terms`);
       assert.equal(glossary.count, glossary.items.length);
+
+      const labJsRes = await app.request("/deep-lab.js");
+      assert.equal(labJsRes.status, 200, `${label} /deep-lab.js`);
+      assert.match(labJsRes.headers.get("content-type") ?? "", /javascript/, `${label} /deep-lab.js content-type`);
+      const labJsText = await labJsRes.text();
+      assert.ok(labJsText.includes("aux-loss-free-moe-balancing") && labJsText.includes("fp8-blockwise-training"), `${label} /deep-lab.js exports pilot labs`);
     }
   });
 

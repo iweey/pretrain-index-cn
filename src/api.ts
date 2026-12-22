@@ -514,6 +514,7 @@ export function createApp(db: CatalogStore, assets: StaticAssetProvider) {
     "/index.html": "index.html",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
+    "/deep-lab.js": "deep-lab.js",
     "/favicon.svg": "favicon.svg",
     "/og.png": "og.png",
   };

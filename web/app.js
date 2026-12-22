@@ -1,4 +1,5 @@
-// Zero-framework vanilla ES module workbench for pretrain-index (bilingual EN/ZH + AI beginner glossary)
+// Zero-framework vanilla ES module workbench for pretrain-index (bilingual EN/ZH + AI beginner glossary + Deep-Dive Visual Lab)
+import { hasDeepLab, renderDeepLabStudio, resolveLabId, unmountDeepLab } from "./deep-lab.js";
 
 const state = {
   lang: "zh",
@@ -19,6 +20,7 @@ const state = {
   activeSourceHost: "",
   stackIds: new Set(),
   activeView: "techniques",
+  activeStudioId: "aux-loss-free-moe-balancing",
   selectedId: null,
 };
 
@@ -46,6 +48,7 @@ const UI_STRINGS = {
   zh: {
     page_title: "pretrain-index · 基础模型预训练知识库与轻量图谱",
     skip_to_workbench: "跳转到工作台",
+    nav_studio: "✦ 深度研习",
     nav_techniques: "技术索引",
     nav_stack: "组合检查",
     nav_recipes: "训练配方",
@@ -98,6 +101,7 @@ const UI_STRINGS = {
     stack_empty_hint: "点击任意技术的「+ 加入组合」，测试彼此是否存在冲突或缺少前置依赖。",
     run_stack_check: "运行图谱兼容性检查 →",
     tab_techniques: "技术条目",
+    tab_studio: "✦ AI 深度研习室",
     tab_stack: "组合兼容性",
     tab_recipes: "训练配方与对比",
     tab_labs: "前沿实验室与算力",
@@ -183,6 +187,7 @@ const UI_STRINGS = {
   en: {
     page_title: "pretrain-index · Foundation Model Pre-Training Knowledge & Lite-Graph",
     skip_to_workbench: "Skip to workbench",
+    nav_studio: "✦ visual-lab",
     nav_techniques: "index",
     nav_stack: "stack-check",
     nav_recipes: "recipes",
@@ -235,6 +240,7 @@ const UI_STRINGS = {
     stack_empty_hint: 'Click "+ stack" on any technique to test conflicts & prerequisites.',
     run_stack_check: "Run Lite-Graph Check →",
     tab_techniques: "Techniques",
+    tab_studio: "✦ AI Visual Lab",
     tab_stack: "Stack Check",
     tab_recipes: "Recipes & Diff",
     tab_labs: "Labs & Hardware",
@@ -917,23 +923,77 @@ function initDock() {
 }
 
 // --- View Tabs ---
+function openStudioLab(id, updateHash = true) {
+  const resolved = resolveLabId(id) || state.activeStudioId || "aux-loss-free-moe-balancing";
+  state.activeStudioId = resolved;
+  switchView("studio");
+  if (updateHash) {
+    history.replaceState(null, "", `#studio/${resolved}`);
+  }
+  const root = $("#studio-root");
+  if (root) {
+    renderDeepLabStudio(root, resolved, {
+      openLab: (nextId) => openStudioLab(nextId, true),
+      openTechnique: (techId) => openTechnique(techId),
+      exitLab: () => {
+        switchView("recipes");
+        history.replaceState(null, "", "#recipes");
+      },
+    });
+  }
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
 function switchView(view) {
-  const views = ["techniques", "stack", "recipes", "labs", "playbooks", "problems", "sources"];
+  const views = ["techniques", "studio", "stack", "recipes", "labs", "playbooks", "problems", "sources"];
   if (!views.includes(view)) return;
+  if (state.activeView === "studio" && view !== "studio") {
+    unmountDeepLab();
+  }
   state.activeView = view;
+  document.body.classList.toggle("view-studio", view === "studio");
   hideGlossaryPopover();
   for (const v of views) {
     const tab = $(`#tab-${v}`);
     const panel = $(`#panel-${v}`);
     const active = v === view;
-    tab.setAttribute("aria-selected", String(active));
-    panel.hidden = !active;
+    if (tab) tab.setAttribute("aria-selected", String(active));
+    if (panel) panel.hidden = !active;
+  }
+  if (view === "studio") {
+    const root = $("#studio-root");
+    if (root && !root.hasChildNodes()) {
+      renderDeepLabStudio(root, state.activeStudioId, {
+        openLab: (nextId) => openStudioLab(nextId, true),
+        openTechnique: (techId) => openTechnique(techId),
+        exitLab: () => {
+          switchView("recipes");
+          history.replaceState(null, "", "#recipes");
+        },
+      });
+    }
+  }
+}
+
+function applyHashRoute() {
+  const rawHash = window.location.hash.replace(/^#/, "");
+  if (rawHash === "studio" || rawHash.startsWith("studio/")) {
+    const sub = rawHash.startsWith("studio/") ? decodeURIComponent(rawHash.slice("studio/".length)) : state.activeStudioId;
+    openStudioLab(sub, false);
+    return;
+  }
+  if (["stack", "recipes", "labs", "playbooks", "problems", "sources"].includes(rawHash)) {
+    switchView(rawHash);
   }
 }
 
 function initTabs() {
   for (const btn of $$(".view-tabs [role='tab']")) {
     btn.addEventListener("click", () => {
+      if (btn.dataset.view === "studio") {
+        openStudioLab(state.activeStudioId, true);
+        return;
+      }
       switchView(btn.dataset.view);
       if (btn.dataset.view === "techniques") history.replaceState(null, "", "#workbench");
       else history.replaceState(null, "", `#${btn.dataset.view}`);
@@ -942,14 +1002,16 @@ function initTabs() {
   for (const link of $$("header nav a[data-nav]")) {
     link.addEventListener("click", (e) => {
       e.preventDefault();
+      if (link.dataset.nav === "studio") {
+        openStudioLab(state.activeStudioId, true);
+        return;
+      }
       switchView(link.dataset.nav);
       history.replaceState(null, "", link.getAttribute("href"));
     });
   }
-  const initialHash = window.location.hash.replace(/^#/, "");
-  if (["stack", "recipes", "labs", "playbooks", "problems", "sources"].includes(initialHash)) {
-    switchView(initialHash);
-  }
+  window.addEventListener("hashchange", applyHashRoute);
+  applyHashRoute();
 }
 
 // --- Safe Markdown + KaTeX-to-DOM Renderer (no untrusted innerHTML XSS sinks) ---
@@ -1280,17 +1342,27 @@ function renderTable(items) {
       el("td", { "data-label": t("th_tier") }, el("span", { class: tierBadgeClass(item.evidence_tier), text: item.evidence_tier.split("_")[0] })),
       el("td", { class: "mono muted", "data-label": t("th_graph"), text: `${edgeCount}e · ${item.observation_count}obs` }),
       el("td", { "data-label": t("th_action") }, [
-        el("button", {
-          type: "button",
-          class: inStack ? "mini-btn active" : "mini-btn",
-          text: inStack ? t("in_stack") : t("add_stack"),
-          onclick: () => {
-            if (state.stackIds.has(item.id)) state.stackIds.delete(item.id);
-            else state.stackIds.add(item.id);
-            renderStackTray();
-            renderTable(state.techniques);
-          },
-        }),
+        el("div", { class: "row-actions-stack" }, [
+          hasDeepLab(item.id)
+            ? el("button", {
+                type: "button",
+                class: "mini-btn mini-btn-lab",
+                text: "✦ 动画研习",
+                onclick: () => openStudioLab(item.id),
+              })
+            : null,
+          el("button", {
+            type: "button",
+            class: inStack ? "mini-btn active" : "mini-btn",
+            text: inStack ? t("in_stack") : t("add_stack"),
+            onclick: () => {
+              if (state.stackIds.has(item.id)) state.stackIds.delete(item.id);
+              else state.stackIds.add(item.id);
+              renderStackTray();
+              renderTable(state.techniques);
+            },
+          }),
+        ]),
       ]),
     ]);
     tbody.append(tr);
@@ -1342,6 +1414,24 @@ async function openTechnique(id, scrollIntoView = true) {
   // Per-entry AI Beginner Guide Card
   const guideCard = renderAiGuideCard(item.ai_guide);
   if (guideCard) panel.append(guideCard);
+
+  // Direct jump banner to Deep-Dive Interactive Visual Lab (Pilot)
+  if (hasDeepLab(item.id)) {
+    panel.append(
+      el("div", { class: "lab-cta-banner" }, [
+        el("div", {}, [
+          el("strong", { text: "✦ 本条目已上线「AI 动态交互可视化深度研习室」（试点版）" }),
+          el("span", { text: "通过动态 SVG / Three.js 3D 实时仿真 + PyTorch 逐行代码与张量形状拆解，彻底吃透底层机制。" }),
+        ]),
+        el("button", {
+          type: "button",
+          class: "lab-cta-btn",
+          text: "打开交互实验室 →",
+          onclick: () => openStudioLab(item.id),
+        }),
+      ]),
+    );
+  }
 
   // Lite-Graph 1-Hop Neighborhood Strip
   const allEdges = [
@@ -1825,12 +1915,33 @@ function renderRecipesList() {
         ]),
         summaryEl,
         renderAiGuideCard(r.ai_guide),
+        hasDeepLab(r.id)
+          ? el("div", { class: "lab-cta-banner" }, [
+              el("div", {}, [
+                el("strong", { text: "✦ 本训练配方已上线「PyTorch 训练循环交互拆解实验室」（试点版）" }),
+                el("span", { text: "动态拆解 Forward / Loss / Backward / Optimizer 全链路，一键直达 MoE 粒子流与 FP8 3D 离群值仿真。" }),
+              ]),
+              el("button", {
+                type: "button",
+                class: "lab-cta-btn",
+                text: "打开配方可视化研习 →",
+                onclick: () => openStudioLab(r.id),
+              }),
+            ])
+          : null,
         el(
           "div",
           { class: "detail-tags" },
-          r.techniques.map((tid) =>
-            el("button", { type: "button", class: "badge badge-blue", text: tid, onclick: () => openTechnique(tid) }),
-          ),
+          r.techniques.map((tid) => {
+            const hasLab = hasDeepLab(tid);
+            return el("button", {
+              type: "button",
+              class: hasLab ? "badge badge-warm" : "badge badge-blue",
+              title: hasLab ? "点击查看详情，支持进入动态交互实验室" : tid,
+              text: hasLab ? `✦ ${tid}` : tid,
+              onclick: () => openTechnique(tid),
+            });
+          }),
         ),
       ]),
     );
